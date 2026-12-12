@@ -386,7 +386,9 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
             <div className="field-group">
               <label className="field-label">
-                VAD Threshold ({audioConfig.vadThresholdDb} dB · Live {state.localMicDb} dB)
+                VAD Threshold (
+                {audioConfig.vadThresholdDb <= -64 ? 'Open Mic' : `${audioConfig.vadThresholdDb} dB`}{' '}
+                · Live {state.localMicDb} dB)
               </label>
               <input
                 type="range"

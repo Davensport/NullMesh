@@ -80,7 +80,7 @@ export const App: React.FC = () => {
   }, [client, audioConfig.transmissionMode]);
 
   const handleUpdateAudioConfig = async (patch: Partial<AudioPipelineConfig>) => {
-    await client.audio.updateConfig(patch);
+    await client.updateAudioConfig(patch);
     setAudioConfig(client.audio.getConfig());
   };
 

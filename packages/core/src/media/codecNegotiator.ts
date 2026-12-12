@@ -151,7 +151,7 @@ export const AUDIO_PROFILES: Record<AudioProfileId, AudioProfile> = {
     bitrateBps: 96000,
     stereo: false,
     fec: true,
-    dtx: true,
+    dtx: false,
     minPtimeMs: 10,
     defaultNoiseSuppression: true,
     defaultEchoCancellation: true,

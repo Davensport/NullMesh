@@ -8,7 +8,7 @@ export interface AudioPipelineConfig {
   echoCancellation: boolean;
   autoGainControl: boolean;
   transmissionMode: 'vad' | 'ptt';
-  vadThresholdDb: number; // -65 .. -15 dB
+  vadThresholdDb: number; // -65 .. -15 dB (-65 = open mic)
 }
 
 interface RemoteAudioGraph {
@@ -19,19 +19,22 @@ interface RemoteAudioGraph {
   audioEl: HTMLAudioElement;
 }
 
+const VAD_HANGOVER_MS = 350;
+
 /**
- * WebAudio voice/music pipeline providing:
- *  - High-fidelity Opus mic capture (toggleable NS/AEC/AGC + Studio 256k mode)
- *  - Real-time RMS Voice Activity Detection (VAD) and Push-To-Talk (PTT) gate
- *  - Per-peer independent gain (0% - 200%) and master Deafen mute
+ * Native-track WebRTC + WebAudio pipeline:
+ *  - Sends the direct raw getUserMedia MediaStreamTrack to RTCPeerConnection
+ *    so hardware/WebRTC AEC, NS, AGC, and Opus work without AudioContext clock drift.
+ *  - Side-chain AnalyserNode meters dB levels and controls `track.enabled` with
+ *    a smooth 350ms hangover hold (eliminating rhythmic VAD gate clicks).
+ *  - Per-peer WebAudio playback graph with 0% - 200% gain, soft 40ms fade-in,
+ *    and master Deafen mute.
  */
 export class AudioPipeline {
   private ctx: AudioContext | null = null;
   private rawMicStream: MediaStream | null = null;
   private micSource: MediaStreamAudioSourceNode | null = null;
   private micAnalyser: AnalyserNode | null = null;
-  private micGateGain: GainNode | null = null;
-  private processedDest: MediaStreamAudioDestinationNode | null = null;
   private masterOutputGain: GainNode | null = null;
 
   private micAnalyseBuf: Float32Array<ArrayBuffer> | null = null;
@@ -43,7 +46,7 @@ export class AudioPipeline {
     echoCancellation: AUDIO_PROFILES['voice-clean'].defaultEchoCancellation,
     autoGainControl: AUDIO_PROFILES['voice-clean'].defaultAutoGainControl,
     transmissionMode: 'vad',
-    vadThresholdDb: -46,
+    vadThresholdDb: -54,
   };
 
   private localMuted = false;
@@ -51,12 +54,13 @@ export class AudioPipeline {
   private pttPressed = false;
   private localSpeaking = false;
   private localLevelDb = -100;
+  private lastAboveThresholdMs = 0;
 
   private ensureContext(): AudioContext {
     if (!this.ctx) {
+      // Use the host OS's native hardware sample rate to prevent resampling clicks
       this.ctx = new AudioContext({
         latencyHint: 'interactive',
-        sampleRate: 48000,
       });
       this.masterOutputGain = this.ctx.createGain();
       this.masterOutputGain.gain.value = this.localDeafened ? 0 : 1;
@@ -73,11 +77,11 @@ export class AudioPipeline {
   }
 
   getLocalTrack(): MediaStreamTrack | null {
-    return this.processedDest?.stream.getAudioTracks()[0] ?? null;
+    return this.rawMicStream?.getAudioTracks()[0] ?? null;
   }
 
   getLocalStream(): MediaStream | null {
-    return this.processedDest?.stream ?? null;
+    return this.rawMicStream;
   }
 
   isMuted(): boolean {
@@ -130,26 +134,25 @@ export class AudioPipeline {
       video: false,
     });
 
+    // Side-chain meter only (never routed into destination)
     this.micSource = ctx.createMediaStreamSource(this.rawMicStream);
     this.micAnalyser = ctx.createAnalyser();
     this.micAnalyser.fftSize = 1024;
     this.micAnalyseBuf = new Float32Array(new ArrayBuffer(this.micAnalyser.fftSize * 4));
-
-    if (!this.micGateGain) {
-      this.micGateGain = ctx.createGain();
-      this.processedDest = ctx.createMediaStreamDestination();
-      this.micGateGain.connect(this.processedDest);
-    }
-
     this.micSource.connect(this.micAnalyser);
-    this.micAnalyser.connect(this.micGateGain);
+
+    // Keep track open initially during startup hangover window so initial speech isn't clipped
+    this.lastAboveThresholdMs = Date.now();
     this.applyGateState();
 
-    const track = this.processedDest!.stream.getAudioTracks()[0]!;
+    const track = this.rawMicStream.getAudioTracks()[0]!;
     return track;
   }
 
-  async updateConfig(patch: Partial<AudioPipelineConfig>): Promise<MediaStreamTrack | null> {
+  async updateConfig(patch: Partial<AudioPipelineConfig>): Promise<{
+    track: MediaStreamTrack | null;
+    trackReplaced: boolean;
+  }> {
     const needsMicRestart =
       (patch.inputDeviceId !== undefined && patch.inputDeviceId !== this.config.inputDeviceId) ||
       (patch.noiseSuppression !== undefined &&
@@ -167,10 +170,11 @@ export class AudioPipeline {
     }
 
     if (needsMicRestart && this.rawMicStream) {
-      return this.startMicrophone();
+      const track = await this.startMicrophone();
+      return { track, trackReplaced: true };
     }
     this.applyGateState();
-    return this.getLocalTrack();
+    return { track: this.getLocalTrack(), trackReplaced: false };
   }
 
   private async applyOutputDevice(deviceId: string): Promise<void> {
@@ -196,7 +200,7 @@ export class AudioPipeline {
       this.localMuted = true;
     }
     if (this.masterOutputGain && this.ctx) {
-      this.masterOutputGain.gain.setTargetAtTime(deafened ? 0 : 1, this.ctx.currentTime, 0.01);
+      this.masterOutputGain.gain.setTargetAtTime(deafened ? 0 : 1, this.ctx.currentTime, 0.015);
     }
     this.applyGateState();
   }
@@ -218,17 +222,27 @@ export class AudioPipeline {
   }
 
   private applyGateState(): void {
-    if (!this.micGateGain || !this.ctx) return;
+    const now = Date.now();
     let open = false;
     if (!this.localMuted && !this.localDeafened) {
       if (this.config.transmissionMode === 'ptt') {
         open = this.pttPressed;
+      } else if (this.config.vadThresholdDb <= -64) {
+        // Open Mic at minimum slider value
+        open = true;
       } else {
-        open = this.localLevelDb >= this.config.vadThresholdDb;
+        if (this.localLevelDb >= this.config.vadThresholdDb) {
+          this.lastAboveThresholdMs = now;
+        }
+        open = now - this.lastAboveThresholdMs <= VAD_HANGOVER_MS;
       }
     }
     this.localSpeaking = open;
-    this.micGateGain.gain.setTargetAtTime(open ? 1 : 0, this.ctx.currentTime, 0.008);
+
+    const track = this.getLocalTrack();
+    if (track && track.enabled !== open) {
+      track.enabled = open;
+    }
   }
 
   /**
@@ -243,7 +257,7 @@ export class AudioPipeline {
     const peerSpeaking: Record<string, boolean> = {};
     for (const [peerId, graph] of this.remotePeers.entries()) {
       const db = this.computeRmsDb(graph.analyser, graph.data);
-      peerSpeaking[peerId] = db > -52 && graph.gain.gain.value > 0.01 && !this.localDeafened;
+      peerSpeaking[peerId] = db > -54 && graph.gain.gain.value > 0.01 && !this.localDeafened;
     }
 
     return {
@@ -273,8 +287,10 @@ export class AudioPipeline {
     analyser.fftSize = 512;
     const data = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
 
+    const targetGain = Math.max(0, Math.min(2, volumePct / 100));
     const gain = ctx.createGain();
-    gain.gain.value = Math.max(0, Math.min(2, volumePct / 100));
+    gain.gain.setValueAtTime(0, ctx.currentTime);
+    gain.gain.linearRampToValueAtTime(targetGain, ctx.currentTime + 0.04);
 
     source.connect(analyser);
     analyser.connect(gain);
@@ -308,6 +324,14 @@ export class AudioPipeline {
     for (const peerId of Array.from(this.remotePeers.keys())) {
       this.detachRemotePeerAudio(peerId);
     }
+    if (this.micSource) {
+      try {
+        this.micSource.disconnect();
+      } catch {
+        // ignore
+      }
+      this.micSource = null;
+    }
     if (this.rawMicStream) {
       for (const track of this.rawMicStream.getTracks()) {
         track.stop();
@@ -318,10 +342,7 @@ export class AudioPipeline {
       void this.ctx.close().catch(() => {});
       this.ctx = null;
     }
-    this.micSource = null;
     this.micAnalyser = null;
-    this.micGateGain = null;
-    this.processedDest = null;
     this.masterOutputGain = null;
   }
 }

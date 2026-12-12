@@ -39,7 +39,7 @@ import {
   type VideoCodecPreference,
   type VideoPresetId,
 } from '@nullmesh/core';
-import { AudioPipeline } from './audioPipeline.js';
+import { AudioPipeline, type AudioPipelineConfig } from './audioPipeline.js';
 import { MediaCaptureManager } from './mediaCapture.js';
 import SFrameWorker from './sframeWorker.ts?worker&inline';
 import type { SFrameWorkerCommand } from './sframeWorker.js';
@@ -1011,7 +1011,7 @@ export class NullMeshClient {
 
     try {
       const { readable, writable } = transceiverEndpoint.createEncodedStreams();
-      const headerLen = kind === 'audio' ? 1 : 0;
+      const headerLen = 0;
       const localPeerId = this.localPeerId;
 
       const transform = new TransformStream<
@@ -1030,8 +1030,7 @@ export class NullMeshClient {
               return;
             }
             try {
-              const effHdr = bytes.byteLength > headerLen ? headerLen : 0;
-              const encrypted = await engine.encryptFrame(bytes, localPeerId, effHdr);
+              const encrypted = await engine.encryptFrame(bytes, localPeerId, headerLen);
               const outBuf = new ArrayBuffer(encrypted.byteLength);
               new Uint8Array(outBuf).set(encrypted);
               frame.data = outBuf;
@@ -1329,6 +1328,24 @@ export class NullMeshClient {
   setPeerVolume(peerId: string, volumePct: number): void {
     this.room?.updatePeer(peerId, { localVolumePct: volumePct });
     this.audio.setRemotePeerVolume(peerId, volumePct);
+    this.emit();
+  }
+
+  async updateAudioConfig(patch: Partial<AudioPipelineConfig>): Promise<void> {
+    const { track, trackReplaced } = await this.audio.updateConfig(patch);
+    if (trackReplaced && track) {
+      for (const ctx of this.peerCtx.values()) {
+        if (ctx.audioSender) {
+          await ctx.audioSender.replaceTrack(track);
+        } else {
+          const stream = this.audio.getLocalStream();
+          if (stream) {
+            ctx.audioSender = ctx.pc.addTrack(track, stream);
+            this.attachSFrameTransform(ctx.audioSender, 'encrypt', 'audio', ctx.peerId);
+          }
+        }
+      }
+    }
     this.emit();
   }
 

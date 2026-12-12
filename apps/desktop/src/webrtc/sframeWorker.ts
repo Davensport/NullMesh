@@ -69,7 +69,7 @@ self.addEventListener('message', (event: MessageEvent<SFrameWorkerCommand>) => {
     };
   };
   const { readable, writable, options } = ev.transformer;
-  const headerLen = options.kind === 'audio' ? 1 : 0;
+  const headerLen = 0;
 
   const transformStream = new TransformStream<{ data: ArrayBuffer }, { data: ArrayBuffer }>({
     async transform(frame, controller) {
@@ -85,8 +85,7 @@ self.addEventListener('message', (event: MessageEvent<SFrameWorkerCommand>) => {
           return;
         }
         try {
-          const effHdr = bytes.byteLength > headerLen ? headerLen : 0;
-          const encrypted = await engine.encryptFrame(bytes, options.localPeerId, effHdr);
+          const encrypted = await engine.encryptFrame(bytes, options.localPeerId, headerLen);
           const outBuf = new ArrayBuffer(encrypted.byteLength);
           new Uint8Array(outBuf).set(encrypted);
           frame.data = outBuf;
@@ -96,8 +95,7 @@ self.addEventListener('message', (event: MessageEvent<SFrameWorkerCommand>) => {
         }
       } else {
         try {
-          const effHdr = headerLen;
-          const { frame: plain } = await engine.decryptFrame(bytes, options.peerId, effHdr);
+          const { frame: plain } = await engine.decryptFrame(bytes, options.peerId, headerLen);
           const outBuf = new ArrayBuffer(plain.byteLength);
           new Uint8Array(outBuf).set(plain);
           plain.fill(0);
