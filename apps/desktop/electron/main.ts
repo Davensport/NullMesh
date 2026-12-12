@@ -1,0 +1,355 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  dialog,
+  globalShortcut,
+  ipcMain,
+  session,
+} from 'electron';
+import {
+  createSignalingServer,
+  type NullMeshSignalingServer,
+} from '@nullmesh/signaling';
+import {
+  createEphemeralRuntimeDir,
+  getZeroTraceChromiumSwitches,
+  scrubAndRemoveDirSync,
+} from './zeroTraceRuntime.js';
+import {
+  listDesktopCaptureSources,
+  probePlatformMediaCapabilities,
+  registerUnrestrictedDisplayMediaHandler,
+} from './platformCapture.js';
+import { NativeAudioLoopbackManager } from './nativeAudioLoopback.js';
+import { PublicTunnelManager } from './publicTunnel.js';
+
+// 1. Configure zero-trace ephemeral paths & Chromium switches BEFORE app.whenReady()
+const runtimeDir = createEphemeralRuntimeDir(process.platform, process.env);
+app.setPath('userData', path.join(runtimeDir.dir, 'u'));
+app.setPath('sessionData', path.join(runtimeDir.dir, 's'));
+app.setPath('cache', path.join(runtimeDir.dir, 'c'));
+app.setPath('crashDumps', path.join(runtimeDir.dir, 'd'));
+app.setPath('logs', path.join(runtimeDir.dir, 'l'));
+
+for (const sw of getZeroTraceChromiumSwitches(process.platform, process.env)) {
+  if (sw.value !== undefined) {
+    app.commandLine.appendSwitch(sw.flag, sw.value);
+  } else {
+    app.commandLine.appendSwitch(sw.flag);
+  }
+}
+
+let mainWindow: BrowserWindow | null = null;
+let ephemeralSession: Electron.Session | null = null;
+let pendingDisplaySourceId: string | null = null;
+let embeddedSignaling: NullMeshSignalingServer | null = null;
+let registeredPttAccelerator: string | null = null;
+let pttReleaseTimer: NodeJS.Timeout | null = null;
+let scrubbedOnExit = false;
+const nativeLoopback = new NativeAudioLoopbackManager();
+const publicTunnel = new PublicTunnelManager();
+
+function performFinalScrubSync(): { scrubbedFiles: number; scrubbedBytes: number } {
+  if (scrubbedOnExit) {
+    return { scrubbedFiles: 0, scrubbedBytes: 0 };
+  }
+  scrubbedOnExit = true;
+  nativeLoopback.stop();
+  publicTunnel.stop();
+  globalShortcut.unregisterAll();
+  const res = scrubAndRemoveDirSync(runtimeDir.dir);
+  return {
+    scrubbedFiles: res.filesScrubbed,
+    scrubbedBytes: res.bytesScrubbed,
+  };
+}
+
+async function createMainWindow(): Promise<void> {
+  // Non-persistent in-memory partition: cache disabled, zero disk cookies/storage
+  ephemeralSession = session.fromPartition('ephemeral-nullmesh', { cache: false });
+
+  // Grant mic/cam/display permissions seamlessly without persisting permission DB
+  ephemeralSession.setPermissionRequestHandler((_wc, permission, callback) => {
+    const allowed =
+      permission === 'media' ||
+      permission === 'display-capture' ||
+      permission === 'speaker-selection' ||
+      permission === 'mediaKeySystem' ||
+      permission === 'clipboard-sanitized-write';
+    callback(allowed);
+  });
+
+  registerUnrestrictedDisplayMediaHandler(
+    ephemeralSession,
+    () => pendingDisplaySourceId,
+    () => {
+      pendingDisplaySourceId = null;
+    }
+  );
+
+  mainWindow = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    minWidth: 1024,
+    minHeight: 680,
+    backgroundColor: '#0e1015',
+    title: 'NullMesh — Ephemeral P2P Encrypted Voice & Stage',
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      session: ephemeralSession,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+      spellcheck: false,
+      devTools: process.env.NODE_ENV === 'development',
+    },
+  });
+
+  // Explicitly ensure zero capture-blocking / DRM blackout
+  mainWindow.setContentProtection(false);
+
+  const devUrl = process.env.NULLMESH_DEV_URL;
+  if (devUrl) {
+    await mainWindow.loadURL(devUrl);
+  } else {
+    const indexHtml = path.join(__dirname, '../dist/index.html');
+    await mainWindow.loadFile(indexHtml);
+  }
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('nullmesh:platform-info', async () => {
+    return probePlatformMediaCapabilities(runtimeDir.isRamBacked);
+  });
+
+  ipcMain.handle('nullmesh:list-sources', async () => {
+    return listDesktopCaptureSources();
+  });
+
+  ipcMain.handle('nullmesh:select-source', (_event, sourceId: string | null) => {
+    pendingDisplaySourceId = sourceId;
+  });
+
+  ipcMain.handle('nullmesh:set-ptt-hotkey', (_event, accelerator: string | null) => {
+    if (registeredPttAccelerator) {
+      globalShortcut.unregister(registeredPttAccelerator);
+      registeredPttAccelerator = null;
+    }
+    if (!accelerator) return true;
+
+    try {
+      const ok = globalShortcut.register(accelerator, () => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        mainWindow.webContents.send('nullmesh:ptt-event', true);
+        if (pttReleaseTimer) clearTimeout(pttReleaseTimer);
+        // Electron globalShortcut fires on keydown; hold gate open for 260ms repeat window
+        pttReleaseTimer = setTimeout(() => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('nullmesh:ptt-event', false);
+          }
+        }, 260);
+      });
+      if (ok) {
+        registeredPttAccelerator = accelerator;
+      }
+      return ok;
+    } catch {
+      return false;
+    }
+  });
+
+  ipcMain.handle(
+    'nullmesh:start-embedded-signaling',
+    async (_event, host = '127.0.0.1', port = 8443) => {
+      if (!embeddedSignaling) {
+        try {
+          embeddedSignaling = await createSignalingServer({ host, port });
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === 'EADDRINUSE' && port !== 0) {
+            embeddedSignaling = await createSignalingServer({ host, port: 0 });
+          } else {
+            throw err;
+          }
+        }
+      }
+      const metrics = embeddedSignaling.getMetrics();
+      return {
+        running: true,
+        url: embeddedSignaling.url,
+        port: embeddedSignaling.port,
+        activeRooms: metrics.activeRooms,
+        activePeers: metrics.activePeers,
+      };
+    }
+  );
+
+  ipcMain.handle('nullmesh:stop-embedded-signaling', async () => {
+    if (embeddedSignaling) {
+      await embeddedSignaling.destroy();
+      embeddedSignaling = null;
+    }
+  });
+
+  ipcMain.handle('nullmesh:read-clipboard', () => {
+    try {
+      return clipboard.readText();
+    } catch {
+      return '';
+    }
+  });
+
+  ipcMain.handle('nullmesh:write-clipboard', (_event, text: string) => {
+    try {
+      clipboard.writeText(text);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
+  ipcMain.handle('nullmesh:start-native-audio-loopback', async () => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return { active: false, backend: 'none', error: 'No active window' };
+    }
+    return nativeLoopback.start(mainWindow.webContents);
+  });
+
+  ipcMain.handle('nullmesh:stop-native-audio-loopback', () => {
+    nativeLoopback.stop();
+  });
+
+  ipcMain.handle('nullmesh:start-public-tunnel', async (_event, port = 8443) => {
+    return publicTunnel.start(port);
+  });
+
+  ipcMain.handle('nullmesh:stop-public-tunnel', () => {
+    publicTunnel.stop();
+  });
+
+  ipcMain.handle(
+    'nullmesh:one-off-export',
+    async (
+      _event,
+      payload: { suggestedFilename: string; content: string; format: 'txt' | 'json' }
+    ) => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        return { saved: false, cancelled: true };
+      }
+      const result = await dialog.showSaveDialog(mainWindow, {
+        title: 'One-Off Ephemeral Transcript Export',
+        defaultPath: payload.suggestedFilename,
+        filters: [
+          payload.format === 'json'
+            ? { name: 'JSON Transcript', extensions: ['json'] }
+            : { name: 'Text Transcript', extensions: ['txt'] },
+        ],
+      });
+      if (result.canceled || !result.filePath) {
+        return { saved: false, cancelled: true };
+      }
+      // Single explicit user-initiated write; path is immediately discarded
+      fs.writeFileSync(result.filePath, payload.content, { encoding: 'utf8', mode: 0o600 });
+      return { saved: true, cancelled: false };
+    }
+  );
+
+  ipcMain.handle('nullmesh:panic-wipe', async (_event, quitAfterWipe = false) => {
+    nativeLoopback.stop();
+    publicTunnel.stop();
+    if (pttReleaseTimer) {
+      clearTimeout(pttReleaseTimer);
+      pttReleaseTimer = null;
+    }
+    if (registeredPttAccelerator) {
+      globalShortcut.unregister(registeredPttAccelerator);
+      registeredPttAccelerator = null;
+    }
+
+    if (embeddedSignaling) {
+      await embeddedSignaling.destroy();
+      embeddedSignaling = null;
+    }
+
+    try {
+      clipboard.clear();
+    } catch {
+      // ignore
+    }
+
+    if (ephemeralSession) {
+      try {
+        await ephemeralSession.clearStorageData();
+        await ephemeralSession.clearCache();
+        await ephemeralSession.clearHostResolverCache();
+      } catch {
+        // ignore
+      }
+    }
+
+    if (quitAfterWipe) {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.destroy();
+      }
+      const scrub = performFinalScrubSync();
+      app.exit(0);
+      return scrub;
+    }
+
+    return { scrubbedFiles: 0, scrubbedBytes: 0 };
+  });
+}
+
+app.on('open-url', (event, url) => {
+  event.preventDefault();
+  if (url.startsWith('nullmesh://join') && mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('nullmesh:deep-link', url);
+  }
+});
+
+app.whenReady().then(async () => {
+  registerIpcHandlers();
+  await createMainWindow();
+  const argInvite = process.argv.find((a) => a.startsWith('nullmesh://join'));
+  if (argInvite && mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.once('did-finish-load', () => {
+      mainWindow?.webContents.send('nullmesh:deep-link', argInvite);
+    });
+  }
+});
+
+app.on('window-all-closed', () => {
+  app.quit();
+});
+
+app.on('before-quit', async () => {
+  nativeLoopback.stop();
+  publicTunnel.stop();
+  if (embeddedSignaling) {
+    await embeddedSignaling.destroy();
+    embeddedSignaling = null;
+  }
+});
+
+app.on('will-quit', () => {
+  performFinalScrubSync();
+});
+
+process.on('SIGINT', () => {
+  performFinalScrubSync();
+  process.exit(0);
+});
+
+process.on('SIGTERM', () => {
+  performFinalScrubSync();
+  process.exit(0);
+});

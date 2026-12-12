@@ -1,0 +1,476 @@
+import React, { useEffect, useState } from 'react';
+import {
+  ShieldCheck,
+  Radio,
+  Lock,
+  Cpu,
+  PlusCircle,
+  LogIn,
+  ChevronDown,
+  ChevronUp,
+  Globe,
+  Wifi,
+  ClipboardPaste,
+} from 'lucide-react';
+import type {
+  AudioProfileId,
+  PlatformCaptureInfo,
+  VideoCodecPreference,
+  VideoPresetId,
+} from '@nullmesh/core';
+import type { JoinRoomConfig } from '../webrtc/peerMesh.js';
+
+interface RoomGateProps {
+  platformInfo: PlatformCaptureInfo | null;
+  joining: boolean;
+  error: string | null;
+  onJoinOrCreate: (config: JoinRoomConfig) => Promise<void>;
+}
+
+export const RoomGate: React.FC<RoomGateProps> = ({
+  platformInfo,
+  joining,
+  error,
+  onJoinOrCreate,
+}) => {
+  const [displayName, setDisplayName] = useState('Dylan');
+  const [inviteInput, setInviteInput] = useState('');
+  const [clipboardInvite, setClipboardInvite] = useState<string | null>(null);
+  const [publicOnline, setPublicOnline] = useState(true);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+
+  useEffect(() => {
+    const checkClipboard = async () => {
+      if (!window.nullmeshAPI?.isElectron) return;
+      try {
+        const text = (await window.nullmeshAPI.readClipboardText()).trim();
+        setClipboardInvite(text.startsWith('nullmesh://join') ? text : null);
+      } catch {
+        // ignore
+      }
+    };
+    void checkClipboard();
+    window.addEventListener('focus', checkClipboard);
+    return () => window.removeEventListener('focus', checkClipboard);
+  }, []);
+
+  const [signalingUrl, setSignalingUrl] = useState('ws://127.0.0.1:8443');
+  const [stunUrl, setStunUrl] = useState(
+    'stun:stun.l.google.com:19302, stun:stun1.l.google.com:19302, stun:stun.cloudflare.com:3478'
+  );
+  const [turnUrl, setTurnUrl] = useState('');
+  const [turnUser, setTurnUser] = useState('');
+  const [turnCredential, setTurnCredential] = useState('');
+  const [maxScreenSlots, setMaxScreenSlots] = useState<number>(6);
+  const [preferredCodec, setPreferredCodec] = useState<VideoCodecPreference>('av1');
+  const [screenPresetId, setScreenPresetId] = useState<VideoPresetId>('1440p60-high');
+  const [audioProfileId, setAudioProfileId] = useState<AudioProfileId>('voice-clean');
+  const [uplinkCapKbps, setUplinkCapKbps] = useState(25000);
+
+  const buildIceServers = (): RTCIceServer[] => {
+    const servers: RTCIceServer[] = [];
+    const stunList = stunUrl
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (stunList.length > 0) {
+      servers.push({ urls: stunList });
+    }
+    if (turnUrl.trim()) {
+      servers.push({
+        urls: turnUrl.trim(),
+        username: turnUser.trim() || undefined,
+        credential: turnCredential.trim() || undefined,
+      });
+    }
+    return servers;
+  };
+
+  const submit = async (createNew: boolean, explicitInvite?: string) => {
+    await onJoinOrCreate({
+      displayName,
+      signalingUrl,
+      inviteInput: createNew ? undefined : (explicitInvite ?? inviteInput),
+      publicOnline,
+      iceServers: buildIceServers(),
+      maxScreenSlots,
+      preferredCodec,
+      screenPresetId,
+      audioProfileId,
+      uplinkCapKbps,
+    });
+  };
+
+  const handlePasteAndJoin = async () => {
+    let text = '';
+    if (window.nullmeshAPI?.isElectron) {
+      text = (await window.nullmeshAPI.readClipboardText()).trim();
+    } else if (navigator.clipboard?.readText) {
+      text = (await navigator.clipboard.readText()).trim();
+    }
+    if (!text) return;
+    setInviteInput(text);
+    await submit(false, text);
+  };
+
+  const topEncoder = platformInfo?.encoders[0];
+
+  return (
+    <div className="gate-container">
+      <div className="gate-card">
+        <div>
+          <div className="gate-header">
+            <div className="brand-badge">N</div>
+            <div>
+              <h1 className="gate-title">NullMesh</h1>
+              <div style={{ fontSize: 12, color: 'var(--cyan)' }}>
+                Zero-Trace · E2EE P2P Voice &amp; Stage (Up to 6 Peers)
+              </div>
+            </div>
+          </div>
+
+          <p className="gate-subtitle">
+            RAM-only rooms with zero logs, zero disk writes, and unrestricted AV1 screen sharing.
+            Create a room to get one shareable invite link, or paste a friend&apos;s link below.
+          </p>
+
+          {error && (
+            <div className="error-banner" style={{ marginBottom: 14 }}>
+              {error}
+            </div>
+          )}
+
+          <div className="field-group">
+            <label className="field-label">Your Name</label>
+            <input
+              className="text-input"
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+              placeholder="Display name (RAM-only)"
+              maxLength={32}
+            />
+          </div>
+
+          {/* 1-Click Create Room Box */}
+          <div
+            style={{
+              background: 'var(--bg-panel)',
+              border: '1px solid var(--border-subtle)',
+              borderRadius: 12,
+              padding: 14,
+              marginBottom: 12,
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                marginBottom: 10,
+                gap: 8,
+              }}
+            >
+              <strong style={{ fontSize: 13.5 }}>Host a New Room</strong>
+              {window.nullmeshAPI?.isElectron && (
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    type="button"
+                    className={`btn ${publicOnline ? 'btn-primary' : 'btn-secondary'}`}
+                    style={{ padding: '4px 9px', fontSize: 11 }}
+                    onClick={() => setPublicOnline(true)}
+                  >
+                    <Globe size={12} />
+                    Online Link
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn ${!publicOnline ? 'btn-primary' : 'btn-secondary'}`}
+                    style={{ padding: '4px 9px', fontSize: 11 }}
+                    onClick={() => setPublicOnline(false)}
+                  >
+                    <Wifi size={12} />
+                    LAN / Local
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 10 }}>
+              {window.nullmeshAPI?.isElectron && publicOnline
+                ? 'Automatically opens a private invite link so friends anywhere can join in 1 click—no port forwarding needed.'
+                : 'Runs strictly on your local network / custom signaling URL.'}
+            </div>
+
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ width: '100%' }}
+              disabled={joining}
+              onClick={() => void submit(true)}
+            >
+              <PlusCircle size={16} />
+              {joining
+                ? publicOnline && window.nullmeshAPI?.isElectron
+                  ? 'Opening Room & Invite Link...'
+                  : 'Starting Room...'
+                : 'Create Room'}
+            </button>
+          </div>
+
+          {/* 1-Click Join Room Box */}
+          <div
+            style={{
+              background: 'var(--bg-panel)',
+              border: '1px solid var(--border-subtle)',
+              borderRadius: 12,
+              padding: 14,
+              marginBottom: 12,
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                marginBottom: 8,
+              }}
+            >
+              <strong style={{ fontSize: 13.5 }}>Join a Friend&apos;s Room</strong>
+              <button
+                type="button"
+                className={`btn ${clipboardInvite ? 'btn-primary' : 'btn-secondary'}`}
+                style={{ padding: '4px 10px', fontSize: 11.5 }}
+                disabled={joining}
+                onClick={() =>
+                  void (clipboardInvite ? submit(false, clipboardInvite) : handlePasteAndJoin())
+                }
+              >
+                <ClipboardPaste size={13} />
+                {clipboardInvite ? 'Join Copied Room (1-Click)' : 'Paste & Join'}
+              </button>
+            </div>
+            <div className="input-row">
+              <input
+                className="text-input"
+                value={inviteInput}
+                onChange={(e) => setInviteInput(e.target.value)}
+                placeholder="Or paste nullmesh://join?... invite link"
+              />
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ whiteSpace: 'nowrap' }}
+                disabled={joining || !inviteInput.trim()}
+                onClick={() => void submit(false)}
+              >
+                <LogIn size={15} />
+                Join
+              </button>
+            </div>
+          </div>
+
+          {/* Collapsible Advanced Settings */}
+          <button
+            type="button"
+            className="btn btn-secondary"
+            style={{ width: '100%', justifyContent: 'space-between', fontSize: 12 }}
+            onClick={() => setShowAdvanced((v) => !v)}
+          >
+            <span>Advanced Quality, Codec, Slots &amp; Server Settings</span>
+            {showAdvanced ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+          </button>
+
+          {showAdvanced && (
+            <div
+              style={{
+                marginTop: 10,
+                padding: 12,
+                background: 'var(--bg-panel)',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: 10,
+              }}
+            >
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <div className="field-group">
+                  <label className="field-label">Video Codec</label>
+                  <select
+                    className="select-input"
+                    value={preferredCodec}
+                    onChange={(e) => setPreferredCodec(e.target.value as VideoCodecPreference)}
+                  >
+                    <option value="av1">AV1 (HW/SVT Priority)</option>
+                    <option value="hevc">HEVC / H.265</option>
+                    <option value="h264">H.264 High</option>
+                    <option value="vp9">VP9</option>
+                  </select>
+                </div>
+                <div className="field-group">
+                  <label className="field-label">Screen Preset</label>
+                  <select
+                    className="select-input"
+                    value={screenPresetId}
+                    onChange={(e) => setScreenPresetId(e.target.value as VideoPresetId)}
+                  >
+                    <option value="4k60">4K60 (28 Mbps)</option>
+                    <option value="1440p60-high">1440p60 High (16 Mbps)</option>
+                    <option value="1440p60-balanced">1440p60 Balanced (10 Mbps)</option>
+                    <option value="1080p60-ultra">1080p60 Ultra (10 Mbps)</option>
+                    <option value="1080p60-balanced">1080p60 Balanced (6 Mbps)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
+                <div className="field-group">
+                  <label className="field-label">Audio Mode</label>
+                  <select
+                    className="select-input"
+                    value={audioProfileId}
+                    onChange={(e) => setAudioProfileId(e.target.value as AudioProfileId)}
+                  >
+                    <option value="voice-clean">Voice (96k)</option>
+                    <option value="music-128">Music (128k Stereo)</option>
+                    <option value="studio-256">Studio (256k Stereo)</option>
+                  </select>
+                </div>
+                <div className="field-group">
+                  <label className="field-label">Screen Slots</label>
+                  <select
+                    className="select-input"
+                    value={maxScreenSlots}
+                    onChange={(e) => setMaxScreenSlots(Number(e.target.value))}
+                  >
+                    <option value={1}>1 Concurrent</option>
+                    <option value={2}>2 Concurrent</option>
+                    <option value={3}>3 Concurrent</option>
+                    <option value={4}>4 Concurrent</option>
+                    <option value={6}>6 Concurrent (All Peers)</option>
+                  </select>
+                </div>
+                <div className="field-group">
+                  <label className="field-label">Uplink Cap (kbps)</label>
+                  <input
+                    type="number"
+                    className="text-input"
+                    value={uplinkCapKbps}
+                    min={2000}
+                    max={150000}
+                    step={1000}
+                    onChange={(e) => setUplinkCapKbps(Number(e.target.value))}
+                  />
+                </div>
+              </div>
+
+              <div className="field-group" style={{ marginBottom: 8 }}>
+                <label className="field-label">Custom Signaling URL (Optional)</label>
+                <input
+                  className="text-input"
+                  value={signalingUrl}
+                  onChange={(e) => setSignalingUrl(e.target.value)}
+                  placeholder="ws://127.0.0.1:8443"
+                />
+              </div>
+
+              <div className="field-group" style={{ marginBottom: 0 }}>
+                <label className="field-label">
+                  <Radio size={11} style={{ marginRight: 5, verticalAlign: 'middle' }} />
+                  STUN / Optional TURN
+                </label>
+                <input
+                  className="text-input"
+                  style={{ marginBottom: 6, fontSize: 12 }}
+                  value={stunUrl}
+                  onChange={(e) => setStunUrl(e.target.value)}
+                  placeholder="stun:stun.l.google.com:19302"
+                />
+                <input
+                  className="text-input"
+                  style={{ marginBottom: 6, fontSize: 12 }}
+                  value={turnUrl}
+                  onChange={(e) => setTurnUrl(e.target.value)}
+                  placeholder="Optional: turn:relay.example.com:3478"
+                />
+                {turnUrl.trim() && (
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                    <input
+                      className="text-input"
+                      style={{ fontSize: 12 }}
+                      value={turnUser}
+                      onChange={(e) => setTurnUser(e.target.value)}
+                      placeholder="TURN user"
+                    />
+                    <input
+                      type="password"
+                      className="text-input"
+                      style={{ fontSize: 12 }}
+                      value={turnCredential}
+                      onChange={(e) => setTurnCredential(e.target.value)}
+                      placeholder="TURN secret"
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="status-panel">
+          <div style={{ fontWeight: 700, fontSize: 13, display: 'flex', alignItems: 'center', gap: 8 }}>
+            <ShieldCheck size={16} color="#5fe094" />
+            Zero-Trace &amp; Media Readiness
+          </div>
+
+          <div className="status-row">
+            <span>Disk Persistence</span>
+            <span className="pill pill-green">DISABLED (RAM-ONLY)</span>
+          </div>
+          <div className="status-row">
+            <span>DRM / HDCP / Blackout</span>
+            <span className="pill pill-cyan">NONE (UNRESTRICTED)</span>
+          </div>
+          <div className="status-row">
+            <span>Media E2EE</span>
+            <span className="pill pill-green">DTLS-SRTP + SFrame AES-GCM</span>
+          </div>
+          <div className="status-row">
+            <span>Room Mesh Cap</span>
+            <span className="pill">6 Peers Max</span>
+          </div>
+          <div className="status-row">
+            <span>Capture Backend</span>
+            <span className="pill">
+              {platformInfo ? platformInfo.displayServer : 'browser-display'}
+            </span>
+          </div>
+          <div className="status-row">
+            <span>Audio Backend</span>
+            <span className="pill">
+              {platformInfo ? platformInfo.audioBackend : 'web-audio'}
+            </span>
+          </div>
+          <div className="status-row">
+            <span>Runtime Backing</span>
+            <span className={`pill ${platformInfo?.isRamTempBacked ? 'pill-green' : 'pill-amber'}`}>
+              {platformInfo?.isRamTempBacked ? '/dev/shm RAM' : 'Ephemeral Partition'}
+            </span>
+          </div>
+          <div className="status-row">
+            <span>Primary Encoder</span>
+            <span className="pill">
+              <Cpu size={11} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+              {topEncoder
+                ? `${topEncoder.codec.toUpperCase()} (${topEncoder.implementation})`
+                : 'AV1 WebRTC'}
+            </span>
+          </div>
+
+          <div style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.4, marginTop: 4 }}>
+            <Lock size={11} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+            Signaling sees only a SHA-256 hash of your room secret; all SDP, ICE, chat, voice, and
+            screen streams are encrypted end-to-end.
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,91 @@
+import { describe, expect, it } from 'vitest';
+import {
+  EphemeralChatStore,
+  PanicWipeRegistry,
+  ZeroizeBuffer,
+} from '@nullmesh/core';
+
+describe('ZeroizeBuffer & EphemeralChatStore & PanicWipeRegistry', () => {
+  it('allocates, reads, and two-pass zeroes raw secret buffers', () => {
+    const buf = ZeroizeBuffer.fromUtf8('super-secret-room-key-material');
+    const rawView = buf.view();
+    expect(buf.isZeroed()).toBe(false);
+    expect(buf.toUtf8()).toBe('super-secret-room-key-material');
+    expect(rawView.some((b) => b !== 0)).toBe(true);
+
+    const wipedBytes = buf.zeroize();
+    expect(wipedBytes).toBeGreaterThan(0);
+    expect(buf.isZeroed()).toBe(true);
+    // Underlying typed array view held by caller must also be zeroed
+    expect(rawView.every((b) => b === 0)).toBe(true);
+    expect(() => buf.view()).toThrow(/wiped/i);
+  });
+
+  it('evicts oldest ring buffer entries and zeroes evicted secret buffers', () => {
+    const store = new EphemeralChatStore(3);
+    store.push({ id: '1', senderId: 'a', senderName: 'A', text: 'first-secret' });
+    const firstRaw = store.getActiveBuffers()[0]!.view();
+
+    store.push({ id: '2', senderId: 'b', senderName: 'B', text: 'second-secret' });
+    store.push({ id: '3', senderId: 'c', senderName: 'C', text: 'third-secret' });
+    expect(store.size).toBe(3);
+
+    // 4th message evicts slot 1 and must zeroize its underlying buffer
+    store.push({ id: '4', senderId: 'd', senderName: 'D', text: 'fourth-secret' });
+    expect(store.size).toBe(3);
+    expect(store.totalEvicted).toBe(1);
+    expect(firstRaw.every((b) => b === 0)).toBe(true);
+
+    const visible = store.listMessages().map((m) => m.text);
+    expect(visible).toEqual(['second-secret', 'third-secret', 'fourth-secret']);
+
+    const exported = store.serializeForOneOffExport('TestRoom', 'txt');
+    expect(exported).toContain('fourth-secret');
+
+    const wiped = store.wipe();
+    expect(wiped).toBeGreaterThan(0);
+    expect(store.size).toBe(0);
+    expect(store.listMessages()).toEqual([]);
+  });
+
+  it('PanicWipeRegistry zeroes all buffers, wipes stores, drops connections, and runs hooks', () => {
+    const registry = new PanicWipeRegistry();
+    const secretA = registry.registerBuffer(ZeroizeBuffer.random(32));
+    const secretB = registry.registerBuffer(ZeroizeBuffer.fromUtf8('ephemeral-token'));
+    const rawA = secretA.view();
+
+    const chat = new EphemeralChatStore(10);
+    chat.push({ id: 'm1', senderId: 'p1', senderName: 'Peer1', text: 'sensitive-chat-line' });
+    const chatRaw = chat.getActiveBuffers()[0]!.view();
+    registry.registerStore(chat);
+
+    let closedCount = 0;
+    registry.registerConnection({
+      close() {
+        closedCount++;
+      },
+    });
+    registry.registerConnection({
+      close() {
+        throw new Error('socket already dead');
+      },
+    });
+
+    let hookRan = false;
+    registry.registerHook(() => {
+      hookRan = true;
+    });
+
+    const report = registry.panicWipe();
+    expect(report.buffersZeroed).toBe(2);
+    expect(report.storesWiped).toBe(1);
+    expect(report.connectionsDropped).toBe(2);
+    expect(report.hooksExecuted).toBe(1);
+    expect(closedCount).toBe(1);
+    expect(hookRan).toBe(true);
+    expect(rawA.every((b) => b === 0)).toBe(true);
+    expect(chatRaw.every((b) => b === 0)).toBe(true);
+    expect(secretB.isZeroed()).toBe(true);
+    expect(chat.size).toBe(0);
+  });
+});

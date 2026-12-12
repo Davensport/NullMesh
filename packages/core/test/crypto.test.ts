@@ -1,0 +1,154 @@
+import { describe, expect, it } from 'vitest';
+import {
+  EphemeralIdentity,
+  ReplayGuard,
+  SFrameCryptoEngine,
+  decryptEnvelope,
+  deriveRendezvousToken,
+  deriveRoomMediaKeyMaterial,
+  deriveRoomSignalingKey,
+  encryptEnvelope,
+  formatRoomInviteUri,
+  generateRoomInvite,
+  parseRoomInvite,
+  parseRoomInviteDetails,
+} from '@nullmesh/core';
+
+describe('E2EE Room Secrets, ECDH P-256 Pairwise Keys, ReplayGuard, and SFrame', () => {
+  it('generates/parses invite URIs and isolates opaque rendezvous tokens', async () => {
+    const invite = await generateRoomInvite();
+    expect(invite.uri.startsWith('nullmesh://join#')).toBe(true);
+    expect(invite.rendezvousToken).toMatch(/^[a-f0-9]{64}$/);
+    expect(invite.uri).not.toContain(invite.rendezvousToken);
+
+    const parsed = parseRoomInvite(invite.uri);
+    expect(parsed.view()).toEqual(invite.secret.view());
+    expect(await deriveRendezvousToken(parsed)).toBe(invite.rendezvousToken);
+
+    expect(() => parseRoomInvite('nullmesh://join#bad!')).toThrow();
+    expect(() => parseRoomInvite('nullmesh://join#AQID')).toThrow();
+
+    // Single-link invite embedding public WSS signaling URL
+    const publicUri = formatRoomInviteUri(invite.secret, 'wss://abc123.app.lhr.life');
+    expect(publicUri).toContain('nullmesh://join?s=wss%3A%2F%2Fabc123.app.lhr.life#');
+    const details = parseRoomInviteDetails(publicUri);
+    expect(details.signalingUrl).toBe('wss://abc123.app.lhr.life');
+    expect(details.secret.view()).toEqual(invite.secret.view());
+    details.secret.zeroize();
+
+    // Loopback URLs are omitted from invite URI
+    const loopbackUri = formatRoomInviteUri(invite.secret, 'ws://127.0.0.1:8443');
+    expect(loopbackUri.startsWith('nullmesh://join#')).toBe(true);
+
+    // Non-WebSocket schemes must be rejected
+    expect(() =>
+      parseRoomInviteDetails(`nullmesh://join?s=https://evil.example#${invite.secret.toBase64Url()}`)
+    ).toThrow(/Unsupported signaling protocol/i);
+
+    invite.secret.zeroize();
+    parsed.zeroize();
+  });
+
+  it('encrypts/decrypts blind signaling & ECDH P-256 pairwise envelopes with tamper & replay rejection', async () => {
+    const invite = await generateRoomInvite();
+    const sigKey = await deriveRoomSignalingKey(invite.secret);
+
+    const aad = `sig:${invite.rendezvousToken}:peerA:peerB`;
+    const env = await encryptEnvelope(sigKey, { kind: 'ice', candidate: null }, aad, 1);
+    const guard = new ReplayGuard();
+
+    const dec = await decryptEnvelope<{ kind: string }>(sigKey, env, aad, {
+      guard,
+      streamKey: 'peerA',
+    });
+    expect(dec.kind).toBe('ice');
+
+    // Replay with same seq=1 must reject
+    await expect(
+      decryptEnvelope(sigKey, env, aad, { guard, streamKey: 'peerA' })
+    ).rejects.toThrow(/Replay/i);
+
+    // Tampered AAD must reject
+    await expect(
+      decryptEnvelope(sigKey, { ...env, seq: 2 }, `${aad}-wrong`)
+    ).rejects.toThrow();
+
+    // Pairwise ECDH P-256 agreement between Alice and Bob
+    const alice = await EphemeralIdentity.create();
+    const bob = await EphemeralIdentity.create();
+
+    const aliceKey = await alice.derivePeerKey(
+      bob.publicKeyBase64Url,
+      invite.rendezvousToken,
+      'alice',
+      'bob'
+    );
+    const bobKey = await bob.derivePeerKey(
+      alice.publicKeyBase64Url,
+      invite.rendezvousToken,
+      'bob',
+      'alice'
+    );
+
+    const chatEnv = await encryptEnvelope(
+      aliceKey,
+      { kind: 'chat', text: 'Zero trace hello' },
+      'dc:chat',
+      1
+    );
+    const plain = await decryptEnvelope<{ kind: string; text: string }>(bobKey, chatEnv, 'dc:chat');
+    expect(plain.text).toBe('Zero trace hello');
+
+    alice.wipe();
+    bob.wipe();
+    invite.secret.zeroize();
+  });
+
+  it('encrypts SFrame media frames preserving unencrypted header and revoking rotated epochs', async () => {
+    const invite = await generateRoomInvite();
+    const epoch1 = await deriveRoomMediaKeyMaterial(invite.secret, 1);
+    const epoch2 = await deriveRoomMediaKeyMaterial(invite.secret, 2);
+
+    const senderEngine = new SFrameCryptoEngine();
+    const receiverEngine = new SFrameCryptoEngine();
+
+    await senderEngine.setEpochKey(1, epoch1.keyBytes.view(), epoch1.baseSalt.view(), true);
+    await receiverEngine.setEpochKey(1, epoch1.keyBytes.view(), epoch1.baseSalt.view(), true);
+
+    // Simulate Opus frame with 1-byte TOC header preserved
+    const opusFrame = new Uint8Array([0xfc, 11, 22, 33, 44, 55, 66, 77]);
+    const encrypted = await senderEngine.encryptFrame(opusFrame, 'peer-1', 1);
+    expect(encrypted[0]).toBe(0xfc); // unencrypted TOC preserved
+    expect(encrypted.byteLength).toBeGreaterThan(opusFrame.byteLength);
+
+    const decrypted = await receiverEngine.decryptFrame(encrypted, 'peer-1', 1);
+    expect(decrypted.epoch).toBe(1);
+    expect(decrypted.frame).toEqual(opusFrame);
+
+    // Replay of same frame must fail
+    await expect(receiverEngine.decryptFrame(encrypted, 'peer-1', 1)).rejects.toThrow(/replay/i);
+
+    // Rotate to epoch 2 without retaining epoch 1 -> old epoch 1 key is wiped & rejected
+    await senderEngine.rotateEpoch(2, epoch2.keyBytes.view(), epoch2.baseSalt.view(), false);
+    await receiverEngine.rotateEpoch(2, epoch2.keyBytes.view(), epoch2.baseSalt.view(), false);
+    expect(senderEngine.hasEpoch(1)).toBe(false);
+    expect(receiverEngine.hasEpoch(1)).toBe(false);
+
+    const videoFrame = new Uint8Array([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]);
+    const enc2 = await senderEngine.encryptFrame(videoFrame, 'peer-1', 0);
+    const dec2 = await receiverEngine.decryptFrame(enc2, 'peer-1', 0);
+    expect(dec2.epoch).toBe(2);
+    expect(dec2.frame).toEqual(videoFrame);
+
+    // Late epoch 1 frame must be rejected after rotation
+    await expect(receiverEngine.decryptFrame(encrypted, 'peer-1', 1)).rejects.toThrow(/epoch/i);
+
+    senderEngine.destroy();
+    receiverEngine.destroy();
+    epoch1.keyBytes.zeroize();
+    epoch1.baseSalt.zeroize();
+    epoch2.keyBytes.zeroize();
+    epoch2.baseSalt.zeroize();
+    invite.secret.zeroize();
+  });
+});

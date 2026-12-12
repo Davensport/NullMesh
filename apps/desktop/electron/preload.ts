@@ -1,0 +1,99 @@
+import { contextBridge, ipcRenderer } from 'electron';
+import type { PlatformCaptureInfo } from '@nullmesh/core';
+import type { DesktopCaptureSourceItem } from './platformCapture.js';
+import type { LoopbackStartResult } from './nativeAudioLoopback.js';
+import type { PublicTunnelResult } from './publicTunnel.js';
+
+export interface EmbeddedSignalingStatus {
+  running: boolean;
+  url: string | null;
+  port: number;
+  activeRooms: number;
+  activePeers: number;
+}
+
+export interface NullMeshDesktopAPI {
+  isElectron: true;
+  getPlatformInfo(): Promise<PlatformCaptureInfo>;
+  listCaptureSources(): Promise<DesktopCaptureSourceItem[]>;
+  selectDisplaySource(sourceId: string | null): Promise<void>;
+  setPttHotkey(accelerator: string | null): Promise<boolean>;
+  onPttStateChange(listener: (pressed: boolean) => void): () => void;
+  startEmbeddedSignaling(host?: string, port?: number): Promise<EmbeddedSignalingStatus>;
+  stopEmbeddedSignaling(): Promise<void>;
+  startNativeAudioLoopback(): Promise<LoopbackStartResult>;
+  stopNativeAudioLoopback(): Promise<void>;
+  startPublicTunnel(port?: number): Promise<PublicTunnelResult>;
+  stopPublicTunnel(): Promise<void>;
+  readClipboardText(): Promise<string>;
+  writeClipboardText(text: string): Promise<boolean>;
+  onDeepLink(listener: (inviteUri: string) => void): () => void;
+  onLoopbackPcm(listener: (pcm: Uint8Array) => void): () => void;
+  oneOffExport(payload: {
+    suggestedFilename: string;
+    content: string;
+    format: 'txt' | 'json';
+  }): Promise<{ saved: boolean; cancelled: boolean }>;
+  panicWipe(quitAfterWipe?: boolean): Promise<{ scrubbedFiles: number; scrubbedBytes: number }>;
+}
+
+// Harden renderer environment against accidental Web Storage or IndexedDB disk writes.
+try {
+  const blockedStorage = {
+    get length() {
+      return 0;
+    },
+    clear() {},
+    getItem() {
+      return null;
+    },
+    key() {
+      return null;
+    },
+    removeItem() {},
+    setItem() {
+      throw new Error('NullMesh zero-trace policy blocks persistent Web Storage');
+    },
+  };
+  Object.defineProperty(window, 'localStorage', { value: blockedStorage, configurable: false });
+  Object.defineProperty(window, 'sessionStorage', { value: blockedStorage, configurable: false });
+  Object.defineProperty(window, 'indexedDB', { value: undefined, configurable: false });
+} catch {
+  // Read-only properties in hardened sandboxed contexts are fine
+}
+
+const api: NullMeshDesktopAPI = {
+  isElectron: true,
+  getPlatformInfo: () => ipcRenderer.invoke('nullmesh:platform-info'),
+  listCaptureSources: () => ipcRenderer.invoke('nullmesh:list-sources'),
+  selectDisplaySource: (sourceId) => ipcRenderer.invoke('nullmesh:select-source', sourceId),
+  setPttHotkey: (accelerator) => ipcRenderer.invoke('nullmesh:set-ptt-hotkey', accelerator),
+  onPttStateChange: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, pressed: boolean) => listener(pressed);
+    ipcRenderer.on('nullmesh:ptt-event', handler);
+    return () => ipcRenderer.removeListener('nullmesh:ptt-event', handler);
+  },
+  startEmbeddedSignaling: (host, port) =>
+    ipcRenderer.invoke('nullmesh:start-embedded-signaling', host, port),
+  stopEmbeddedSignaling: () => ipcRenderer.invoke('nullmesh:stop-embedded-signaling'),
+  startNativeAudioLoopback: () => ipcRenderer.invoke('nullmesh:start-native-audio-loopback'),
+  stopNativeAudioLoopback: () => ipcRenderer.invoke('nullmesh:stop-native-audio-loopback'),
+  startPublicTunnel: (port) => ipcRenderer.invoke('nullmesh:start-public-tunnel', port),
+  stopPublicTunnel: () => ipcRenderer.invoke('nullmesh:stop-public-tunnel'),
+  readClipboardText: () => ipcRenderer.invoke('nullmesh:read-clipboard'),
+  writeClipboardText: (text) => ipcRenderer.invoke('nullmesh:write-clipboard', text),
+  onDeepLink: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, uri: string) => listener(uri);
+    ipcRenderer.on('nullmesh:deep-link', handler);
+    return () => ipcRenderer.removeListener('nullmesh:deep-link', handler);
+  },
+  onLoopbackPcm: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, pcm: Uint8Array) => listener(pcm);
+    ipcRenderer.on('nullmesh:loopback-pcm', handler);
+    return () => ipcRenderer.removeListener('nullmesh:loopback-pcm', handler);
+  },
+  oneOffExport: (payload) => ipcRenderer.invoke('nullmesh:one-off-export', payload),
+  panicWipe: (quitAfterWipe = false) => ipcRenderer.invoke('nullmesh:panic-wipe', quitAfterWipe),
+};
+
+contextBridge.exposeInMainWorld('nullmeshAPI', api);

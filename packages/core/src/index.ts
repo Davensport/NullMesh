@@ -1,0 +1,107 @@
+export {
+  ZeroizeBuffer,
+  PanicWipeRegistry,
+  toBase64Url,
+  fromBase64Url,
+  type WipeableStore,
+  type CloseableResource,
+  type PanicWipeReport,
+} from './memory/zeroize.js';
+
+export {
+  EphemeralChatStore,
+  DEFAULT_CHAT_CAPACITY,
+  MAX_CHAT_MESSAGE_BYTES,
+  type EphemeralChatSlot,
+  type EphemeralChatView,
+  type AppendMessageInput,
+} from './memory/ringBuffer.js';
+
+export {
+  ROOM_SECRET_BYTES,
+  INVITE_URI_PREFIX,
+  formatRoomInviteUri,
+  generateRoomInvite,
+  parseRoomInvite,
+  parseRoomInviteDetails,
+  deriveRendezvousToken,
+  deriveRoomSignalingKey,
+  deriveRoomMediaKeyMaterial,
+  EphemeralIdentity,
+  ReplayGuard,
+  encryptEnvelope,
+  decryptEnvelope,
+  type EncryptedEnvelope,
+  type RoomInvite,
+  type ParsedRoomInvite,
+  type MediaEpochMaterial,
+} from './crypto/e2ee.js';
+
+export {
+  SFrameCryptoEngine,
+  SFRAME_HEADER_BYTES,
+  SFRAME_TAG_BYTES,
+} from './crypto/sframe.js';
+
+export {
+  MAX_ROOM_PEERS,
+  MIN_SCREEN_SLOTS,
+  MAX_SCREEN_SLOTS,
+  DEFAULT_SCREEN_SLOTS,
+  isPolitePeer,
+  RoomController,
+  type IceRouteType,
+  type ConnectionLifecycleState,
+  type PeerState,
+  type AddPeerResult,
+} from './room/meshState.js';
+
+export {
+  ScreenShareSlotGuard,
+  type ScreenShareSlotClaim,
+  type SlotClaimResult,
+} from './media/slotGuard.js';
+
+export {
+  VIDEO_PRESETS,
+  AUDIO_PROFILES,
+  orderVideoCodecs,
+  prioritizeVideoCodecInSdp,
+  optimizeOpusSdp,
+  type VideoCodecPreference,
+  type VideoQualityPreset,
+  type VideoPresetId,
+  type AudioProfileId,
+  type AudioProfile,
+  type RtpCodecDescriptor,
+} from './media/codecNegotiator.js';
+
+export {
+  MeshBandwidthController,
+  DEFAULT_SOURCE_SPEC,
+  type ViewerQualityRequest,
+  type PeerEncodingParams,
+  type PeerStatsSample,
+  type PeerBandwidthSnapshot,
+  type MeshBandwidthSummary,
+} from './media/bandwidthController.js';
+
+export {
+  selectBestEncoderChain,
+  describeEncoder,
+  type CaptureBackend,
+  type AudioBackend,
+  type EncoderImplementation,
+  type EncoderCandidate,
+  type PlatformCaptureInfo,
+} from './media/captureAbstraction.js';
+
+export {
+  isValidRoomToken,
+  isValidPeerId,
+  isValidDataChannelPayload,
+  type BlindSignalingPayload,
+  type ClientToServerSignal,
+  type ServerToClientSignal,
+  type PeerDataChannelPayload,
+} from './protocol/messages.js';

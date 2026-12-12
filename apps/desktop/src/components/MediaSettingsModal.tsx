@@ -1,0 +1,428 @@
+import React, { useEffect, useState } from 'react';
+import { X, MonitorUp, RefreshCw, Keyboard } from 'lucide-react';
+import type {
+  AudioProfileId,
+  PlatformCaptureInfo,
+  VideoCodecPreference,
+  VideoPresetId,
+} from '@nullmesh/core';
+import type { DesktopCaptureSourceItem } from '../../electron/platformCapture.js';
+import type { AudioPipelineConfig } from '../webrtc/audioPipeline.js';
+import type { MeshUiState } from '../webrtc/peerMesh.js';
+
+interface MediaSettingsModalProps {
+  open: boolean;
+  mode: 'settings' | 'share-picker';
+  state: MeshUiState;
+  platformInfo: PlatformCaptureInfo | null;
+  audioConfig: AudioPipelineConfig;
+  pttAccelerator: string;
+  onClose: () => void;
+  onUpdateAudioConfig: (patch: Partial<AudioPipelineConfig>) => Promise<void>;
+  onUpdateMediaPrefs: (opts: {
+    preferredCodec?: VideoCodecPreference;
+    screenPresetId?: VideoPresetId;
+    audioProfileId?: AudioProfileId;
+    uplinkCapKbps?: number;
+    maxScreenSlots?: number;
+  }) => Promise<void>;
+  onUpdatePttHotkey: (accel: string) => Promise<void>;
+  onStartShareWithSource: (opts: {
+    sourceId: string | null;
+    presetId: VideoPresetId;
+    captureSystemAudio: boolean;
+  }) => Promise<void>;
+}
+
+export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
+  open,
+  mode,
+  state,
+  platformInfo,
+  audioConfig,
+  pttAccelerator,
+  onClose,
+  onUpdateAudioConfig,
+  onUpdateMediaPrefs,
+  onUpdatePttHotkey,
+  onStartShareWithSource,
+}) => {
+  const [sources, setSources] = useState<DesktopCaptureSourceItem[]>([]);
+  const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
+  const [captureSystemAudio, setCaptureSystemAudio] = useState(true);
+  const [sharePreset, setSharePreset] = useState<VideoPresetId>(state.screenPresetId);
+  const [devices, setDevices] = useState<{
+    audioInputs: MediaDeviceInfo[];
+    audioOutputs: MediaDeviceInfo[];
+    videoInputs: MediaDeviceInfo[];
+  }>({ audioInputs: [], audioOutputs: [], videoInputs: [] });
+  const [pttDraft, setPttDraft] = useState(pttAccelerator);
+
+  const loadSourcesAndDevices = async () => {
+    try {
+      const list = await navigator.mediaDevices.enumerateDevices();
+      setDevices({
+        audioInputs: list.filter((d) => d.kind === 'audioinput'),
+        audioOutputs: list.filter((d) => d.kind === 'audiooutput'),
+        videoInputs: list.filter((d) => d.kind === 'videoinput'),
+      });
+    } catch {
+      // ignore
+    }
+
+    if (window.nullmeshAPI?.isElectron && platformInfo?.displayServer !== 'wayland-pipewire') {
+      try {
+        const srcs = await window.nullmeshAPI.listCaptureSources();
+        setSources(srcs);
+        if (!selectedSourceId && srcs[0]) {
+          setSelectedSourceId(srcs[0].id);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (open) {
+      setSharePreset(state.screenPresetId);
+      void loadSourcesAndDevices();
+    }
+  }, [open]);
+
+  if (!open) return null;
+
+  const isWaylandPortal = platformInfo?.displayServer === 'wayland-pipewire';
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            marginBottom: 16,
+          }}
+        >
+          <h2 style={{ margin: 0, fontSize: 18 }}>
+            {mode === 'share-picker'
+              ? 'Share Screen / Window (Unrestricted, Zero DRM)'
+              : 'Media, Codec, Audio & Hotkey Settings'}
+          </h2>
+          <button type="button" className="btn btn-secondary" onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        {/* Share Picker Section */}
+        <div
+          style={{
+            background: 'var(--bg-panel)',
+            border: '1px solid var(--border-subtle)',
+            borderRadius: 12,
+            padding: 14,
+            marginBottom: 16,
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <strong style={{ fontSize: 13.5 }}>Screen / Window Capture</strong>
+            {!isWaylandPortal && window.nullmeshAPI?.isElectron && (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ padding: '5px 9px', fontSize: 11 }}
+                onClick={() => void loadSourcesAndDevices()}
+              >
+                <RefreshCw size={12} />
+                Refresh Windows
+              </button>
+            )}
+          </div>
+
+          {isWaylandPortal ? (
+            <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', margin: '8px 0 12px' }}>
+              Wayland + PipeWire detected: clicking Start Screen Share opens your{' '}
+              <code>xdg-desktop-portal</code> compositor picker natively for monitor/window/region
+              selection.
+            </p>
+          ) : sources.length > 0 ? (
+            <div className="source-grid">
+              {sources.map((src) => (
+                <button
+                  type="button"
+                  key={src.id}
+                  className={`source-card ${selectedSourceId === src.id ? 'selected' : ''}`}
+                  onClick={() => setSelectedSourceId(src.id)}
+                >
+                  <img src={src.thumbnailDataUrl} alt={src.name} />
+                  <div className="source-card-title">{src.name}</div>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', margin: '8px 0 12px' }}>
+              Browser display capture mode: your OS/browser picker will appear when sharing starts.
+            </p>
+          )}
+
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: '1fr auto auto',
+              gap: 10,
+              alignItems: 'center',
+              marginTop: 8,
+            }}
+          >
+            <select
+              className="select-input"
+              value={sharePreset}
+              onChange={(e) => {
+                const val = e.target.value as VideoPresetId;
+                setSharePreset(val);
+                void onUpdateMediaPrefs({ screenPresetId: val });
+              }}
+            >
+              <option value="4k60">2160p60 (4K · 28 Mbps)</option>
+              <option value="1440p60-high">1440p60 High (16 Mbps)</option>
+              <option value="1440p60-balanced">1440p60 Balanced (10 Mbps)</option>
+              <option value="1080p60-ultra">1080p60 Ultra (10 Mbps)</option>
+              <option value="1080p60-balanced">1080p60 Balanced (6 Mbps)</option>
+              <option value="1080p30">1080p30 (3.5 Mbps)</option>
+              <option value="720p60">720p60 (3.5 Mbps)</option>
+            </select>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+              <input
+                type="checkbox"
+                checked={captureSystemAudio}
+                onChange={(e) => setCaptureSystemAudio(e.target.checked)}
+              />
+              System Audio
+            </label>
+
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() =>
+                void onStartShareWithSource({
+                  sourceId: isWaylandPortal ? null : selectedSourceId,
+                  presetId: sharePreset,
+                  captureSystemAudio,
+                })
+              }
+            >
+              <MonitorUp size={15} />
+              Start Screen Share
+            </button>
+          </div>
+        </div>
+
+        {/* Codec & Bandwidth Guardrails */}
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10, marginBottom: 14 }}>
+          <div className="field-group">
+            <label className="field-label">Video Codec Priority</label>
+            <select
+              className="select-input"
+              value={state.preferredCodec}
+              onChange={(e) =>
+                void onUpdateMediaPrefs({ preferredCodec: e.target.value as VideoCodecPreference })
+              }
+            >
+              <option value="av1">AV1 (NVENC/AMF/VAAPI/SVT)</option>
+              <option value="hevc">HEVC / H.265</option>
+              <option value="h264">H.264 High</option>
+              <option value="vp9">VP9</option>
+            </select>
+          </div>
+
+          <div className="field-group">
+            <label className="field-label">Uplink Budget Cap (kbps)</label>
+            <input
+              type="number"
+              className="text-input"
+              value={state.bandwidthSummary.uplinkCapKbps}
+              min={2000}
+              max={150000}
+              step={1000}
+              onChange={(e) =>
+                void onUpdateMediaPrefs({ uplinkCapKbps: Number(e.target.value) })
+              }
+            />
+          </div>
+
+          <div className="field-group">
+            <label className="field-label">Concurrent Screen Slots</label>
+            <select
+              className="select-input"
+              value={state.maxScreenSlots}
+              onChange={(e) =>
+                void onUpdateMediaPrefs({ maxScreenSlots: Number(e.target.value) })
+              }
+            >
+              <option value={1}>1 Concurrent Share</option>
+              <option value={2}>2 Concurrent (Default)</option>
+              <option value={3}>3 Concurrent Shares</option>
+              <option value={4}>4 Concurrent Shares</option>
+              <option value={6}>6 Concurrent (All Peers)</option>
+            </select>
+          </div>
+        </div>
+
+        {/* Audio Settings */}
+        <div
+          style={{
+            background: 'var(--bg-panel)',
+            border: '1px solid var(--border-subtle)',
+            borderRadius: 12,
+            padding: 14,
+          }}
+        >
+          <strong style={{ fontSize: 13.5, display: 'block', marginBottom: 10 }}>
+            Opus Audio, Voice Processing &amp; Push-To-Talk
+          </strong>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <div className="field-group">
+              <label className="field-label">Opus Bitrate Profile</label>
+              <select
+                className="select-input"
+                value={audioConfig.profileId}
+                onChange={(e) => {
+                  const id = e.target.value as AudioProfileId;
+                  void onUpdateMediaPrefs({ audioProfileId: id });
+                  void onUpdateAudioConfig({ profileId: id });
+                }}
+              >
+                <option value="voice-clean">Clean Voice (96 kbps)</option>
+                <option value="music-128">Music / Media (128 kbps Stereo)</option>
+                <option value="studio-256">Studio Raw (256 kbps Stereo)</option>
+              </select>
+            </div>
+
+            <div className="field-group">
+              <label className="field-label">Input Mode</label>
+              <select
+                className="select-input"
+                value={audioConfig.transmissionMode}
+                onChange={(e) =>
+                  void onUpdateAudioConfig({
+                    transmissionMode: e.target.value as 'vad' | 'ptt',
+                  })
+                }
+              >
+                <option value="vad">Voice Activity Detection (VAD)</option>
+                <option value="ptt">Push-To-Talk (PTT)</option>
+              </select>
+            </div>
+
+            <div className="field-group">
+              <label className="field-label">Microphone Device</label>
+              <select
+                className="select-input"
+                value={audioConfig.inputDeviceId ?? ''}
+                onChange={(e) => void onUpdateAudioConfig({ inputDeviceId: e.target.value })}
+              >
+                <option value="">System Default (WASAPI / PipeWire)</option>
+                {devices.audioInputs.map((d) => (
+                  <option key={d.deviceId} value={d.deviceId}>
+                    {d.label || `Mic ${d.deviceId.slice(0, 8)}`}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="field-group">
+              <label className="field-label">Output Device</label>
+              <select
+                className="select-input"
+                value={audioConfig.outputDeviceId ?? ''}
+                onChange={(e) => void onUpdateAudioConfig({ outputDeviceId: e.target.value })}
+              >
+                <option value="">System Default (WASAPI / PipeWire)</option>
+                {devices.audioOutputs.map((d) => (
+                  <option key={d.deviceId} value={d.deviceId}>
+                    {d.label || `Out ${d.deviceId.slice(0, 8)}`}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', margin: '8px 0 12px', fontSize: 12.5 }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={audioConfig.noiseSuppression}
+                onChange={(e) =>
+                  void onUpdateAudioConfig({ noiseSuppression: e.target.checked })
+                }
+              />
+              Noise Suppression
+            </label>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={audioConfig.echoCancellation}
+                onChange={(e) =>
+                  void onUpdateAudioConfig({ echoCancellation: e.target.checked })
+                }
+              />
+              Echo Cancellation
+            </label>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={audioConfig.autoGainControl}
+                onChange={(e) =>
+                  void onUpdateAudioConfig({ autoGainControl: e.target.checked })
+                }
+              />
+              Auto Gain Control
+            </label>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <div className="field-group">
+              <label className="field-label">
+                VAD Threshold ({audioConfig.vadThresholdDb} dB · Live {state.localMicDb} dB)
+              </label>
+              <input
+                type="range"
+                min={-65}
+                max={-15}
+                value={audioConfig.vadThresholdDb}
+                onChange={(e) =>
+                  void onUpdateAudioConfig({ vadThresholdDb: Number(e.target.value) })
+                }
+              />
+            </div>
+
+            <div className="field-group">
+              <label className="field-label">
+                <Keyboard size={11} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+                Push-To-Talk Hotkey
+              </label>
+              <div className="input-row">
+                <input
+                  className="text-input"
+                  value={pttDraft}
+                  onChange={(e) => setPttDraft(e.target.value)}
+                  placeholder="CommandOrControl+Shift+Space"
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void onUpdatePttHotkey(pttDraft)}
+                >
+                  Bind
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,349 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Activity,
+  Lock,
+  MessageSquare,
+  Monitor,
+  Maximize2,
+  Eye,
+  EyeOff,
+} from 'lucide-react';
+import type { VideoPresetId } from '@nullmesh/core';
+import type { MeshUiState } from '../webrtc/peerMesh.js';
+
+interface VideoTileProps {
+  stream: MediaStream;
+  muted?: boolean;
+  className?: string;
+}
+
+const VideoSurface: React.FC<VideoTileProps> = ({ stream, muted = false, className }) => {
+  const ref = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.srcObject = stream;
+    void el.play().catch(() => {
+      // Ignore autoplay pause
+    });
+    return () => {
+      el.srcObject = null;
+    };
+  }, [stream]);
+
+  return <video ref={ref} autoPlay playsInline muted={muted} className={className} />;
+};
+
+interface StageViewProps {
+  state: MeshUiState;
+  chatOpen: boolean;
+  onToggleChat: () => void;
+  onRequestViewerQuality: (peerId: string, preset: VideoPresetId | 'auto') => void;
+  onStartScreenShare: () => void;
+}
+
+export const StageView: React.FC<StageViewProps> = ({
+  state,
+  chatOpen,
+  onToggleChat,
+  onRequestViewerQuality,
+  onStartScreenShare,
+}) => {
+  const [showHud, setShowHud] = useState(true);
+  const [showSelfPreview, setShowSelfPreview] = useState(true);
+  const [spotlightId, setSpotlightId] = useState<string | null>(null);
+
+  interface StageStreamEntry {
+    id: string;
+    peerId: string;
+    isLocal: boolean;
+    title: string;
+    stream: MediaStream;
+  }
+
+  const stageStreams: StageStreamEntry[] = [];
+  if (state.localScreenStream && showSelfPreview) {
+    stageStreams.push({
+      id: 'local-screen',
+      peerId: state.localPeerId,
+      isLocal: true,
+      title: `${state.displayName} (Your Screen)`,
+      stream: state.localScreenStream,
+    });
+  }
+  for (const peer of state.peers) {
+    const media = state.remoteStreams[peer.peerId];
+    if (media?.screenStream) {
+      stageStreams.push({
+        id: `remote-${peer.peerId}`,
+        peerId: peer.peerId,
+        isLocal: false,
+        title: `${peer.displayName}'s Screen`,
+        stream: media.screenStream,
+      });
+    }
+  }
+
+  const visibleStreams =
+    spotlightId && stageStreams.some((s) => s.id === spotlightId)
+      ? stageStreams.filter((s) => s.id === spotlightId)
+      : stageStreams.slice(0, 6);
+
+  const cameraTiles: Array<{ id: string; label: string; stream: MediaStream; muted: boolean }> =
+    [];
+  if (state.localCameraStream) {
+    cameraTiles.push({
+      id: 'local-cam',
+      label: `${state.displayName} (You)`,
+      stream: state.localCameraStream,
+      muted: true,
+    });
+  }
+  for (const peer of state.peers) {
+    const media = state.remoteStreams[peer.peerId];
+    if (media?.cameraStream) {
+      cameraTiles.push({
+        id: `cam-${peer.peerId}`,
+        label: peer.displayName,
+        stream: media.cameraStream,
+        muted: true,
+      });
+    }
+  }
+
+  const bw = state.bandwidthSummary;
+
+  return (
+    <main className="stage-main">
+      <header className="stage-topbar">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <Monitor size={17} color="#5865f2" />
+          <strong style={{ fontSize: 14 }}>Unrestricted Stage</strong>
+          <span className="pill pill-green">
+            <Lock size={10} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+            {state.e2eeFramesActive ? 'SFrame AES-GCM + DTLS' : 'DTLS-SRTP + ECDH-P256'}
+          </span>
+          <span className="pill">
+            Slots {state.activeScreenSlots.length}/{state.maxScreenSlots}
+          </span>
+          <span className="pill">
+            Uplink {bw.totalOutboundKbps} / {bw.uplinkCapKbps} kbps ({bw.budgetUtilizationPct}%)
+          </span>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {state.localScreenStream && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ padding: '6px 10px', fontSize: 12 }}
+              onClick={() => setShowSelfPreview((v) => !v)}
+            >
+              {showSelfPreview ? <EyeOff size={14} /> : <Eye size={14} />}
+              Self Preview
+            </button>
+          )}
+          <button
+            type="button"
+            className={`btn ${showHud ? 'btn-primary' : 'btn-secondary'}`}
+            style={{ padding: '6px 10px', fontSize: 12 }}
+            onClick={() => setShowHud((v) => !v)}
+          >
+            <Activity size={14} />
+            Telemetry HUD
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            style={{ padding: '6px 10px', fontSize: 12 }}
+            onClick={onToggleChat}
+          >
+            <MessageSquare size={14} />
+            {chatOpen ? 'Hide Chat' : `Chat (${state.messages.length})`}
+          </button>
+        </div>
+      </header>
+
+      <div className="stage-body">
+        {state.error && <div className="error-banner">{state.error}</div>}
+
+        {visibleStreams.length > 0 ? (
+          <div className={`screen-grid count-${Math.min(6, visibleStreams.length)}`}>
+            {visibleStreams.map((entry) => {
+              const peerSnap = bw.peers.find((p) => p.peerId === entry.peerId);
+              const localSettings = entry.isLocal
+                ? entry.stream.getVideoTracks()[0]?.getSettings()
+                : undefined;
+              const displayWidth = peerSnap?.actualWidth ?? localSettings?.width;
+              const displayHeight = peerSnap?.actualHeight ?? localSettings?.height;
+              const displayFps = peerSnap?.actualFps ?? localSettings?.frameRate;
+              const hasAudio = entry.stream.getAudioTracks().length > 0;
+              const selectedPreset = state.viewerQualitySelections[entry.peerId] ?? 'auto';
+              return (
+                <div key={entry.id} className="stream-tile">
+                  <VideoSurface stream={entry.stream} muted className="stream-video" />
+                  <div className="stream-overlay-bar">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <strong>{entry.title}</strong>
+                      {displayWidth && displayHeight && (
+                        <span className="pill">
+                          {displayWidth}x{displayHeight}
+                          {displayFps ? `@${Math.round(displayFps)}fps` : ''}
+                        </span>
+                      )}
+                      {hasAudio && <span className="pill pill-green">System Audio</span>}
+                      {peerSnap?.codecName && (
+                        <span className="pill pill-cyan">
+                          {peerSnap.codecName}
+                          {peerSnap.isHardwareEncoder ? ' HW' : ''}
+                        </span>
+                      )}
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      {!entry.isLocal && (
+                        <select
+                          className="select-input"
+                          style={{ padding: '4px 8px', fontSize: 11, width: 'auto' }}
+                          value={selectedPreset}
+                          title="Step down only your receive quality without affecting other peers"
+                          onChange={(e) =>
+                            onRequestViewerQuality(
+                              entry.peerId,
+                              e.target.value as VideoPresetId | 'auto'
+                            )
+                          }
+                        >
+                          <option value="auto">Quality: Source / Auto</option>
+                          <option value="1440p60-high">1440p60 (16M)</option>
+                          <option value="1080p60-balanced">1080p60 (6M)</option>
+                          <option value="1080p30">1080p30 (3.5M)</option>
+                          <option value="720p60">720p60 (3.5M)</option>
+                          <option value="720p30">720p30 (1.8M)</option>
+                          <option value="480p30">480p30 (900k)</option>
+                        </select>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ padding: '4px 8px', fontSize: 11 }}
+                        onClick={() =>
+                          setSpotlightId((prev) => (prev === entry.id ? null : entry.id))
+                        }
+                      >
+                        <Maximize2 size={12} />
+                        {spotlightId === entry.id ? 'Grid' : 'Focus'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="stage-empty">
+            <Monitor size={36} color="#5865f2" />
+            <div style={{ fontSize: 16, fontWeight: 700, color: 'var(--text-primary)' }}>
+              No Active Screen Shares on Stage
+            </div>
+            <div style={{ fontSize: 13, maxWidth: 460 }}>
+              Stream full displays, windows, or raw sources at up to 1440p60 / 4K60 AV1 with zero
+              DRM blocking. Up to {state.maxScreenSlots} peers can share simultaneously.
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={onStartScreenShare}
+              disabled={state.activeScreenSlots.length >= state.maxScreenSlots}
+            >
+              Share Screen / Window
+            </button>
+          </div>
+        )}
+
+        {cameraTiles.length > 0 && (
+          <div className="camera-strip">
+            {cameraTiles.map((cam) => (
+              <div key={cam.id} className="camera-tile">
+                <VideoSurface stream={cam.stream} muted={cam.muted} />
+                <div
+                  className="stream-overlay-bar"
+                  style={{ bottom: 6, left: 6, right: 6, padding: '3px 8px', fontSize: 11 }}
+                >
+                  <span>{cam.label}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {showHud && (
+          <div className="telemetry-hud">
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                marginBottom: 8,
+                fontWeight: 700,
+              }}
+            >
+              <span>Live Mesh Telemetry</span>
+              <span className="pill pill-cyan">Epoch {state.mediaEpoch}</span>
+            </div>
+            <div className="hud-row">
+              <span>Codec Preference</span>
+              <strong>{state.preferredCodec.toUpperCase()}</strong>
+            </div>
+            <div className="hud-row">
+              <span>Opus Profile</span>
+              <strong>{state.audioProfileId}</strong>
+            </div>
+            <div className="hud-row">
+              <span>Total Outbound / Cap</span>
+              <strong>
+                {bw.totalOutboundKbps} / {bw.uplinkCapKbps} kbps
+              </strong>
+            </div>
+            <div className="hud-row">
+              <span>Total Inbound</span>
+              <strong>{bw.totalInboundKbps} kbps</strong>
+            </div>
+            {bw.peers.length > 0 && (
+              <div
+                style={{
+                  marginTop: 8,
+                  paddingTop: 8,
+                  borderTop: '1px solid var(--border-subtle)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+              >
+                {bw.peers.map((p) => {
+                  const name =
+                    state.peers.find((x) => x.peerId === p.peerId)?.displayName ??
+                    p.peerId.slice(0, 8);
+                  return (
+                    <div key={p.peerId} style={{ fontSize: 11 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <strong>{name}</strong>
+                        <span>
+                          {p.rttMs}ms · {p.packetLossPct}% loss · {p.iceRoute ?? '?'}
+                        </span>
+                      </div>
+                      <div style={{ color: 'var(--text-muted)' }}>
+                        TX {p.outboundKbps}k (target {p.targetBitrateKbps}k) · RX {p.inboundKbps}k
+                        · {p.codecName ?? 'AV1'} {p.viewerCapHeight}p@{p.viewerCapFps}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </main>
+  );
+};

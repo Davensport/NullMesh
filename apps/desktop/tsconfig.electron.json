@@ -1,0 +1,11 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM"],
+    "noEmit": true,
+    "paths": {
+      "@nullmesh/signaling": ["../../packages/signaling/src/server.ts"]
+    }
+  },
+  "include": ["electron/**/*.ts"]
+}
