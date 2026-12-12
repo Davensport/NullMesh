@@ -175,6 +175,7 @@ export class NullMeshClient {
     lastDecErr: null as string | null,
   };
   private lastStatsLogMs = 0;
+  private firstStatsLogged = false;
 
   private readonly peerCtx = new Map<string, PeerConnectionContext>();
   private readonly viewerQualitySelections = new Map<string, VideoPresetId | 'auto'>();
@@ -408,6 +409,8 @@ export class NullMeshClient {
         });
       }
 
+      this.lastStatsLogMs = performance.now();
+      this.firstStatsLogged = false;
       this.startTimers();
       this.joining = false;
       this.connected = true;
@@ -457,8 +460,15 @@ export class NullMeshClient {
             kind?: string;
             peerId?: string;
             message?: string;
+            encDelta?: number;
+            decDelta?: number;
           }>
         ) => {
+          if (ev.data?.type === 'sframe-counts') {
+            this.sframeStats.encOk += ev.data.encDelta ?? 0;
+            this.sframeStats.decOk += ev.data.decDelta ?? 0;
+            return;
+          }
           if (ev.data?.type === 'sframe-error') {
             if (ev.data.mode === 'encrypt') {
               this.sframeStats.encErr++;
@@ -1843,9 +1853,11 @@ export class NullMeshClient {
   private async collectPeerStats(): Promise<void> {
     const viewerCount = Math.max(1, this.peerCtx.size);
     const now = performance.now();
-    const shouldLogStats = now - this.lastStatsLogMs >= 5000 && this.peerCtx.size > 0;
+    const thresholdMs = this.firstStatsLogged ? 5000 : 2000;
+    const shouldLogStats = now - this.lastStatsLogMs >= thresholdMs && this.peerCtx.size > 0;
     if (shouldLogStats) {
       this.lastStatsLogMs = now;
+      this.firstStatsLogged = true;
     }
 
     for (const ctx of this.peerCtx.values()) {
@@ -1864,7 +1876,10 @@ export class NullMeshClient {
         let encoderImpl: string | undefined;
         let iceRoute: IceRouteType = 'unknown';
         let audioTxPackets = 0;
+        let audioTxBytes = 0;
         let audioRxPackets = 0;
+        let audioRxBytes = 0;
+        let remoteAudioLevel: number | undefined;
         let audioConcealedSamples = 0;
         let audioTotalSamples = 0;
         let audioCodecFmtp: string | undefined;
@@ -1903,6 +1918,7 @@ export class NullMeshClient {
             outboundBytes += Number(report.bytesSent ?? 0);
             if (report.kind === 'audio') {
               audioTxPackets += Number(report.packetsSent ?? 0);
+              audioTxBytes += Number(report.bytesSent ?? 0);
               const c = codecs.get(report.codecId);
               if (c) audioCodecFmtp = `${c.mime}${c.fmtp ? ` (${c.fmtp})` : ''}`;
             }
@@ -1918,6 +1934,10 @@ export class NullMeshClient {
             inboundBytes += Number(report.bytesReceived ?? 0);
             if (report.kind === 'audio') {
               audioRxPackets += Number(report.packetsReceived ?? 0);
+              audioRxBytes += Number(report.bytesReceived ?? 0);
+              if (typeof report.audioLevel === 'number') {
+                remoteAudioLevel = Number(report.audioLevel.toFixed(4));
+              }
               audioConcealedSamples += Number(report.concealedSamples ?? 0);
               audioTotalSamples += Number(report.totalSamplesReceived ?? 0);
               const c = codecs.get(report.codecId);
@@ -1979,19 +1999,27 @@ export class NullMeshClient {
         await this.applySenderBitrateForPeer(ctx.peerId);
 
         if (shouldLogStats) {
+          const localTrack = this.audio.getLocalTrack();
           this.diagLog.log('stats', `RTP stats for ${ctx.peerId}`, {
             rttMs,
             iceRoute,
             lossPct,
             audioTxPackets,
+            audioTxBytes,
             audioRxPackets,
+            audioRxBytes,
+            remoteAudioLevel,
             audioConcealedSamples,
             audioTotalSamples,
             audioCodecFmtp,
             localMicDb: this.audio.getLocalLevelDb(),
+            localSpeaking: this.audio.isSpeaking(),
+            vadThresholdDb: this.audio.getConfig().vadThresholdDb,
+            txTrackEnabled: localTrack?.enabled ?? null,
+            txTrackMuted: localTrack?.muted ?? null,
             dcState: ctx.dc?.readyState ?? 'none',
-            negotiation: ctx.negotiationStats,
-            sframe: this.sframeStats,
+            negotiation: { ...ctx.negotiationStats },
+            sframe: { ...this.sframeStats },
           });
         }
       } catch {
@@ -2003,7 +2031,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.5',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.6',
       connected: this.connected,
       localPeerId: this.localPeerId,
       displayName: this.displayName,
@@ -2023,9 +2051,9 @@ export class NullMeshClient {
         connState: c.pc.connectionState,
         iceState: c.pc.iceConnectionState,
         dcState: c.dc?.readyState ?? 'none',
-        negotiation: c.negotiationStats,
+        negotiation: { ...c.negotiationStats },
       })),
-      sframe: this.sframeStats,
+      sframe: { ...this.sframeStats },
       audio: this.audio.getDiagnostics(),
     });
   }
@@ -2036,7 +2064,7 @@ export class NullMeshClient {
     if (this.connected || this.peerCtx.size > 0) {
       this.diagLog.log('lifecycle', 'Leaving room', {
         localPeerId: this.localPeerId,
-        sframe: this.sframeStats,
+        sframe: { ...this.sframeStats },
       });
     }
 

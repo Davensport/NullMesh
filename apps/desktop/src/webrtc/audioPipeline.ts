@@ -20,6 +20,8 @@ interface RemoteAudioGraph {
   analyser: AnalyserNode;
   data: Float32Array<ArrayBuffer>;
   audioEl: HTMLAudioElement;
+  volumePct: number;
+  boostConnected: boolean;
 }
 
 const VAD_HANGOVER_MS = 350;
@@ -64,9 +66,9 @@ export class AudioPipeline {
 
   private ensureContext(): AudioContext {
     if (!this.ctx) {
-      // Use the host OS's native hardware sample rate to prevent resampling clicks
+      // Use playback latency hint + OS hardware sample rate to avoid WebAudio underruns
       this.ctx = new AudioContext({
-        latencyHint: 'interactive',
+        latencyHint: 'playback',
       });
       this.masterOutputGain = this.ctx.createGain();
       this.masterOutputGain.gain.value = this.localDeafened ? 0 : 1;
@@ -259,6 +261,16 @@ export class AudioPipeline {
         // Ignore unsupported sinkId platforms
       }
     }
+    for (const graph of this.remotePeers.values()) {
+      const el = graph.audioEl as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
+      if (typeof el.setSinkId === 'function') {
+        try {
+          await el.setSinkId(deviceId);
+        } catch {
+          // Ignore unsupported sinkId platforms
+        }
+      }
+    }
   }
 
   setMuted(muted: boolean): void {
@@ -273,6 +285,9 @@ export class AudioPipeline {
     }
     if (this.masterOutputGain && this.ctx) {
       this.masterOutputGain.gain.setTargetAtTime(deafened ? 0 : 1, this.ctx.currentTime, 0.015);
+    }
+    for (const graph of this.remotePeers.values()) {
+      this.applyRemoteGraphRouting(graph);
     }
     this.applyGateState();
   }
@@ -290,7 +305,7 @@ export class AudioPipeline {
       sum += s * s;
     }
     const rms = Math.sqrt(sum / buf.length);
-    return rms > 1e-6 ? 20 * Math.log10(rms) : -100;
+    return rms > 1e-6 ? Math.max(-100, 20 * Math.log10(rms)) : -100;
   }
 
   private applyGateState(): void {
@@ -329,7 +344,7 @@ export class AudioPipeline {
     const peerSpeaking: Record<string, boolean> = {};
     for (const graph of this.remotePeers.values()) {
       const db = this.computeRmsDb(graph.analyser, graph.data);
-      const isActive = db > -54 && graph.gain.gain.value > 0.01 && !this.localDeafened;
+      const isActive = db > -54 && graph.volumePct > 0 && !this.localDeafened;
       peerSpeaking[graph.peerId] = Boolean(peerSpeaking[graph.peerId] || isActive);
     }
 
@@ -357,6 +372,12 @@ export class AudioPipeline {
       settings: MediaTrackSettings;
     } | null;
     remoteTrackCount: number;
+    remotePlaybackModes: Array<{
+      peerId: string;
+      mode: 'native-audio' | 'webaudio-boost';
+      volumePct: number;
+      muted: boolean;
+    }>;
   } {
     const track = this.getLocalTrack();
     return {
@@ -378,7 +399,44 @@ export class AudioPipeline {
           }
         : null,
       remoteTrackCount: this.remotePeers.size,
+      remotePlaybackModes: Array.from(this.remotePeers.values()).map((g) => ({
+        peerId: g.peerId,
+        mode: g.boostConnected ? 'webaudio-boost' : 'native-audio',
+        volumePct: g.volumePct,
+        muted: g.audioEl.muted,
+      })),
     };
+  }
+
+  private applyRemoteGraphRouting(graph: RemoteAudioGraph): void {
+    const clampedPct = Math.max(0, Math.min(200, graph.volumePct));
+    if (clampedPct <= 100) {
+      if (graph.boostConnected) {
+        try {
+          graph.analyser.disconnect(graph.gain);
+          graph.gain.disconnect();
+        } catch {
+          // ignore
+        }
+        graph.boostConnected = false;
+      }
+      graph.audioEl.volume = clampedPct / 100;
+      graph.audioEl.muted = this.localDeafened;
+    } else {
+      graph.audioEl.muted = true;
+      if (!graph.boostConnected && this.masterOutputGain) {
+        try {
+          graph.analyser.connect(graph.gain);
+          graph.gain.connect(this.masterOutputGain);
+          graph.boostConnected = true;
+        } catch {
+          // ignore
+        }
+      }
+      if (this.ctx) {
+        graph.gain.gain.setTargetAtTime(clampedPct / 100, this.ctx.currentTime, 0.015);
+      }
+    }
   }
 
   attachRemotePeerTrack(peerId: string, track: MediaStreamTrack, volumePct = 100): void {
@@ -389,31 +447,30 @@ export class AudioPipeline {
 
     const isolatedStream = new MediaStream([track]);
 
-    // Chromium requires a muted/detached <audio> element playing each remote WebRTC
-    // stream so WebAudio MediaStreamAudioSourceNode receives live decoded frames.
     const audioEl = document.createElement('audio');
+    audioEl.style.display = 'none';
     audioEl.srcObject = isolatedStream;
-    audioEl.muted = true;
     audioEl.autoplay = true;
-    void audioEl.play().catch(() => {
-      // Ignore autoplay guard before gesture
-    });
+    if (document.body) {
+      document.body.appendChild(audioEl);
+    }
+    if (this.config.outputDeviceId) {
+      const el = audioEl as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
+      if (typeof el.setSinkId === 'function') {
+        void el.setSinkId(this.config.outputDeviceId).catch(() => {});
+      }
+    }
 
     const source = ctx.createMediaStreamSource(isolatedStream);
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 512;
     const data = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
-
-    const targetGain = Math.max(0, Math.min(2, volumePct / 100));
     const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0, ctx.currentTime);
-    gain.gain.linearRampToValueAtTime(targetGain, ctx.currentTime + 0.04);
 
+    // Passive side-chain analyser only; native <audio> handles playback <= 100% cleanly
     source.connect(analyser);
-    analyser.connect(gain);
-    gain.connect(this.masterOutputGain);
 
-    this.remotePeers.set(key, {
+    const graph: RemoteAudioGraph = {
       key,
       peerId,
       trackId: track.id,
@@ -422,7 +479,15 @@ export class AudioPipeline {
       analyser,
       data,
       audioEl,
+      volumePct,
+      boostConnected: false,
+    };
+    this.applyRemoteGraphRouting(graph);
+    void audioEl.play().catch(() => {
+      // Ignore autoplay guard before gesture
     });
+
+    this.remotePeers.set(key, graph);
   }
 
   attachRemotePeerAudio(peerId: string, stream: MediaStream, volumePct = 100): void {
@@ -433,11 +498,10 @@ export class AudioPipeline {
   }
 
   setRemotePeerVolume(peerId: string, volumePct: number): void {
-    if (!this.ctx) return;
-    const gainVal = Math.max(0, Math.min(2, volumePct / 100));
     for (const graph of this.remotePeers.values()) {
       if (graph.peerId === peerId) {
-        graph.gain.gain.setTargetAtTime(gainVal, this.ctx.currentTime, 0.015);
+        graph.volumePct = volumePct;
+        this.applyRemoteGraphRouting(graph);
       }
     }
   }
@@ -462,6 +526,7 @@ export class AudioPipeline {
       graph.analyser.disconnect();
       graph.gain.disconnect();
       graph.audioEl.srcObject = null;
+      graph.audioEl.remove();
     } catch {
       // ignore
     }
@@ -473,6 +538,7 @@ export class AudioPipeline {
       this.detachGraphKey(key);
     }
     this.disconnectMicMonitor();
+    this.micTestEnabled = false;
     if (this.micSource) {
       try {
         this.micSource.disconnect();

@@ -80,6 +80,16 @@ self.addEventListener('message', (event: MessageEvent<SFrameWorkerCommand>) => {
       ? `${options.localPeerId}:${options.kind}`
       : `${options.peerId}:${options.kind}`;
   let reportedErrCount = 0;
+  let encDelta = 0;
+  let decDelta = 0;
+
+  const flushCounts = () => {
+    if (encDelta + decDelta >= 50) {
+      self.postMessage({ type: 'sframe-counts', encDelta, decDelta });
+      encDelta = 0;
+      decDelta = 0;
+    }
+  };
 
   const transformStream = new TransformStream<{ data: ArrayBuffer }, { data: ArrayBuffer }>({
     async transform(frame, controller) {
@@ -99,6 +109,8 @@ self.addEventListener('message', (event: MessageEvent<SFrameWorkerCommand>) => {
           const outBuf = new ArrayBuffer(encrypted.byteLength);
           new Uint8Array(outBuf).set(encrypted);
           frame.data = outBuf;
+          encDelta++;
+          flushCounts();
           controller.enqueue(frame);
         } catch (err) {
           if (reportedErrCount < 10) {
@@ -119,6 +131,8 @@ self.addEventListener('message', (event: MessageEvent<SFrameWorkerCommand>) => {
           new Uint8Array(outBuf).set(plain);
           plain.fill(0);
           frame.data = outBuf;
+          decDelta++;
+          flushCounts();
           controller.enqueue(frame);
         } catch (err) {
           if (reportedErrCount < 10) {
