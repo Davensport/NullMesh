@@ -33,6 +33,7 @@ const VAD_HANGOVER_MS = 350;
 export class AudioPipeline {
   private ctx: AudioContext | null = null;
   private rawMicStream: MediaStream | null = null;
+  private meterStream: MediaStream | null = null;
   private micSource: MediaStreamAudioSourceNode | null = null;
   private micAnalyser: AnalyserNode | null = null;
   private masterOutputGain: GainNode | null = null;
@@ -46,7 +47,7 @@ export class AudioPipeline {
     echoCancellation: AUDIO_PROFILES['voice-clean'].defaultEchoCancellation,
     autoGainControl: AUDIO_PROFILES['voice-clean'].defaultAutoGainControl,
     transmissionMode: 'vad',
-    vadThresholdDb: -54,
+    vadThresholdDb: -65,
   };
 
   private localMuted = false;
@@ -112,6 +113,12 @@ export class AudioPipeline {
       }
       this.rawMicStream = null;
     }
+    if (this.meterStream) {
+      for (const track of this.meterStream.getTracks()) {
+        track.stop();
+      }
+      this.meterStream = null;
+    }
     if (this.micSource) {
       this.micSource.disconnect();
       this.micSource = null;
@@ -134,18 +141,25 @@ export class AudioPipeline {
       video: false,
     });
 
-    // Side-chain meter only (never routed into destination)
-    this.micSource = ctx.createMediaStreamSource(this.rawMicStream);
+    const track = this.rawMicStream.getAudioTracks()[0]!;
+    // Side-chain cloned track for metering so muting/gating `track.enabled` never deadlocks the analyser
+    const meterTrack = track.clone();
+    meterTrack.enabled = true;
+    this.meterStream = new MediaStream([meterTrack]);
+    this.micSource = ctx.createMediaStreamSource(this.meterStream);
     this.micAnalyser = ctx.createAnalyser();
     this.micAnalyser.fftSize = 1024;
     this.micAnalyseBuf = new Float32Array(new ArrayBuffer(this.micAnalyser.fftSize * 4));
     this.micSource.connect(this.micAnalyser);
 
+    if (this.config.outputDeviceId) {
+      await this.applyOutputDevice(this.config.outputDeviceId);
+    }
+
     // Keep track open initially during startup hangover window so initial speech isn't clipped
     this.lastAboveThresholdMs = Date.now();
     this.applyGateState();
 
-    const track = this.rawMicStream.getAudioTracks()[0]!;
     return track;
   }
 
@@ -337,6 +351,12 @@ export class AudioPipeline {
         track.stop();
       }
       this.rawMicStream = null;
+    }
+    if (this.meterStream) {
+      for (const track of this.meterStream.getTracks()) {
+        track.stop();
+      }
+      this.meterStream = null;
     }
     if (this.ctx) {
       void this.ctx.close().catch(() => {});

@@ -95,6 +95,8 @@ export interface JoinRoomConfig {
   screenPresetId?: VideoPresetId;
   audioProfileId?: AudioProfileId;
   uplinkCapKbps?: number;
+  inputDeviceId?: string;
+  outputDeviceId?: string;
 }
 
 interface PeerConnectionContext {
@@ -300,6 +302,8 @@ export class NullMeshClient {
       try {
         await this.audio.startMicrophone({
           profileId: this.audioProfileId,
+          inputDeviceId: config.inputDeviceId,
+          outputDeviceId: config.outputDeviceId,
           noiseSuppression: AUDIO_PROFILES[this.audioProfileId].defaultNoiseSuppression,
           echoCancellation: AUDIO_PROFILES[this.audioProfileId].defaultEchoCancellation,
           autoGainControl: AUDIO_PROFILES[this.audioProfileId].defaultAutoGainControl,

@@ -24,6 +24,8 @@ interface RoomGateProps {
   platformInfo: PlatformCaptureInfo | null;
   joining: boolean;
   error: string | null;
+  initialInputDeviceId?: string;
+  initialOutputDeviceId?: string;
   onJoinOrCreate: (config: JoinRoomConfig) => Promise<void>;
 }
 
@@ -31,6 +33,8 @@ export const RoomGate: React.FC<RoomGateProps> = ({
   platformInfo,
   joining,
   error,
+  initialInputDeviceId = '',
+  initialOutputDeviceId = '',
   onJoinOrCreate,
 }) => {
   const [displayName, setDisplayName] = useState('');
@@ -38,8 +42,39 @@ export const RoomGate: React.FC<RoomGateProps> = ({
   const [clipboardInvite, setClipboardInvite] = useState<string | null>(null);
   const [publicOnline, setPublicOnline] = useState(true);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [inputDeviceId, setInputDeviceId] = useState(initialInputDeviceId);
+  const [outputDeviceId, setOutputDeviceId] = useState(initialOutputDeviceId);
+  const [audioDevices, setAudioDevices] = useState<{
+    inputs: MediaDeviceInfo[];
+    outputs: MediaDeviceInfo[];
+  }>({ inputs: [], outputs: [] });
 
   useEffect(() => {
+    const loadDevices = async () => {
+      try {
+        let list = await navigator.mediaDevices.enumerateDevices();
+        // If labels are blank in Chromium before initial mic grant, probe once then stop immediately
+        const hasLabels = list.some((d) => (d.kind === 'audioinput' || d.kind === 'audiooutput') && d.label);
+        if (!hasLabels && window.nullmeshAPI?.isElectron) {
+          try {
+            const temp = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+            for (const t of temp.getTracks()) t.stop();
+            list = await navigator.mediaDevices.enumerateDevices();
+          } catch {
+            // Ignore if no mic permission/device
+          }
+        }
+        setAudioDevices({
+          inputs: list.filter((d) => d.kind === 'audioinput'),
+          outputs: list.filter((d) => d.kind === 'audiooutput'),
+        });
+      } catch {
+        // ignore
+      }
+    };
+    void loadDevices();
+    navigator.mediaDevices?.addEventListener?.('devicechange', loadDevices);
+
     const checkClipboard = async () => {
       if (!window.nullmeshAPI?.isElectron) return;
       try {
@@ -51,7 +86,10 @@ export const RoomGate: React.FC<RoomGateProps> = ({
     };
     void checkClipboard();
     window.addEventListener('focus', checkClipboard);
-    return () => window.removeEventListener('focus', checkClipboard);
+    return () => {
+      window.removeEventListener('focus', checkClipboard);
+      navigator.mediaDevices?.removeEventListener?.('devicechange', loadDevices);
+    };
   }, []);
 
   const [signalingUrl, setSignalingUrl] = useState('ws://127.0.0.1:8443');
@@ -98,6 +136,8 @@ export const RoomGate: React.FC<RoomGateProps> = ({
       screenPresetId,
       audioProfileId,
       uplinkCapKbps,
+      inputDeviceId: inputDeviceId || undefined,
+      outputDeviceId: outputDeviceId || undefined,
     });
   };
 
@@ -153,6 +193,43 @@ export const RoomGate: React.FC<RoomGateProps> = ({
               autoFocus
               maxLength={32}
             />
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 12 }}>
+            <div className="field-group" style={{ marginBottom: 0 }}>
+              <label className="field-label">Microphone</label>
+              <select
+                className="select-input"
+                value={inputDeviceId}
+                onChange={(e) => setInputDeviceId(e.target.value)}
+              >
+                <option value="">System Default</option>
+                {audioDevices.inputs
+                  .filter((d) => d.deviceId !== 'default' && d.deviceId !== 'communications')
+                  .map((d) => (
+                    <option key={d.deviceId} value={d.deviceId}>
+                      {d.label || `Mic ${d.deviceId.slice(0, 8)}`}
+                    </option>
+                  ))}
+              </select>
+            </div>
+            <div className="field-group" style={{ marginBottom: 0 }}>
+              <label className="field-label">Headset / Speakers</label>
+              <select
+                className="select-input"
+                value={outputDeviceId}
+                onChange={(e) => setOutputDeviceId(e.target.value)}
+              >
+                <option value="">System Default</option>
+                {audioDevices.outputs
+                  .filter((d) => d.deviceId !== 'default' && d.deviceId !== 'communications')
+                  .map((d) => (
+                    <option key={d.deviceId} value={d.deviceId}>
+                      {d.label || `Output ${d.deviceId.slice(0, 8)}`}
+                    </option>
+                  ))}
+              </select>
+            </div>
           </div>
 
           {/* 1-Click Create Room Box */}

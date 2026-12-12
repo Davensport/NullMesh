@@ -150,9 +150,12 @@ describe('RoomController, ScreenShareSlotGuard, Codec & Bandwidth Controller', (
 
     const sampleSdp = [
       'v=0',
-      'm=audio 9 UDP/TLS/RTP/SAVPF 111',
+      'm=audio 9 UDP/TLS/RTP/SAVPF 63 111 0',
+      'a=rtpmap:63 red/48000/2',
+      'a=fmtp:63 111/111',
       'a=rtpmap:111 opus/48000/2',
       'a=fmtp:111 minptime=10;useinbandfec=1',
+      'a=rtpmap:0 PCMU/8000',
       'm=video 9 UDP/TLS/RTP/SAVPF 96 97 98',
       'a=rtpmap:96 VP8/90000',
       'a=rtpmap:97 H264/90000',
@@ -160,6 +163,8 @@ describe('RoomController, ScreenShareSlotGuard, Codec & Bandwidth Controller', (
     ].join('\r\n');
 
     const tuned = optimizeOpusSdp(prioritizeVideoCodecInSdp(sampleSdp, 'av1'), 'studio-256');
+    expect(tuned).toContain('m=audio 9 UDP/TLS/RTP/SAVPF 111 0');
+    expect(tuned).not.toContain('red/48000/2');
     expect(tuned).toContain('m=video 9 UDP/TLS/RTP/SAVPF 98 97 96');
     expect(tuned).toContain('maxaveragebitrate=256000');
     expect(tuned).toContain('stereo=1');

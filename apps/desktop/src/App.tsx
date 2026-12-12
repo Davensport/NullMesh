@@ -22,6 +22,13 @@ export const App: React.FC = () => {
   }>({ open: false, mode: 'settings' });
   const [pttAccelerator, setPttAccelerator] = useState('CommandOrControl+Shift+Space');
 
+  const [initialInputDeviceId, setInitialInputDeviceId] = useState(
+    () => audioConfig.inputDeviceId ?? ''
+  );
+  const [initialOutputDeviceId, setInitialOutputDeviceId] = useState(
+    () => audioConfig.outputDeviceId ?? ''
+  );
+
   useEffect(() => {
     const unsub = client.subscribe(setState);
     let unsubDeepLink: (() => void) | undefined;
@@ -81,7 +88,10 @@ export const App: React.FC = () => {
 
   const handleUpdateAudioConfig = async (patch: Partial<AudioPipelineConfig>) => {
     await client.updateAudioConfig(patch);
-    setAudioConfig(client.audio.getConfig());
+    const updated = client.audio.getConfig();
+    setAudioConfig(updated);
+    if (patch.inputDeviceId !== undefined) setInitialInputDeviceId(patch.inputDeviceId);
+    if (patch.outputDeviceId !== undefined) setInitialOutputDeviceId(patch.outputDeviceId);
   };
 
   const handleBindPttHotkey = async (accel: string) => {
@@ -117,7 +127,13 @@ export const App: React.FC = () => {
         platformInfo={platformInfo}
         joining={state.joining}
         error={state.error}
-        onJoinOrCreate={(cfg) => client.createOrJoinRoom(cfg)}
+        initialInputDeviceId={initialInputDeviceId}
+        initialOutputDeviceId={initialOutputDeviceId}
+        onJoinOrCreate={(cfg) => {
+          if (cfg.inputDeviceId !== undefined) setInitialInputDeviceId(cfg.inputDeviceId);
+          if (cfg.outputDeviceId !== undefined) setInitialOutputDeviceId(cfg.outputDeviceId);
+          return client.createOrJoinRoom(cfg);
+        }}
       />
     );
   }

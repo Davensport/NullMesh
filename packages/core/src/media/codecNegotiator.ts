@@ -286,7 +286,8 @@ export function prioritizeVideoCodecInSdp(
 
 /**
  * Tunes Opus SDP parameters (`a=fmtp:<pt>`) for up to 256 kbps stereo media or
- * clean low-latency voice mode.
+ * clean low-latency voice mode, and strips `audio/red` (RFC 2198) so WebRTC
+ * emits pure Opus frames compatible with SFrame frame-level E2EE.
  */
 export function optimizeOpusSdp(sdp: string, profileId: AudioProfileId): string {
   const profile = AUDIO_PROFILES[profileId];
@@ -294,31 +295,77 @@ export function optimizeOpusSdp(sdp: string, profileId: AudioProfileId): string 
   const lines = sdp.split(/\r?\n/);
 
   let opusPt: string | null = null;
-  let fmtpIndex = -1;
-  let rtpmapIndex = -1;
+  const redPts = new Set<string>();
+  let inAudioSection = false;
+  let mAudioIndex = -1;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    const rtpmap = /^a=rtpmap:(\d+)\s+opus\/48000\/2/i.exec(line);
-    if (rtpmap) {
-      opusPt = rtpmap[1]!;
-      rtpmapIndex = i;
-      break;
+    if (line.startsWith('m=')) {
+      inAudioSection = line.startsWith('m=audio ');
+      if (inAudioSection && mAudioIndex === -1) {
+        mAudioIndex = i;
+      }
+      continue;
+    }
+    if (!inAudioSection) continue;
+
+    const opusMatch = /^a=rtpmap:(\d+)\s+opus\/48000\/2/i.exec(line);
+    if (opusMatch && !opusPt) {
+      opusPt = opusMatch[1]!;
+      continue;
+    }
+
+    const redMatch = /^a=rtpmap:(\d+)\s+red\/48000\/2/i.exec(line);
+    if (redMatch) {
+      redPts.add(redMatch[1]!);
     }
   }
 
   if (!opusPt) return sdp;
 
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i]!.startsWith(`a=fmtp:${opusPt} `)) {
+  // Strip RED payload types from m=audio and put Opus first
+  if (mAudioIndex !== -1) {
+    const mParts = lines[mAudioIndex]!.split(' ');
+    if (mParts.length > 3) {
+      const header = mParts.slice(0, 3);
+      const payloads = mParts.slice(3).filter((pt) => !redPts.has(pt));
+      const withoutOpus = payloads.filter((pt) => pt !== opusPt);
+      lines[mAudioIndex] = [...header, opusPt, ...withoutOpus].join(' ');
+    }
+  }
+
+  // Remove a=rtpmap / a=fmtp / a=rtcp-fb lines belonging to stripped RED payload types
+  const filteredLines =
+    redPts.size > 0
+      ? lines.filter((line) => {
+          for (const pt of redPts) {
+            if (
+              line.startsWith(`a=rtpmap:${pt} `) ||
+              line.startsWith(`a=fmtp:${pt} `) ||
+              line.startsWith(`a=rtcp-fb:${pt} `)
+            ) {
+              return false;
+            }
+          }
+          return true;
+        })
+      : lines;
+
+  let fmtpIndex = -1;
+  let rtpmapIndex = -1;
+  for (let i = 0; i < filteredLines.length; i++) {
+    const line = filteredLines[i]!;
+    if (line.startsWith(`a=rtpmap:${opusPt} `)) {
+      rtpmapIndex = i;
+    } else if (line.startsWith(`a=fmtp:${opusPt} `)) {
       fmtpIndex = i;
-      break;
     }
   }
 
   const params = new Map<string, string>();
   if (fmtpIndex !== -1) {
-    const rawFmtp = lines[fmtpIndex]!.slice(`a=fmtp:${opusPt} `.length);
+    const rawFmtp = filteredLines[fmtpIndex]!.slice(`a=fmtp:${opusPt} `.length);
     for (const pair of rawFmtp.split(';')) {
       const trimmed = pair.trim();
       if (!trimmed) continue;
@@ -346,10 +393,10 @@ export function optimizeOpusSdp(sdp: string, profileId: AudioProfileId): string 
   const newFmtpLine = `a=fmtp:${opusPt} ${serialized}`;
 
   if (fmtpIndex !== -1) {
-    lines[fmtpIndex] = newFmtpLine;
+    filteredLines[fmtpIndex] = newFmtpLine;
   } else if (rtpmapIndex !== -1) {
-    lines.splice(rtpmapIndex + 1, 0, newFmtpLine);
+    filteredLines.splice(rtpmapIndex + 1, 0, newFmtpLine);
   }
 
-  return lines.join(lineEnding);
+  return filteredLines.join(lineEnding);
 }
