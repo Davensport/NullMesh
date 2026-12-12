@@ -13,6 +13,7 @@ import {
   createSignalingServer,
   type NullMeshSignalingServer,
 } from '@nullmesh/signaling';
+import desktopPkg from '../package.json';
 import {
   createEphemeralRuntimeDir,
   getZeroTraceChromiumSwitches,
@@ -96,7 +97,7 @@ async function createMainWindow(): Promise<void> {
     minWidth: 1024,
     minHeight: 680,
     backgroundColor: '#0e1015',
-    title: 'NullMesh — Ephemeral P2P Encrypted Voice & Stage',
+    title: `NullMesh v${desktopPkg.version} — Ephemeral P2P Encrypted Voice & Stage`,
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),

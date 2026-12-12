@@ -1,6 +1,6 @@
 {
   "name": "nullmesh",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Peer-to-peer, end-to-end encrypted, zero-trace voice, video, screen-share, and text chat for 5-6 concurrent peers.",
   "workspaces": [

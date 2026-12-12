@@ -33,7 +33,7 @@ export const RoomGate: React.FC<RoomGateProps> = ({
   error,
   onJoinOrCreate,
 }) => {
-  const [displayName, setDisplayName] = useState('Dylan');
+  const [displayName, setDisplayName] = useState('');
   const [inviteInput, setInviteInput] = useState('');
   const [clipboardInvite, setClipboardInvite] = useState<string | null>(null);
   const [publicOnline, setPublicOnline] = useState(true);
@@ -122,7 +122,10 @@ export const RoomGate: React.FC<RoomGateProps> = ({
           <div className="gate-header">
             <div className="brand-badge">N</div>
             <div>
-              <h1 className="gate-title">NullMesh</h1>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <h1 className="gate-title">NullMesh</h1>
+                <span className="pill pill-cyan">v{__NULLMESH_VERSION__}</span>
+              </div>
               <div style={{ fontSize: 12, color: 'var(--cyan)' }}>
                 Zero-Trace · E2EE P2P Voice &amp; Stage (Up to 6 Peers)
               </div>
@@ -146,7 +149,8 @@ export const RoomGate: React.FC<RoomGateProps> = ({
               className="text-input"
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
-              placeholder="Display name (RAM-only)"
+              placeholder="Enter your display name (RAM-only)"
+              autoFocus
               maxLength={32}
             />
           </div>

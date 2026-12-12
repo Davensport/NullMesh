@@ -254,10 +254,11 @@ export class NullMeshClient {
 
     this.joining = true;
     this.error = null;
-    this.displayName = config.displayName.trim() || 'Anonymous Peer';
+    this.localPeerId = randomId('nm');
+    this.displayName =
+      config.displayName.trim() || `Peer-${this.localPeerId.slice(-4).toUpperCase()}`;
     this.signalingUrl = config.signalingUrl.trim();
     this.iceServers = config.iceServers;
-    this.localPeerId = randomId('nm');
     this.preferredCodec = config.preferredCodec ?? 'av1';
     this.screenPresetId = config.screenPresetId ?? '1440p60-high';
     this.audioProfileId = config.audioProfileId ?? 'voice-clean';

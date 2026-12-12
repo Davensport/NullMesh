@@ -74,6 +74,9 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
               }}
             />
             Voice Stage
+            <span style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--text-muted)' }}>
+              v{__NULLMESH_VERSION__}
+            </span>
           </div>
           <span className="pill pill-green">
             {totalPeers} / {state.maxPeers} Peers
