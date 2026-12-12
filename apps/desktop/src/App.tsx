@@ -21,6 +21,7 @@ export const App: React.FC = () => {
     mode: 'settings' | 'share-picker';
   }>({ open: false, mode: 'settings' });
   const [pttAccelerator, setPttAccelerator] = useState('CommandOrControl+Shift+Space');
+  const [micTestEnabled, setMicTestEnabled] = useState(false);
 
   const [initialInputDeviceId, setInitialInputDeviceId] = useState(
     () => audioConfig.inputDeviceId ?? ''
@@ -28,6 +29,13 @@ export const App: React.FC = () => {
   const [initialOutputDeviceId, setInitialOutputDeviceId] = useState(
     () => audioConfig.outputDeviceId ?? ''
   );
+
+  useEffect(() => {
+    if (!state.connected || !modalState.open) {
+      client.audio.setMicTestEnabled(false);
+      setMicTestEnabled(false);
+    }
+  }, [client, state.connected, modalState.open]);
 
   useEffect(() => {
     const unsub = client.subscribe(setState);
@@ -187,9 +195,18 @@ export const App: React.FC = () => {
         state={state}
         platformInfo={platformInfo}
         audioConfig={audioConfig}
+        micTestEnabled={micTestEnabled}
         pttAccelerator={pttAccelerator}
-        onClose={() => setModalState((s) => ({ ...s, open: false }))}
+        onClose={() => {
+          client.audio.setMicTestEnabled(false);
+          setMicTestEnabled(false);
+          setModalState((s) => ({ ...s, open: false }));
+        }}
         onUpdateAudioConfig={handleUpdateAudioConfig}
+        onToggleMicTest={(enabled) => {
+          client.audio.setMicTestEnabled(enabled);
+          setMicTestEnabled(enabled);
+        }}
         onUpdateMediaPrefs={(opts) => client.updateMediaPreferences(opts)}
         onUpdatePttHotkey={handleBindPttHotkey}
         onStartShareWithSource={async (opts) => {

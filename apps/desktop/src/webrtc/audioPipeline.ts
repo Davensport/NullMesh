@@ -37,6 +37,8 @@ export class AudioPipeline {
   private micSource: MediaStreamAudioSourceNode | null = null;
   private micAnalyser: AnalyserNode | null = null;
   private masterOutputGain: GainNode | null = null;
+  private micMonitorGain: GainNode | null = null;
+  private micTestEnabled = false;
 
   private micAnalyseBuf: Float32Array<ArrayBuffer> | null = null;
   private readonly remotePeers = new Map<string, RemoteAudioGraph>();
@@ -119,6 +121,8 @@ export class AudioPipeline {
       }
       this.meterStream = null;
     }
+    this.disconnectMicMonitor();
+    this.micTestEnabled = false;
     if (this.micSource) {
       this.micSource.disconnect();
       this.micSource = null;
@@ -156,11 +160,63 @@ export class AudioPipeline {
       await this.applyOutputDevice(this.config.outputDeviceId);
     }
 
+    if (this.micTestEnabled) {
+      this.connectMicMonitor();
+    }
+
     // Keep track open initially during startup hangover window so initial speech isn't clipped
     this.lastAboveThresholdMs = Date.now();
     this.applyGateState();
 
     return track;
+  }
+
+  isMicTestEnabled(): boolean {
+    return this.micTestEnabled;
+  }
+
+  setMicTestEnabled(enabled: boolean): void {
+    this.micTestEnabled = enabled;
+    if (enabled) {
+      this.connectMicMonitor();
+    } else {
+      this.disconnectMicMonitor();
+    }
+  }
+
+  private connectMicMonitor(): void {
+    if (!this.ctx || !this.micSource) return;
+    if (!this.micMonitorGain) {
+      this.micMonitorGain = this.ctx.createGain();
+      this.micMonitorGain.gain.value = 1;
+      this.micMonitorGain.connect(this.ctx.destination);
+    }
+    try {
+      this.micSource.connect(this.micMonitorGain);
+    } catch {
+      // ignore if already connected
+    }
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {});
+    }
+  }
+
+  private disconnectMicMonitor(): void {
+    if (this.micSource && this.micMonitorGain) {
+      try {
+        this.micSource.disconnect(this.micMonitorGain);
+      } catch {
+        // ignore if not connected
+      }
+    }
+    if (this.micMonitorGain) {
+      try {
+        this.micMonitorGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.micMonitorGain = null;
+    }
   }
 
   async updateConfig(patch: Partial<AudioPipelineConfig>): Promise<{
@@ -338,6 +394,8 @@ export class AudioPipeline {
     for (const peerId of Array.from(this.remotePeers.keys())) {
       this.detachRemotePeerAudio(peerId);
     }
+    this.disconnectMicMonitor();
+    this.micTestEnabled = false;
     if (this.micSource) {
       try {
         this.micSource.disconnect();

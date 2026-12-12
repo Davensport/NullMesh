@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { X, MonitorUp, RefreshCw, Keyboard } from 'lucide-react';
+import { X, MonitorUp, RefreshCw, Keyboard, Mic, Square } from 'lucide-react';
 import type {
   AudioProfileId,
   PlatformCaptureInfo,
@@ -16,9 +16,11 @@ interface MediaSettingsModalProps {
   state: MeshUiState;
   platformInfo: PlatformCaptureInfo | null;
   audioConfig: AudioPipelineConfig;
+  micTestEnabled: boolean;
   pttAccelerator: string;
   onClose: () => void;
   onUpdateAudioConfig: (patch: Partial<AudioPipelineConfig>) => Promise<void>;
+  onToggleMicTest: (enabled: boolean) => void;
   onUpdateMediaPrefs: (opts: {
     preferredCodec?: VideoCodecPreference;
     screenPresetId?: VideoPresetId;
@@ -40,9 +42,11 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
   state,
   platformInfo,
   audioConfig,
+  micTestEnabled,
   pttAccelerator,
   onClose,
   onUpdateAudioConfig,
+  onToggleMicTest,
   onUpdateMediaPrefs,
   onUpdatePttHotkey,
   onStartShareWithSource,
@@ -381,6 +385,61 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
               />
               Auto Gain Control
             </label>
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10,
+              marginBottom: 12,
+              padding: '8px 10px',
+              borderRadius: 8,
+              background: 'rgba(15, 23, 42, 0.55)',
+              border: '1px solid var(--border)',
+            }}
+          >
+            <button
+              type="button"
+              className={`btn ${micTestEnabled ? 'btn-primary' : 'btn-secondary'}`}
+              style={{
+                padding: '6px 10px',
+                fontSize: 12,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                whiteSpace: 'nowrap',
+              }}
+              onClick={() => onToggleMicTest(!micTestEnabled)}
+            >
+              {micTestEnabled ? <Square size={12} /> : <Mic size={12} />}
+              {micTestEnabled ? 'Stop Test' : 'Test Mic'}
+            </button>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div
+                style={{
+                  position: 'relative',
+                  height: 8,
+                  borderRadius: 999,
+                  background: 'rgba(255, 255, 255, 0.08)',
+                  overflow: 'hidden',
+                }}
+              >
+                <div
+                  style={{
+                    height: '100%',
+                    width: `${Math.max(0, Math.min(100, ((state.localMicDb + 65) / 65) * 100))}%`,
+                    background: 'linear-gradient(90deg, #22c55e, #06b6d4)',
+                    transition: 'width 60ms linear',
+                  }}
+                />
+              </div>
+              <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
+                {micTestEnabled
+                  ? `Listening to yourself · Live ${state.localMicDb} dB (closes automatically when leaving settings)`
+                  : `Click Test Mic to hear yourself · Live ${state.localMicDb} dB`}
+              </div>
+            </div>
           </div>
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ShieldCheck,
   Radio,
@@ -11,6 +11,8 @@ import {
   Globe,
   Wifi,
   ClipboardPaste,
+  Mic,
+  Square,
 } from 'lucide-react';
 import type {
   AudioProfileId,
@@ -48,6 +50,104 @@ export const RoomGate: React.FC<RoomGateProps> = ({
     inputs: MediaDeviceInfo[];
     outputs: MediaDeviceInfo[];
   }>({ inputs: [], outputs: [] });
+
+  const [micTesting, setMicTesting] = useState(false);
+  const [micTestDb, setMicTestDb] = useState(-100);
+  const [micTestError, setMicTestError] = useState<string | null>(null);
+  const micTestRef = useRef<{
+    ctx: AudioContext;
+    stream: MediaStream;
+    timerId: number;
+  } | null>(null);
+  const micTestSeqRef = useRef(0);
+
+  const stopMicTest = useCallback(() => {
+    micTestSeqRef.current += 1;
+    const active = micTestRef.current;
+    if (active) {
+      window.clearInterval(active.timerId);
+      for (const track of active.stream.getTracks()) {
+        track.stop();
+      }
+      void active.ctx.close().catch(() => {});
+      micTestRef.current = null;
+    }
+    setMicTesting(false);
+    setMicTestDb(-100);
+  }, []);
+
+  const startMicTest = useCallback(
+    async (inId: string, outId: string) => {
+      stopMicTest();
+      setMicTestError(null);
+      const seq = ++micTestSeqRef.current;
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            deviceId: inId ? { exact: inId } : undefined,
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1,
+          },
+          video: false,
+        });
+        if (seq !== micTestSeqRef.current) {
+          for (const t of stream.getTracks()) t.stop();
+          return;
+        }
+        const ctx = new AudioContext();
+        if (
+          outId &&
+          'setSinkId' in ctx &&
+          typeof (ctx as unknown as { setSinkId?: (id: string) => Promise<void> }).setSinkId ===
+            'function'
+        ) {
+          try {
+            await (ctx as unknown as { setSinkId: (id: string) => Promise<void> }).setSinkId(outId);
+          } catch {
+            // Fall back to default audio output if sink selection fails
+          }
+        }
+        if (seq !== micTestSeqRef.current) {
+          for (const t of stream.getTracks()) t.stop();
+          void ctx.close().catch(() => {});
+          return;
+        }
+        const source = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 1024;
+        const monitorGain = ctx.createGain();
+        monitorGain.gain.value = 1;
+        source.connect(analyser);
+        source.connect(monitorGain);
+        monitorGain.connect(ctx.destination);
+        if (ctx.state === 'suspended') {
+          await ctx.resume();
+        }
+        const buf = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
+        const timerId = window.setInterval(() => {
+          analyser.getFloatTimeDomainData(buf);
+          let sum = 0;
+          for (let i = 0; i < buf.length; i++) {
+            const s = buf[i]!;
+            sum += s * s;
+          }
+          const rms = Math.sqrt(sum / buf.length);
+          const db = rms > 1e-6 ? Math.max(-100, Math.round(20 * Math.log10(rms))) : -100;
+          setMicTestDb(db);
+        }, 60);
+        micTestRef.current = { ctx, stream, timerId };
+        setMicTesting(true);
+      } catch (err) {
+        stopMicTest();
+        setMicTestError(err instanceof Error ? err.message : 'Unable to test microphone');
+      }
+    },
+    [stopMicTest]
+  );
+
+  useEffect(() => () => stopMicTest(), [stopMicTest]);
 
   useEffect(() => {
     const loadDevices = async () => {
@@ -125,6 +225,7 @@ export const RoomGate: React.FC<RoomGateProps> = ({
   };
 
   const submit = async (createNew: boolean, explicitInvite?: string) => {
+    stopMicTest();
     await onJoinOrCreate({
       displayName,
       signalingUrl,
@@ -195,13 +296,17 @@ export const RoomGate: React.FC<RoomGateProps> = ({
             />
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 12 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 8 }}>
             <div className="field-group" style={{ marginBottom: 0 }}>
               <label className="field-label">Microphone</label>
               <select
                 className="select-input"
                 value={inputDeviceId}
-                onChange={(e) => setInputDeviceId(e.target.value)}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setInputDeviceId(next);
+                  if (micTesting) void startMicTest(next, outputDeviceId);
+                }}
               >
                 <option value="">System Default</option>
                 {audioDevices.inputs
@@ -218,7 +323,11 @@ export const RoomGate: React.FC<RoomGateProps> = ({
               <select
                 className="select-input"
                 value={outputDeviceId}
-                onChange={(e) => setOutputDeviceId(e.target.value)}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setOutputDeviceId(next);
+                  if (micTesting) void startMicTest(inputDeviceId, next);
+                }}
               >
                 <option value="">System Default</option>
                 {audioDevices.outputs
@@ -229,6 +338,65 @@ export const RoomGate: React.FC<RoomGateProps> = ({
                     </option>
                   ))}
               </select>
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10,
+              marginBottom: 12,
+              padding: '8px 10px',
+              borderRadius: 8,
+              background: 'rgba(15, 23, 42, 0.55)',
+              border: '1px solid var(--border)',
+            }}
+          >
+            <button
+              type="button"
+              className={`btn ${micTesting ? 'btn-primary' : 'btn-secondary'}`}
+              style={{
+                padding: '6px 10px',
+                fontSize: 12,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                whiteSpace: 'nowrap',
+              }}
+              onClick={() => {
+                if (micTesting) stopMicTest();
+                else void startMicTest(inputDeviceId, outputDeviceId);
+              }}
+            >
+              {micTesting ? <Square size={12} /> : <Mic size={12} />}
+              {micTesting ? 'Stop Test' : 'Test Mic'}
+            </button>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div
+                style={{
+                  height: 8,
+                  borderRadius: 999,
+                  background: 'rgba(255, 255, 255, 0.08)',
+                  overflow: 'hidden',
+                }}
+              >
+                <div
+                  style={{
+                    height: '100%',
+                    width: `${micTesting ? Math.max(0, Math.min(100, ((micTestDb + 65) / 65) * 100)) : 0}%`,
+                    background: 'linear-gradient(90deg, #22c55e, #06b6d4)',
+                    transition: 'width 60ms linear',
+                  }}
+                />
+              </div>
+              <div style={{ fontSize: 11, color: micTestError ? '#f87171' : 'var(--text-muted)', marginTop: 4 }}>
+                {micTestError
+                  ? micTestError
+                  : micTesting
+                    ? `Listening to yourself · ${micTestDb} dB`
+                    : 'Click Test Mic to hear your microphone through your selected headset/speakers'}
+              </div>
             </div>
           </div>
 
