@@ -151,4 +151,31 @@ describe('E2EE Room Secrets, ECDH P-256 Pairwise Keys, ReplayGuard, and SFrame',
     epoch2.baseSalt.zeroize();
     invite.secret.zeroize();
   });
+
+  it('supports 512-packet SFrame replay window across separated audio and video scopes', async () => {
+    const invite = await generateRoomInvite();
+    const epoch1 = await deriveRoomMediaKeyMaterial(invite.secret, 1);
+    const sender = new SFrameCryptoEngine();
+    const receiver = new SFrameCryptoEngine();
+
+    await sender.setEpochKey(1, epoch1.keyBytes.view(), epoch1.baseSalt.view(), true);
+    await receiver.setEpochKey(1, epoch1.keyBytes.view(), epoch1.baseSalt.view(), true);
+
+    const earlyAudio = await sender.encryptFrame(new Uint8Array([1, 2, 3]), 'peer-1:audio', 0);
+    // Simulate 300 video frames arriving ahead of an out-of-order audio packet
+    for (let i = 0; i < 300; i++) {
+      const vid = await sender.encryptFrame(new Uint8Array([i & 0xff, 9]), 'peer-1:video', 0);
+      await receiver.decryptFrame(vid, 'peer-1:video', 0);
+    }
+
+    // Audio has its own scope AND 512 window -> decrypts cleanly
+    const decAudio = await receiver.decryptFrame(earlyAudio, 'peer-1:audio', 0);
+    expect(decAudio.frame).toEqual(new Uint8Array([1, 2, 3]));
+
+    sender.destroy();
+    receiver.destroy();
+    epoch1.keyBytes.zeroize();
+    epoch1.baseSalt.zeroize();
+    invite.secret.zeroize();
+  });
 });

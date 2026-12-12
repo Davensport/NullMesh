@@ -18,6 +18,7 @@ export type BlindSignalingPayload =
       sdpType: 'offer' | 'answer';
       sdp: string;
       x25519PublicKey: string;
+      epoch?: number;
     }
   | {
       kind: 'ice';

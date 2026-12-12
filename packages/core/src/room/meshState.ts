@@ -59,6 +59,16 @@ export class RoomController {
   }
 
   /**
+   * Advances the room's media epoch monotonically to stay in sync with remote peers.
+   */
+  syncEpoch(epoch: number): number {
+    if (Number.isInteger(epoch) && epoch >= 1 && epoch <= 255 && epoch > this.mediaEpoch) {
+      this.mediaEpoch = epoch;
+    }
+    return this.mediaEpoch;
+  }
+
+  /**
    * Total peers currently in the room including the local participant.
    */
   get totalPeerCount(): number {

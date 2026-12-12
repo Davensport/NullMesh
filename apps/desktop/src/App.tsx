@@ -129,6 +129,19 @@ export const App: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
+  const handleExportDebugLog = () => {
+    const content = client.exportDebugLog(platformInfo);
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    const filename = `nullmesh-debug-v${__NULLMESH_VERSION__}-${ts}.txt`;
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   if (!state.connected) {
     return (
       <RoomGate
@@ -137,6 +150,7 @@ export const App: React.FC = () => {
         error={state.error}
         initialInputDeviceId={initialInputDeviceId}
         initialOutputDeviceId={initialOutputDeviceId}
+        onExportDebugLog={handleExportDebugLog}
         onJoinOrCreate={(cfg) => {
           if (cfg.inputDeviceId !== undefined) setInitialInputDeviceId(cfg.inputDeviceId);
           if (cfg.outputDeviceId !== undefined) setInitialOutputDeviceId(cfg.outputDeviceId);
@@ -209,6 +223,7 @@ export const App: React.FC = () => {
         }}
         onUpdateMediaPrefs={(opts) => client.updateMediaPreferences(opts)}
         onUpdatePttHotkey={handleBindPttHotkey}
+        onExportDebugLog={handleExportDebugLog}
         onStartShareWithSource={async (opts) => {
           setModalState((s) => ({ ...s, open: false }));
           await client.startScreenShare(opts);

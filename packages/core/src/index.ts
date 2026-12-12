@@ -18,6 +18,12 @@ export {
 } from './memory/ringBuffer.js';
 
 export {
+  DiagnosticLogStore,
+  type DiagnosticLogCategory,
+  type DiagnosticLogEntry,
+} from './memory/diagnosticLog.js';
+
+export {
   ROOM_SECRET_BYTES,
   INVITE_URI_PREFIX,
   formatRoomInviteUri,

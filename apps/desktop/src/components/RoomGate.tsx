@@ -13,6 +13,7 @@ import {
   ClipboardPaste,
   Mic,
   Square,
+  Download,
 } from 'lucide-react';
 import type {
   AudioProfileId,
@@ -28,6 +29,7 @@ interface RoomGateProps {
   error: string | null;
   initialInputDeviceId?: string;
   initialOutputDeviceId?: string;
+  onExportDebugLog?: () => void;
   onJoinOrCreate: (config: JoinRoomConfig) => Promise<void>;
 }
 
@@ -37,6 +39,7 @@ export const RoomGate: React.FC<RoomGateProps> = ({
   error,
   initialInputDeviceId = '',
   initialOutputDeviceId = '',
+  onExportDebugLog,
   onJoinOrCreate,
 }) => {
   const [displayName, setDisplayName] = useState('');
@@ -54,6 +57,7 @@ export const RoomGate: React.FC<RoomGateProps> = ({
   const [micTesting, setMicTesting] = useState(false);
   const [micTestDb, setMicTestDb] = useState(-100);
   const [micTestError, setMicTestError] = useState<string | null>(null);
+  const [debugExported, setDebugExported] = useState(false);
   const micTestRef = useRef<{
     ctx: AudioContext;
     stream: MediaStream;
@@ -718,6 +722,31 @@ export const RoomGate: React.FC<RoomGateProps> = ({
             Signaling sees only a SHA-256 hash of your room secret; all SDP, ICE, chat, voice, and
             screen streams are encrypted end-to-end.
           </div>
+
+          {onExportDebugLog && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{
+                marginTop: 10,
+                width: '100%',
+                fontSize: 11.5,
+                padding: '7px 10px',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 6,
+              }}
+              onClick={() => {
+                onExportDebugLog();
+                setDebugExported(true);
+                window.setTimeout(() => setDebugExported(false), 2000);
+              }}
+            >
+              <Download size={12} />
+              {debugExported ? 'Debug Log Exported!' : 'Export Debug Log (RAM-Only)'}
+            </button>
+          )}
         </div>
       </div>
     </div>

@@ -182,4 +182,15 @@ describe('RoomController, ScreenShareSlotGuard, Codec & Bandwidth Controller', (
     expect(complianceStub.hdcpEnforced).toBe(false);
     expect(complianceStub.captureBlockingEnabled).toBe(false);
   });
+
+  it('syncEpoch advances monotonically and ignores lower or invalid epochs', () => {
+    const room = new RoomController('local-peer', MAX_ROOM_PEERS);
+    expect(room.currentEpoch).toBe(1);
+    expect(room.syncEpoch(5)).toBe(5);
+    expect(room.currentEpoch).toBe(5);
+    expect(room.syncEpoch(3)).toBe(5);
+    expect(room.syncEpoch(0)).toBe(5);
+    expect(room.syncEpoch(256)).toBe(5);
+    expect(room.syncEpoch(9)).toBe(9);
+  });
 });

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DiagnosticLogStore,
   EphemeralChatStore,
   PanicWipeRegistry,
   ZeroizeBuffer,
@@ -87,5 +88,23 @@ describe('ZeroizeBuffer & EphemeralChatStore & PanicWipeRegistry', () => {
     expect(chatRaw.every((b) => b === 0)).toBe(true);
     expect(secretB.isZeroed()).toBe(true);
     expect(chat.size).toBe(0);
+  });
+
+  it('DiagnosticLogStore enforces RAM ring capacity, serializes text, and wipes cleanly', () => {
+    const diag = new DiagnosticLogStore(50);
+    for (let i = 1; i <= 65; i++) {
+      diag.log('webrtc', `event-${i}`, { seqNum: i });
+    }
+    expect(diag.count).toBe(50);
+    expect(diag.list()[0]?.message).toBe('event-16');
+
+    const dumped = diag.serializeText({ version: '0.1.5' });
+    expect(dumped).toContain('event-65');
+    expect(dumped).toContain('"version": "0.1.5"');
+
+    const wiped = diag.wipe();
+    expect(wiped).toBeGreaterThan(0);
+    expect(diag.count).toBe(0);
+    expect(diag.list()).toEqual([]);
   });
 });

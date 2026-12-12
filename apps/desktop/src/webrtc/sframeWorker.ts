@@ -33,6 +33,11 @@ self.addEventListener('message', (event: MessageEvent<SFrameWorkerCommand>) => {
   if (!msg) return;
 
   if (msg.type === 'set-key') {
+    if (msg.makeActive === false && engine.hasEpoch(msg.epoch)) {
+      msg.keyBytes.fill(0);
+      msg.baseSalt.fill(0);
+      return;
+    }
     void engine
       .setEpochKey(msg.epoch, msg.keyBytes, msg.baseSalt, msg.makeActive ?? true)
       .then(() => {
@@ -70,6 +75,11 @@ self.addEventListener('message', (event: MessageEvent<SFrameWorkerCommand>) => {
   };
   const { readable, writable, options } = ev.transformer;
   const headerLen = 0;
+  const scopedSenderId =
+    options.mode === 'encrypt'
+      ? `${options.localPeerId}:${options.kind}`
+      : `${options.peerId}:${options.kind}`;
+  let reportedErrCount = 0;
 
   const transformStream = new TransformStream<{ data: ArrayBuffer }, { data: ArrayBuffer }>({
     async transform(frame, controller) {
@@ -85,24 +95,42 @@ self.addEventListener('message', (event: MessageEvent<SFrameWorkerCommand>) => {
           return;
         }
         try {
-          const encrypted = await engine.encryptFrame(bytes, options.localPeerId, headerLen);
+          const encrypted = await engine.encryptFrame(bytes, scopedSenderId, headerLen);
           const outBuf = new ArrayBuffer(encrypted.byteLength);
           new Uint8Array(outBuf).set(encrypted);
           frame.data = outBuf;
           controller.enqueue(frame);
-        } catch {
-          // Drop failed frame rather than leaking plaintext
+        } catch (err) {
+          if (reportedErrCount < 10) {
+            reportedErrCount++;
+            self.postMessage({
+              type: 'sframe-error',
+              mode: options.mode,
+              kind: options.kind,
+              peerId: options.peerId,
+              message: err instanceof Error ? err.message : String(err),
+            });
+          }
         }
       } else {
         try {
-          const { frame: plain } = await engine.decryptFrame(bytes, options.peerId, headerLen);
+          const { frame: plain } = await engine.decryptFrame(bytes, scopedSenderId, headerLen);
           const outBuf = new ArrayBuffer(plain.byteLength);
           new Uint8Array(outBuf).set(plain);
           plain.fill(0);
           frame.data = outBuf;
           controller.enqueue(frame);
-        } catch {
-          // Drop unauthenticated or replayed frames silently
+        } catch (err) {
+          if (reportedErrCount < 10) {
+            reportedErrCount++;
+            self.postMessage({
+              type: 'sframe-error',
+              mode: options.mode,
+              kind: options.kind,
+              peerId: options.peerId,
+              message: err instanceof Error ? err.message : String(err),
+            });
+          }
         }
       }
     },

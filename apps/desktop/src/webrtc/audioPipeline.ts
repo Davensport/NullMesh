@@ -12,6 +12,9 @@ export interface AudioPipelineConfig {
 }
 
 interface RemoteAudioGraph {
+  key: string;
+  peerId: string;
+  trackId: string;
   source: MediaStreamAudioSourceNode;
   gain: GainNode;
   analyser: AnalyserNode;
@@ -122,7 +125,6 @@ export class AudioPipeline {
       this.meterStream = null;
     }
     this.disconnectMicMonitor();
-    this.micTestEnabled = false;
     if (this.micSource) {
       this.micSource.disconnect();
       this.micSource = null;
@@ -325,9 +327,10 @@ export class AudioPipeline {
     }
 
     const peerSpeaking: Record<string, boolean> = {};
-    for (const [peerId, graph] of this.remotePeers.entries()) {
+    for (const graph of this.remotePeers.values()) {
       const db = this.computeRmsDb(graph.analyser, graph.data);
-      peerSpeaking[peerId] = db > -54 && graph.gain.gain.value > 0.01 && !this.localDeafened;
+      const isActive = db > -54 && graph.gain.gain.value > 0.01 && !this.localDeafened;
+      peerSpeaking[graph.peerId] = Boolean(peerSpeaking[graph.peerId] || isActive);
     }
 
     return {
@@ -337,22 +340,66 @@ export class AudioPipeline {
     };
   }
 
-  attachRemotePeerAudio(peerId: string, stream: MediaStream, volumePct = 100): void {
-    this.detachRemotePeerAudio(peerId);
+  getDiagnostics(): {
+    ctxState: AudioContextState | 'uninitialized';
+    ctxSampleRate: number | null;
+    config: AudioPipelineConfig;
+    localMuted: boolean;
+    localDeafened: boolean;
+    localSpeaking: boolean;
+    localLevelDb: number;
+    micTestEnabled: boolean;
+    track: {
+      label: string;
+      enabled: boolean;
+      muted: boolean;
+      readyState: MediaStreamTrackState;
+      settings: MediaTrackSettings;
+    } | null;
+    remoteTrackCount: number;
+  } {
+    const track = this.getLocalTrack();
+    return {
+      ctxState: this.ctx ? this.ctx.state : 'uninitialized',
+      ctxSampleRate: this.ctx ? this.ctx.sampleRate : null,
+      config: this.getConfig(),
+      localMuted: this.localMuted,
+      localDeafened: this.localDeafened,
+      localSpeaking: this.localSpeaking,
+      localLevelDb: Math.round(this.localLevelDb),
+      micTestEnabled: this.micTestEnabled,
+      track: track
+        ? {
+            label: track.label,
+            enabled: track.enabled,
+            muted: track.muted,
+            readyState: track.readyState,
+            settings: track.getSettings(),
+          }
+        : null,
+      remoteTrackCount: this.remotePeers.size,
+    };
+  }
+
+  attachRemotePeerTrack(peerId: string, track: MediaStreamTrack, volumePct = 100): void {
+    const key = `${peerId}:${track.id}`;
+    this.detachGraphKey(key);
     const ctx = this.ensureContext();
     if (!this.masterOutputGain) return;
 
-    // Chromium requires a muted/detached <audio> element playing the remote WebRTC
+    const isolatedStream = new MediaStream([track]);
+
+    // Chromium requires a muted/detached <audio> element playing each remote WebRTC
     // stream so WebAudio MediaStreamAudioSourceNode receives live decoded frames.
     const audioEl = document.createElement('audio');
-    audioEl.srcObject = stream;
+    audioEl.srcObject = isolatedStream;
     audioEl.muted = true;
     audioEl.autoplay = true;
     void audioEl.play().catch(() => {
       // Ignore autoplay guard before gesture
     });
 
-    const source = ctx.createMediaStreamSource(stream);
+    const source = ctx.createMediaStreamSource(isolatedStream);
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 512;
     const data = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
@@ -366,18 +413,49 @@ export class AudioPipeline {
     analyser.connect(gain);
     gain.connect(this.masterOutputGain);
 
-    this.remotePeers.set(peerId, { source, gain, analyser, data, audioEl });
+    this.remotePeers.set(key, {
+      key,
+      peerId,
+      trackId: track.id,
+      source,
+      gain,
+      analyser,
+      data,
+      audioEl,
+    });
+  }
+
+  attachRemotePeerAudio(peerId: string, stream: MediaStream, volumePct = 100): void {
+    this.detachRemotePeerAudio(peerId);
+    for (const track of stream.getAudioTracks()) {
+      this.attachRemotePeerTrack(peerId, track, volumePct);
+    }
   }
 
   setRemotePeerVolume(peerId: string, volumePct: number): void {
-    const graph = this.remotePeers.get(peerId);
-    if (!graph || !this.ctx) return;
+    if (!this.ctx) return;
     const gainVal = Math.max(0, Math.min(2, volumePct / 100));
-    graph.gain.gain.setTargetAtTime(gainVal, this.ctx.currentTime, 0.015);
+    for (const graph of this.remotePeers.values()) {
+      if (graph.peerId === peerId) {
+        graph.gain.gain.setTargetAtTime(gainVal, this.ctx.currentTime, 0.015);
+      }
+    }
+  }
+
+  detachRemotePeerTrack(peerId: string, trackId: string): void {
+    this.detachGraphKey(`${peerId}:${trackId}`);
   }
 
   detachRemotePeerAudio(peerId: string): void {
-    const graph = this.remotePeers.get(peerId);
+    for (const [key, graph] of Array.from(this.remotePeers.entries())) {
+      if (graph.peerId === peerId) {
+        this.detachGraphKey(key);
+      }
+    }
+  }
+
+  private detachGraphKey(key: string): void {
+    const graph = this.remotePeers.get(key);
     if (!graph) return;
     try {
       graph.source.disconnect();
@@ -387,15 +465,14 @@ export class AudioPipeline {
     } catch {
       // ignore
     }
-    this.remotePeers.delete(peerId);
+    this.remotePeers.delete(key);
   }
 
   destroy(): void {
-    for (const peerId of Array.from(this.remotePeers.keys())) {
-      this.detachRemotePeerAudio(peerId);
+    for (const key of Array.from(this.remotePeers.keys())) {
+      this.detachGraphKey(key);
     }
     this.disconnectMicMonitor();
-    this.micTestEnabled = false;
     if (this.micSource) {
       try {
         this.micSource.disconnect();

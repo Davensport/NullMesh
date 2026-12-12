@@ -276,7 +276,7 @@ export class SFrameCryptoEngine {
   }
 
   private acceptReplay(senderId: string, epoch: number, counter: number): boolean {
-    const windowSize = 64;
+    const windowSize = 512;
     const key = `${senderId}:${epoch}`;
     const state = this.senderReplay.get(key);
     if (!state) {

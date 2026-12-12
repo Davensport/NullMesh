@@ -1,5 +1,6 @@
 import {
   AUDIO_PROFILES,
+  DiagnosticLogStore,
   EphemeralChatStore,
   EphemeralIdentity,
   MAX_ROOM_PEERS,
@@ -34,6 +35,7 @@ import {
   type PanicWipeReport,
   type PeerDataChannelPayload,
   type PeerState,
+  type PlatformCaptureInfo,
   type ScreenShareSlotClaim,
   type ServerToClientSignal,
   type VideoCodecPreference,
@@ -108,6 +110,18 @@ interface PeerConnectionContext {
   makingOffer: boolean;
   ignoreOffer: boolean;
   isSettingRemoteAnswerPending: boolean;
+  readyToNegotiate: boolean;
+  initialNegotiationDone: boolean;
+  negotiationQueued: boolean;
+  sdpChain: Promise<void>;
+  pendingOfferFallbackTimer: number | null;
+  negotiationStats: {
+    offersSent: number;
+    offersRecv: number;
+    answersSent: number;
+    answersRecv: number;
+    rollbacks: number;
+  };
   pendingIceCandidates: RTCIceCandidateInit[];
   audioSender: RTCRtpSender | null;
   cameraSender: RTCRtpSender | null;
@@ -131,6 +145,7 @@ function randomId(prefix: string): string {
 export class NullMeshClient {
   readonly audio = new AudioPipeline();
   readonly capture = new MediaCaptureManager();
+  readonly diagLog = new DiagnosticLogStore(2000);
 
   private readonly listeners = new Set<(state: MeshUiState) => void>();
   private readonly registry = new PanicWipeRegistry();
@@ -147,6 +162,19 @@ export class NullMeshClient {
   private sframeWorker: Worker | null = null;
   private localSframeEngine: SFrameCryptoEngine | null = null;
   private useEncodedStreamsFallback = false;
+  private activeSFrameEpoch = 0;
+  private readonly installedSFrameEpochs = new Set<number>();
+  private readonly transformedEndpoints = new WeakSet<RTCRtpSender | RTCRtpReceiver>();
+  private sframeStats = {
+    mode: 'none' as 'script-transform' | 'encoded-streams' | 'none',
+    encOk: 0,
+    encErr: 0,
+    decOk: 0,
+    decErr: 0,
+    lastEncErr: null as string | null,
+    lastDecErr: null as string | null,
+  };
+  private lastStatsLogMs = 0;
 
   private readonly peerCtx = new Map<string, PeerConnectionContext>();
   private readonly viewerQualitySelections = new Map<string, VideoPresetId | 'auto'>();
@@ -184,6 +212,7 @@ export class NullMeshClient {
 
   constructor() {
     this.registry.registerStore(this.chatStore);
+    this.registry.registerStore(this.diagLog);
   }
 
   subscribe(listener: (state: MeshUiState) => void): () => void {
@@ -297,6 +326,16 @@ export class NullMeshClient {
       this.initSFrameWorker();
       await this.syncSFrameEpoch(this.room.currentEpoch, false);
 
+      this.diagLog.log('lifecycle', isCreatingRoom ? 'Creating room' : 'Joining room', {
+        localPeerId: this.localPeerId,
+        displayName: this.displayName,
+        preferredCodec: this.preferredCodec,
+        audioProfileId: this.audioProfileId,
+        inputDeviceId: config.inputDeviceId || 'default',
+        outputDeviceId: config.outputDeviceId || 'default',
+        sframeMode: this.sframeStats.mode,
+      });
+
       // Start local microphone pipeline gracefully (allow listen-only if no mic is attached)
       let micNotice: string | null = null;
       try {
@@ -308,10 +347,12 @@ export class NullMeshClient {
           echoCancellation: AUDIO_PROFILES[this.audioProfileId].defaultEchoCancellation,
           autoGainControl: AUDIO_PROFILES[this.audioProfileId].defaultAutoGainControl,
         });
+        this.diagLog.log('audio', 'Local microphone initialized', this.audio.getDiagnostics());
       } catch (micErr) {
         this.audio.setMuted(true);
         micNotice =
           micErr instanceof Error ? micErr.message : 'No microphone input detected; joined muted.';
+        this.diagLog.log('error', 'Local microphone init failed', { error: micNotice });
       }
 
       // Auto-start embedded local zero-log signaling + optional hidden public tunnel when creating in Electron
@@ -389,6 +430,17 @@ export class NullMeshClient {
       this.localSframeEngine.destroy();
       this.localSframeEngine = null;
     }
+    this.activeSFrameEpoch = 0;
+    this.installedSFrameEpochs.clear();
+    this.sframeStats = {
+      mode: 'none',
+      encOk: 0,
+      encErr: 0,
+      decOk: 0,
+      decErr: 0,
+      lastEncErr: null,
+      lastDecErr: null,
+    };
 
     const hasScriptTransform = typeof globalThis.RTCRtpScriptTransform === 'function';
     const hasEncodedStreams =
@@ -398,8 +450,32 @@ export class NullMeshClient {
     if (hasScriptTransform) {
       try {
         this.sframeWorker = new SFrameWorker({ name: 'nullmesh-sframe' });
+        this.sframeWorker.onmessage = (
+          ev: MessageEvent<{
+            type?: string;
+            mode?: string;
+            kind?: string;
+            peerId?: string;
+            message?: string;
+          }>
+        ) => {
+          if (ev.data?.type === 'sframe-error') {
+            if (ev.data.mode === 'encrypt') {
+              this.sframeStats.encErr++;
+              this.sframeStats.lastEncErr = ev.data.message ?? 'worker encrypt error';
+            } else {
+              this.sframeStats.decErr++;
+              this.sframeStats.lastDecErr = ev.data.message ?? 'worker decrypt error';
+            }
+            this.diagLog.log('sframe', `Worker ${ev.data.mode} error (${ev.data.kind})`, {
+              peerId: ev.data.peerId,
+              message: ev.data.message,
+            });
+          }
+        };
         this.useEncodedStreamsFallback = false;
         this.e2eeFramesActive = true;
+        this.sframeStats.mode = 'script-transform';
         return;
       } catch {
         this.sframeWorker = null;
@@ -410,26 +486,33 @@ export class NullMeshClient {
       this.localSframeEngine = new SFrameCryptoEngine();
       this.useEncodedStreamsFallback = true;
       this.e2eeFramesActive = true;
+      this.sframeStats.mode = 'encoded-streams';
       return;
     }
 
     this.useEncodedStreamsFallback = false;
     this.e2eeFramesActive = false;
+    this.sframeStats.mode = 'none';
   }
 
-  private async syncSFrameEpoch(epoch: number, rotate: boolean): Promise<void> {
+  private async ensureSFrameEpochInstalled(epoch: number, makeActive: boolean): Promise<void> {
     if (!this.roomSecret) return;
     if (!this.sframeWorker && !this.localSframeEngine) return;
+    if (!Number.isInteger(epoch) || epoch < 1 || epoch > 255) return;
+
+    const alreadyInstalled = this.installedSFrameEpochs.has(epoch);
+    const alreadyActive = this.activeSFrameEpoch === epoch;
+    if (alreadyInstalled && (!makeActive || alreadyActive)) {
+      return;
+    }
 
     const mat = await deriveRoomMediaKeyMaterial(this.roomSecret, epoch);
     const keyView = mat.keyBytes.view();
     const saltView = mat.baseSalt.view();
 
     if (this.localSframeEngine) {
-      if (rotate) {
-        await this.localSframeEngine.rotateEpoch(epoch, keyView, saltView, true);
-      } else {
-        await this.localSframeEngine.setEpochKey(epoch, keyView, saltView, true);
+      if (makeActive || !this.localSframeEngine.hasEpoch(epoch)) {
+        await this.localSframeEngine.setEpochKey(epoch, keyView, saltView, makeActive);
       }
     }
 
@@ -437,14 +520,65 @@ export class NullMeshClient {
       const keyCopy = new Uint8Array(keyView);
       const saltCopy = new Uint8Array(saltView);
       const cmd: SFrameWorkerCommand = {
-        type: rotate ? 'rotate-key' : 'set-key',
+        type: 'set-key',
         epoch,
         keyBytes: keyCopy,
         baseSalt: saltCopy,
-        ...(rotate ? {} : { makeActive: true }),
+        makeActive,
       };
       this.sframeWorker.postMessage(cmd, [keyCopy.buffer, saltCopy.buffer]);
     }
+
+    this.installedSFrameEpochs.add(epoch);
+    if (makeActive) {
+      this.activeSFrameEpoch = epoch;
+    }
+    this.diagLog.log('sframe', `Installed SFrame epoch ${epoch}`, {
+      makeActive,
+      activeEpoch: this.activeSFrameEpoch,
+    });
+
+    mat.keyBytes.zeroize();
+    mat.baseSalt.zeroize();
+  }
+
+  private async syncSFrameEpoch(epoch: number, rotate: boolean): Promise<void> {
+    if (!this.roomSecret) return;
+    if (!this.sframeWorker && !this.localSframeEngine) return;
+
+    if (!rotate) {
+      await this.ensureSFrameEpochInstalled(epoch, true);
+      return;
+    }
+
+    const mat = await deriveRoomMediaKeyMaterial(this.roomSecret, epoch);
+    const keyView = mat.keyBytes.view();
+    const saltView = mat.baseSalt.view();
+
+    if (this.localSframeEngine) {
+      await this.localSframeEngine.rotateEpoch(epoch, keyView, saltView, true);
+    }
+
+    if (this.sframeWorker) {
+      const keyCopy = new Uint8Array(keyView);
+      const saltCopy = new Uint8Array(saltView);
+      const cmd: SFrameWorkerCommand = {
+        type: 'rotate-key',
+        epoch,
+        keyBytes: keyCopy,
+        baseSalt: saltCopy,
+      };
+      this.sframeWorker.postMessage(cmd, [keyCopy.buffer, saltCopy.buffer]);
+    }
+
+    const prevEpoch = this.activeSFrameEpoch;
+    this.installedSFrameEpochs.clear();
+    if (prevEpoch > 0) this.installedSFrameEpochs.add(prevEpoch);
+    this.installedSFrameEpochs.add(epoch);
+    this.activeSFrameEpoch = epoch;
+    this.diagLog.log('sframe', `Rotated SFrame active epoch to ${epoch}`, {
+      retainedPrevEpoch: prevEpoch,
+    });
 
     mat.keyBytes.zeroize();
     mat.baseSalt.zeroize();
@@ -509,6 +643,10 @@ export class NullMeshClient {
                 settled = true;
                 resolve();
               }
+              this.diagLog.log('signaling', 'Joined room', {
+                existingPeers: msg.peers,
+                epoch: this.room?.currentEpoch ?? 1,
+              });
               for (const remoteId of msg.peers) {
                 await this.ensurePeerContext(remoteId);
               }
@@ -521,6 +659,9 @@ export class NullMeshClient {
               return;
             }
             if (msg.type === 'peer-joined') {
+              this.diagLog.log('signaling', `Peer joined: ${msg.peerId}`, {
+                epoch: this.room?.currentEpoch ?? 1,
+              });
               await this.ensurePeerContext(msg.peerId);
               await this.sendBlindSignal(msg.peerId, {
                 kind: 'hello',
@@ -531,6 +672,7 @@ export class NullMeshClient {
               return;
             }
             if (msg.type === 'peer-left') {
+              this.diagLog.log('signaling', `Peer left: ${msg.peerId}`);
               await this.handlePeerDisconnected(msg.peerId);
               return;
             }
@@ -587,68 +729,137 @@ export class NullMeshClient {
 
     if (payload.kind === 'hello') {
       await this.attachRemoteX25519Key(ctx, payload.x25519PublicKey, payload.displayName);
+      await this.reconcileRemoteEpoch(fromPeerId, payload.epoch, true);
+      this.diagLog.log('signaling', `Received hello from ${fromPeerId}`, {
+        displayName: payload.displayName,
+        remoteEpoch: payload.epoch,
+        localEpoch: this.room?.currentEpoch ?? 1,
+      });
       this.emit();
       return;
     }
 
     if (payload.kind === 'sdp') {
       await this.attachRemoteX25519Key(ctx, payload.x25519PublicKey);
-      const polite = isPolitePeer(this.localPeerId, fromPeerId);
-      const desc: RTCSessionDescriptionInit = { type: payload.sdpType, sdp: payload.sdp };
-
-      const readyForOffer =
-        !ctx.makingOffer &&
-        (ctx.pc.signalingState === 'stable' || ctx.isSettingRemoteAnswerPending);
-      const offerCollision = desc.type === 'offer' && !readyForOffer;
-
-      ctx.ignoreOffer = !polite && offerCollision;
-      if (ctx.ignoreOffer) return;
-
-      if (offerCollision && polite && ctx.pc.signalingState !== 'stable') {
-        await ctx.pc.setLocalDescription({ type: 'rollback' });
+      if (typeof payload.epoch === 'number') {
+        await this.reconcileRemoteEpoch(fromPeerId, payload.epoch, false);
       }
 
-      ctx.isSettingRemoteAnswerPending = desc.type === 'answer';
-      await ctx.pc.setRemoteDescription(desc);
-      ctx.isSettingRemoteAnswerPending = false;
+      ctx.sdpChain = ctx.sdpChain
+        .then(async () => {
+          if (this.peerCtx.get(fromPeerId) !== ctx || ctx.pc.signalingState === 'closed') {
+            return;
+          }
+          const polite = isPolitePeer(this.localPeerId, fromPeerId);
+          const desc: RTCSessionDescriptionInit = { type: payload.sdpType, sdp: payload.sdp };
+          if (desc.type === 'offer') ctx.negotiationStats.offersRecv++;
+          else ctx.negotiationStats.answersRecv++;
 
-      // Flush any ICE candidates that arrived before remoteDescription was applied
-      while (ctx.pendingIceCandidates.length > 0) {
-        const cand = ctx.pendingIceCandidates.shift()!;
-        try {
-          await ctx.pc.addIceCandidate(cand);
-        } catch {
-          // Ignore stale candidate after renegotiation
-        }
-      }
+          const readyForOffer =
+            !ctx.makingOffer &&
+            (ctx.pc.signalingState === 'stable' || ctx.isSettingRemoteAnswerPending);
+          const offerCollision = desc.type === 'offer' && !readyForOffer;
 
-      if (desc.type === 'offer') {
-        const answer = await ctx.pc.createAnswer();
-        answer.sdp = this.mungeSdp(answer.sdp ?? '');
-        await ctx.pc.setLocalDescription(answer);
-        await this.sendBlindSignal(fromPeerId, {
-          kind: 'sdp',
-          sdpType: 'answer',
-          sdp: ctx.pc.localDescription?.sdp ?? '',
-          x25519PublicKey: this.identity!.publicKeyBase64Url,
+          ctx.ignoreOffer = !polite && offerCollision;
+          if (ctx.ignoreOffer) {
+            this.diagLog.log('webrtc', `Ignored colliding SDP offer from ${fromPeerId}`, {
+              signalingState: ctx.pc.signalingState,
+              makingOffer: ctx.makingOffer,
+            });
+            return;
+          }
+
+          if (offerCollision && polite && ctx.pc.signalingState !== 'stable') {
+            ctx.negotiationStats.rollbacks++;
+            this.diagLog.log('webrtc', `Rolling back colliding offer for ${fromPeerId}`);
+            await ctx.pc.setLocalDescription({ type: 'rollback' });
+          }
+
+          ctx.isSettingRemoteAnswerPending = desc.type === 'answer';
+          await ctx.pc.setRemoteDescription(desc);
+          ctx.isSettingRemoteAnswerPending = false;
+
+          // Flush any ICE candidates that arrived before remoteDescription was applied
+          while (ctx.pendingIceCandidates.length > 0) {
+            const cand = ctx.pendingIceCandidates.shift()!;
+            try {
+              await ctx.pc.addIceCandidate(cand);
+            } catch {
+              // Ignore stale candidate after renegotiation
+            }
+          }
+
+          if (desc.type === 'offer') {
+            const answer = await ctx.pc.createAnswer();
+            answer.sdp = this.mungeSdp(answer.sdp ?? '');
+            await ctx.pc.setLocalDescription(answer);
+            ctx.negotiationStats.answersSent++;
+            this.diagLog.log(
+              'webrtc',
+              `Sent SDP answer #${ctx.negotiationStats.answersSent} to ${fromPeerId}`,
+              {
+                epoch: this.room?.currentEpoch ?? 1,
+                mSections: (ctx.pc.localDescription?.sdp ?? '')
+                  .split(/\r?\n/)
+                  .filter((l) => l.startsWith('m=')),
+              }
+            );
+            await this.sendBlindSignal(fromPeerId, {
+              kind: 'sdp',
+              sdpType: 'answer',
+              sdp: ctx.pc.localDescription?.sdp ?? '',
+              x25519PublicKey: this.identity!.publicKeyBase64Url,
+              epoch: this.room?.currentEpoch ?? 1,
+            });
+          }
+
+          if (ctx.pc.signalingState === 'stable') {
+            ctx.initialNegotiationDone = true;
+            if (ctx.pendingOfferFallbackTimer !== null) {
+              clearTimeout(ctx.pendingOfferFallbackTimer);
+              ctx.pendingOfferFallbackTimer = null;
+            }
+            if (ctx.negotiationQueued) {
+              ctx.negotiationQueued = false;
+              setTimeout(() => {
+                if (this.peerCtx.get(ctx.peerId) === ctx) {
+                  void this.runNegotiation(ctx);
+                }
+              }, 0);
+            }
+          }
+        })
+        .catch((err) => {
+          ctx.isSettingRemoteAnswerPending = false;
+          this.diagLog.log('error', `SDP handle error from ${fromPeerId}`, {
+            sdpType: payload.sdpType,
+            message: err instanceof Error ? err.message : String(err),
+          });
         });
-      }
+      await ctx.sdpChain;
       return;
     }
 
     if (payload.kind === 'ice') {
       if (!payload.candidate) return;
-      if (!ctx.pc.remoteDescription) {
-        ctx.pendingIceCandidates.push(payload.candidate);
-        return;
-      }
-      try {
-        await ctx.pc.addIceCandidate(payload.candidate);
-      } catch {
-        if (!ctx.ignoreOffer) {
-          // Ignore stale candidates after renegotiation
-        }
-      }
+      const cand = payload.candidate;
+      ctx.sdpChain = ctx.sdpChain
+        .then(async () => {
+          if (this.peerCtx.get(fromPeerId) !== ctx || ctx.pc.signalingState === 'closed') {
+            return;
+          }
+          if (!ctx.pc.remoteDescription) {
+            ctx.pendingIceCandidates.push(cand);
+            return;
+          }
+          try {
+            await ctx.pc.addIceCandidate(cand);
+          } catch {
+            // Ignore stale candidates after renegotiation
+          }
+        })
+        .catch(() => {});
+      await ctx.sdpChain;
       return;
     }
 
@@ -703,6 +914,7 @@ export class NullMeshClient {
     const pc = new RTCPeerConnection(rtcConfig);
     this.registry.registerConnection(pc);
 
+    const polite = isPolitePeer(this.localPeerId, remotePeerId);
     const ctx: PeerConnectionContext = {
       peerId: remotePeerId,
       pc,
@@ -712,6 +924,18 @@ export class NullMeshClient {
       makingOffer: false,
       ignoreOffer: false,
       isSettingRemoteAnswerPending: false,
+      readyToNegotiate: false,
+      initialNegotiationDone: false,
+      negotiationQueued: false,
+      sdpChain: Promise.resolve(),
+      pendingOfferFallbackTimer: null,
+      negotiationStats: {
+        offersSent: 0,
+        offersRecv: 0,
+        answersSent: 0,
+        answersRecv: 0,
+        rollbacks: 0,
+      },
       pendingIceCandidates: [],
       audioSender: null,
       cameraSender: null,
@@ -727,24 +951,15 @@ export class NullMeshClient {
     // Register synchronously before any await so concurrent signals never recreate/drop this peer
     this.peerCtx.set(remotePeerId, ctx);
 
+    this.diagLog.log('webrtc', `Created PeerConnection for ${remotePeerId}`, {
+      role: polite ? 'responder(polite)' : 'initiator(impolite)',
+      mediaEpoch: addRes.mediaEpoch,
+    });
+
     // Wire event handlers BEFORE creating DataChannel or adding tracks
-    pc.onnegotiationneeded = async () => {
-      try {
-        ctx.makingOffer = true;
-        const offer = await pc.createOffer();
-        offer.sdp = this.mungeSdp(offer.sdp ?? '');
-        await pc.setLocalDescription(offer);
-        await this.sendBlindSignal(remotePeerId, {
-          kind: 'sdp',
-          sdpType: 'offer',
-          sdp: pc.localDescription?.sdp ?? '',
-          x25519PublicKey: this.identity!.publicKeyBase64Url,
-        });
-      } catch {
-        // Glare handled cleanly
-      } finally {
-        ctx.makingOffer = false;
-      }
+    pc.onnegotiationneeded = () => {
+      if (!ctx.readyToNegotiate) return;
+      void this.runNegotiation(ctx);
     };
 
     pc.onicecandidate = (ev) => {
@@ -768,6 +983,7 @@ export class NullMeshClient {
               ? 'disconnected'
               : 'connecting';
       this.room?.updatePeer(remotePeerId, { connectionState: mapped });
+      this.diagLog.log('webrtc', `Peer ${remotePeerId} state: pc=${st} ice=${iceSt}`);
       this.emit();
     };
     pc.onconnectionstatechange = syncConnState;
@@ -776,12 +992,22 @@ export class NullMeshClient {
     pc.ontrack = (ev) => {
       const kind = ev.track.kind === 'audio' ? 'audio' : 'video';
       this.attachSFrameTransform(ev.receiver, 'decrypt', kind, remotePeerId);
+      this.diagLog.log('webrtc', `ontrack(${kind}) from ${remotePeerId}`, {
+        trackId: ev.track.id,
+        label: ev.track.label,
+        muted: ev.track.muted,
+        readyState: ev.track.readyState,
+      });
 
       const stream = ev.streams[0];
       if (ev.track.kind === 'audio') {
         ctx.remoteAudioStream.addTrack(ev.track);
         const vol = this.room?.getPeer(remotePeerId)?.localVolumePct ?? 100;
-        this.audio.attachRemotePeerAudio(remotePeerId, ctx.remoteAudioStream, vol);
+        this.audio.attachRemotePeerTrack(remotePeerId, ev.track, vol);
+        ev.track.onended = () => {
+          ctx.remoteAudioStream.removeTrack(ev.track);
+          this.audio.detachRemotePeerTrack(remotePeerId, ev.track.id);
+        };
       } else {
         const isScreenTrack =
           this.room?.getPeer(remotePeerId)?.screenSharing ||
@@ -804,7 +1030,10 @@ export class NullMeshClient {
       this.emit();
     };
 
-    if (isPolitePeer(this.localPeerId, remotePeerId)) {
+    // Ensure SFrame key is installed BEFORE attaching any media tracks
+    await this.syncSFrameEpoch(addRes.mediaEpoch, false);
+
+    if (!polite) {
       const dc = pc.createDataChannel('nullmesh-e2ee', { ordered: true });
       this.wireDataChannel(ctx, dc);
     } else {
@@ -812,8 +1041,6 @@ export class NullMeshClient {
         this.wireDataChannel(ctx, ev.channel);
       };
     }
-
-    await this.syncSFrameEpoch(addRes.mediaEpoch, false);
 
     // Attach local audio track if active
     const micTrack = this.audio.getLocalTrack();
@@ -846,13 +1073,125 @@ export class NullMeshClient {
       }
     }
 
+    ctx.readyToNegotiate = true;
+    if (!polite) {
+      void this.runNegotiation(ctx);
+    } else {
+      ctx.pendingOfferFallbackTimer = window.setTimeout(() => {
+        if (
+          this.peerCtx.get(remotePeerId) === ctx &&
+          !ctx.initialNegotiationDone &&
+          ctx.pc.signalingState === 'stable' &&
+          !ctx.pc.remoteDescription
+        ) {
+          this.diagLog.log('webrtc', `Fallback offer triggered for ${remotePeerId}`);
+          if (!ctx.dc) {
+            const dc = ctx.pc.createDataChannel('nullmesh-e2ee', { ordered: true });
+            this.wireDataChannel(ctx, dc);
+          }
+          void this.runNegotiation(ctx, true);
+        }
+      }, 4000);
+    }
+
     this.emit();
     return ctx;
+  }
+
+  private async reconcileRemoteEpoch(
+    fromPeerId: string,
+    remoteEpoch: number,
+    canReplyHello: boolean
+  ): Promise<void> {
+    if (!Number.isInteger(remoteEpoch) || remoteEpoch < 1 || remoteEpoch > 255) return;
+    const currentEpoch = this.room?.currentEpoch ?? 1;
+    if (remoteEpoch > currentEpoch) {
+      this.room?.syncEpoch(remoteEpoch);
+      await this.ensureSFrameEpochInstalled(remoteEpoch, true);
+      this.diagLog.log('sframe', `Synced to higher remote epoch from ${fromPeerId}`, {
+        previousEpoch: currentEpoch,
+        newEpoch: remoteEpoch,
+      });
+    } else if (remoteEpoch < currentEpoch) {
+      await this.ensureSFrameEpochInstalled(remoteEpoch, false);
+      if (canReplyHello && this.identity && this.room) {
+        await this.sendBlindSignal(fromPeerId, {
+          kind: 'hello',
+          displayName: this.displayName,
+          x25519PublicKey: this.identity.publicKeyBase64Url,
+          epoch: this.room.currentEpoch,
+        });
+      }
+    }
+  }
+
+  private runNegotiation(ctx: PeerConnectionContext, forceFallback = false): Promise<void> {
+    ctx.sdpChain = ctx.sdpChain
+      .then(async () => {
+        if (this.peerCtx.get(ctx.peerId) !== ctx || ctx.pc.signalingState === 'closed') {
+          return;
+        }
+        if (!ctx.readyToNegotiate) return;
+        const polite = isPolitePeer(this.localPeerId, ctx.peerId);
+        if (!forceFallback && !ctx.initialNegotiationDone && polite) {
+          return;
+        }
+        if (ctx.pc.signalingState !== 'stable') {
+          // Only queue a follow-up offer for mid-call changes; initial setup echo shouldn't loop
+          if (ctx.initialNegotiationDone) {
+            ctx.negotiationQueued = true;
+          }
+          return;
+        }
+        if (!ctx.initialNegotiationDone && ctx.negotiationStats.offersSent > 0 && !forceFallback) {
+          return;
+        }
+
+        ctx.makingOffer = true;
+        ctx.negotiationQueued = false;
+        try {
+          const offer = await ctx.pc.createOffer();
+          offer.sdp = this.mungeSdp(offer.sdp ?? '');
+          await ctx.pc.setLocalDescription(offer);
+          ctx.negotiationStats.offersSent++;
+          this.diagLog.log(
+            'webrtc',
+            `Sent SDP offer #${ctx.negotiationStats.offersSent} to ${ctx.peerId}`,
+            {
+              epoch: this.room?.currentEpoch ?? 1,
+              mSections: (ctx.pc.localDescription?.sdp ?? '')
+                .split(/\r?\n/)
+                .filter((l) => l.startsWith('m=')),
+            }
+          );
+          await this.sendBlindSignal(ctx.peerId, {
+            kind: 'sdp',
+            sdpType: 'offer',
+            sdp: ctx.pc.localDescription?.sdp ?? '',
+            x25519PublicKey: this.identity!.publicKeyBase64Url,
+            epoch: this.room?.currentEpoch ?? 1,
+          });
+        } catch (err) {
+          this.diagLog.log('error', `SDP createOffer/SLD error for ${ctx.peerId}`, {
+            message: err instanceof Error ? err.message : String(err),
+            signalingState: ctx.pc.signalingState,
+          });
+        } finally {
+          ctx.makingOffer = false;
+        }
+      })
+      .catch((err) => {
+        this.diagLog.log('error', `Negotiation chain error for ${ctx.peerId}`, {
+          message: err instanceof Error ? err.message : String(err),
+        });
+      });
+    return ctx.sdpChain;
   }
 
   private wireDataChannel(ctx: PeerConnectionContext, dc: RTCDataChannel): void {
     ctx.dc = dc;
     dc.onopen = () => {
+      this.diagLog.log('webrtc', `DataChannel open with ${ctx.peerId}`);
       void this.sendDataChannelMessage(ctx, {
         kind: 'presence',
         displayName: this.displayName,
@@ -861,6 +1200,12 @@ export class NullMeshClient {
         cameraActive: Boolean(this.capture.getCameraStream()),
         screenSharing: this.slotGuard.isHoldingSlot(this.localPeerId),
       });
+      if (this.room) {
+        void this.sendDataChannelMessage(ctx, {
+          kind: 'epoch-sync',
+          epoch: this.room.currentEpoch,
+        });
+      }
       const activeLocalClaim = this.slotGuard
         .getActiveSlots()
         .find((s) => s.peerId === this.localPeerId);
@@ -980,9 +1325,7 @@ export class NullMeshClient {
         break;
       }
       case 'epoch-sync': {
-        if (payload.epoch > (this.room?.currentEpoch ?? 0)) {
-          await this.syncSFrameEpoch(payload.epoch, true);
-        }
+        await this.reconcileRemoteEpoch(fromPeerId, payload.epoch, false);
         break;
       }
     }
@@ -994,6 +1337,11 @@ export class NullMeshClient {
     kind: 'audio' | 'video',
     remotePeerId: string
   ): void {
+    if (this.transformedEndpoints.has(transceiverEndpoint)) {
+      return;
+    }
+    this.transformedEndpoints.add(transceiverEndpoint);
+
     if (this.sframeWorker && typeof globalThis.RTCRtpScriptTransform === 'function') {
       try {
         transceiverEndpoint.transform = new globalThis.RTCRtpScriptTransform(this.sframeWorker, {
@@ -1016,7 +1364,11 @@ export class NullMeshClient {
     try {
       const { readable, writable } = transceiverEndpoint.createEncodedStreams();
       const headerLen = 0;
-      const localPeerId = this.localPeerId;
+      const scopedSenderId =
+        mode === 'encrypt' ? `${this.localPeerId}:${kind}` : `${remotePeerId}:${kind}`;
+      const stats = this.sframeStats;
+      const diag = this.diagLog;
+      let loggedErrs = 0;
 
       const transform = new TransformStream<
         RTCEncodedAudioFrame | RTCEncodedVideoFrame,
@@ -1034,24 +1386,44 @@ export class NullMeshClient {
               return;
             }
             try {
-              const encrypted = await engine.encryptFrame(bytes, localPeerId, headerLen);
+              const encrypted = await engine.encryptFrame(bytes, scopedSenderId, headerLen);
               const outBuf = new ArrayBuffer(encrypted.byteLength);
               new Uint8Array(outBuf).set(encrypted);
               frame.data = outBuf;
+              stats.encOk++;
               controller.enqueue(frame);
-            } catch {
-              // Drop failed frame
+            } catch (err) {
+              stats.encErr++;
+              const msg = err instanceof Error ? err.message : String(err);
+              stats.lastEncErr = msg;
+              if (loggedErrs < 8) {
+                loggedErrs++;
+                diag.log('sframe', `Encrypt failed (${kind} -> ${remotePeerId})`, { msg });
+              }
             }
           } else {
             try {
-              const { frame: plain } = await engine.decryptFrame(bytes, remotePeerId, headerLen);
+              const { frame: plain } = await engine.decryptFrame(bytes, scopedSenderId, headerLen);
               const outBuf = new ArrayBuffer(plain.byteLength);
               new Uint8Array(outBuf).set(plain);
               plain.fill(0);
               frame.data = outBuf;
+              stats.decOk++;
               controller.enqueue(frame);
-            } catch {
-              // Drop unauthenticated or replayed frame
+            } catch (err) {
+              stats.decErr++;
+              const msg = err instanceof Error ? err.message : String(err);
+              stats.lastDecErr = msg;
+              if (loggedErrs < 8) {
+                loggedErrs++;
+                diag.log('sframe', `Decrypt failed (${kind} <- ${remotePeerId})`, {
+                  msg,
+                  bytesLen: bytes.byteLength,
+                  b0: bytes[0],
+                  b1: bytes[1],
+                  activeEpoch: engine.currentEpoch,
+                });
+              }
             }
           }
         },
@@ -1060,8 +1432,11 @@ export class NullMeshClient {
       void readable.pipeThrough(transform).pipeTo(writable).catch(() => {
         // Stream closed on track teardown
       });
-    } catch {
-      // Ignore if stream transform cannot attach on closed transceiver
+    } catch (err) {
+      this.diagLog.log('error', `createEncodedStreams attach failed (${mode}/${kind})`, {
+        peerId: remotePeerId,
+        msg: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
@@ -1402,6 +1777,10 @@ export class NullMeshClient {
   private async handlePeerDisconnected(peerId: string): Promise<void> {
     const ctx = this.peerCtx.get(peerId);
     if (ctx) {
+      if (ctx.pendingOfferFallbackTimer !== null) {
+        clearTimeout(ctx.pendingOfferFallbackTimer);
+        ctx.pendingOfferFallbackTimer = null;
+      }
       try {
         ctx.dc?.close();
         ctx.pc.close();
@@ -1464,6 +1843,10 @@ export class NullMeshClient {
   private async collectPeerStats(): Promise<void> {
     const viewerCount = Math.max(1, this.peerCtx.size);
     const now = performance.now();
+    const shouldLogStats = now - this.lastStatsLogMs >= 5000 && this.peerCtx.size > 0;
+    if (shouldLogStats) {
+      this.lastStatsLogMs = now;
+    }
 
     for (const ctx of this.peerCtx.values()) {
       if (ctx.pc.connectionState !== 'connected') continue;
@@ -1480,13 +1863,21 @@ export class NullMeshClient {
         let codecName: string | undefined;
         let encoderImpl: string | undefined;
         let iceRoute: IceRouteType = 'unknown';
+        let audioTxPackets = 0;
+        let audioRxPackets = 0;
+        let audioConcealedSamples = 0;
+        let audioTotalSamples = 0;
+        let audioCodecFmtp: string | undefined;
 
-        const codecs = new Map<string, string>();
+        const codecs = new Map<string, { mime: string; fmtp?: string }>();
         const localCandidates = new Map<string, string>();
 
         stats.forEach((report) => {
           if (report.type === 'codec' && typeof report.mimeType === 'string') {
-            codecs.set(report.id, report.mimeType.replace('video/', '').toUpperCase());
+            codecs.set(report.id, {
+              mime: report.mimeType,
+              fmtp: typeof report.sdpFmtpLine === 'string' ? report.sdpFmtpLine : undefined,
+            });
           }
           if (report.type === 'local-candidate' && typeof report.candidateType === 'string') {
             localCandidates.set(report.id, report.candidateType);
@@ -1510,21 +1901,35 @@ export class NullMeshClient {
           }
           if (report.type === 'outbound-rtp' && !report.isRemote) {
             outboundBytes += Number(report.bytesSent ?? 0);
+            if (report.kind === 'audio') {
+              audioTxPackets += Number(report.packetsSent ?? 0);
+              const c = codecs.get(report.codecId);
+              if (c) audioCodecFmtp = `${c.mime}${c.fmtp ? ` (${c.fmtp})` : ''}`;
+            }
             if (report.kind === 'video') {
               actualWidth = report.frameWidth ?? actualWidth;
               actualHeight = report.frameHeight ?? actualHeight;
               actualFps = report.framesPerSecond ?? actualFps;
               encoderImpl = report.encoderImplementation ?? encoderImpl;
-              codecName = codecs.get(report.codecId) ?? codecName;
+              codecName = codecs.get(report.codecId)?.mime.replace('video/', '').toUpperCase() ?? codecName;
             }
           }
           if (report.type === 'inbound-rtp') {
             inboundBytes += Number(report.bytesReceived ?? 0);
+            if (report.kind === 'audio') {
+              audioRxPackets += Number(report.packetsReceived ?? 0);
+              audioConcealedSamples += Number(report.concealedSamples ?? 0);
+              audioTotalSamples += Number(report.totalSamplesReceived ?? 0);
+              const c = codecs.get(report.codecId);
+              if (c && !audioCodecFmtp) {
+                audioCodecFmtp = `${c.mime}${c.fmtp ? ` (${c.fmtp})` : ''}`;
+              }
+            }
             if (report.kind === 'video') {
               actualWidth = actualWidth ?? report.frameWidth;
               actualHeight = actualHeight ?? report.frameHeight;
               actualFps = actualFps ?? report.framesPerSecond;
-              codecName = codecName ?? codecs.get(report.codecId);
+              codecName = codecName ?? codecs.get(report.codecId)?.mime.replace('video/', '').toUpperCase();
             }
             packetsLost += Math.max(0, Number(report.packetsLost ?? 0));
             packetsTotal += Math.max(0, Number(report.packetsReceived ?? 0));
@@ -1572,6 +1977,23 @@ export class NullMeshClient {
           viewerCount
         );
         await this.applySenderBitrateForPeer(ctx.peerId);
+
+        if (shouldLogStats) {
+          this.diagLog.log('stats', `RTP stats for ${ctx.peerId}`, {
+            rttMs,
+            iceRoute,
+            lossPct,
+            audioTxPackets,
+            audioRxPackets,
+            audioConcealedSamples,
+            audioTotalSamples,
+            audioCodecFmtp,
+            localMicDb: this.audio.getLocalLevelDb(),
+            dcState: ctx.dc?.readyState ?? 'none',
+            negotiation: ctx.negotiationStats,
+            sframe: this.sframeStats,
+          });
+        }
       } catch {
         // Ignore transient stats read error
       }
@@ -1579,9 +2001,44 @@ export class NullMeshClient {
     this.emit();
   }
 
+  exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
+    return this.diagLog.serializeText({
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.5',
+      connected: this.connected,
+      localPeerId: this.localPeerId,
+      displayName: this.displayName,
+      platform: platformInfo
+        ? {
+            os: platformInfo.os,
+            displayServer: platformInfo.displayServer,
+            audioBackend: platformInfo.audioBackend,
+            isRamTempBacked: platformInfo.isRamTempBacked,
+            encoders: platformInfo.encoders.map((e) => `${e.codec}:${e.implementation}`),
+          }
+        : null,
+      mediaEpoch: this.room?.currentEpoch ?? 0,
+      peers: Array.from(this.peerCtx.values()).map((c) => ({
+        peerId: c.peerId,
+        sigState: c.pc.signalingState,
+        connState: c.pc.connectionState,
+        iceState: c.pc.iceConnectionState,
+        dcState: c.dc?.readyState ?? 'none',
+        negotiation: c.negotiationStats,
+      })),
+      sframe: this.sframeStats,
+      audio: this.audio.getDiagnostics(),
+    });
+  }
+
   async leaveRoom(): Promise<void> {
     this.stopTimers();
     this.signalQueue = Promise.resolve();
+    if (this.connected || this.peerCtx.size > 0) {
+      this.diagLog.log('lifecycle', 'Leaving room', {
+        localPeerId: this.localPeerId,
+        sframe: this.sframeStats,
+      });
+    }
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
@@ -1593,6 +2050,10 @@ export class NullMeshClient {
     }
 
     for (const ctx of this.peerCtx.values()) {
+      if (ctx.pendingOfferFallbackTimer !== null) {
+        clearTimeout(ctx.pendingOfferFallbackTimer);
+        ctx.pendingOfferFallbackTimer = null;
+      }
       try {
         ctx.dc?.close();
         ctx.pc.close();
@@ -1601,6 +2062,8 @@ export class NullMeshClient {
       }
     }
     this.peerCtx.clear();
+    this.activeSFrameEpoch = 0;
+    this.installedSFrameEpochs.clear();
 
     if (this.ws) {
       try {

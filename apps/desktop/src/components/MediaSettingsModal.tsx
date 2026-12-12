@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { X, MonitorUp, RefreshCw, Keyboard, Mic, Square } from 'lucide-react';
+import { X, MonitorUp, RefreshCw, Keyboard, Mic, Square, Download } from 'lucide-react';
 import type {
   AudioProfileId,
   PlatformCaptureInfo,
@@ -29,6 +29,7 @@ interface MediaSettingsModalProps {
     maxScreenSlots?: number;
   }) => Promise<void>;
   onUpdatePttHotkey: (accel: string) => Promise<void>;
+  onExportDebugLog?: () => void;
   onStartShareWithSource: (opts: {
     sourceId: string | null;
     presetId: VideoPresetId;
@@ -49,8 +50,10 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
   onToggleMicTest,
   onUpdateMediaPrefs,
   onUpdatePttHotkey,
+  onExportDebugLog,
   onStartShareWithSource,
 }) => {
+  const [debugExported, setDebugExported] = useState(false);
   const [sources, setSources] = useState<DesktopCaptureSourceItem[]>([]);
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
   const [captureSystemAudio, setCaptureSystemAudio] = useState(true);
@@ -481,6 +484,44 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                 </button>
               </div>
             </div>
+
+            {onExportDebugLog && (
+              <div
+                style={{
+                  marginTop: 12,
+                  paddingTop: 10,
+                  borderTop: '1px solid var(--border)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                }}
+              >
+                <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                  Captures RAM-only WebRTC, SFrame &amp; audio telemetry (never writes automatically).
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{
+                    fontSize: 12,
+                    padding: '6px 10px',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    whiteSpace: 'nowrap',
+                  }}
+                  onClick={() => {
+                    onExportDebugLog();
+                    setDebugExported(true);
+                    window.setTimeout(() => setDebugExported(false), 2000);
+                  }}
+                >
+                  <Download size={12} />
+                  {debugExported ? 'Exported!' : 'Export Debug Log'}
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </div>
