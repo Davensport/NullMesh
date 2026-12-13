@@ -18,6 +18,8 @@ export const App: React.FC = () => {
     client.audio.getConfig()
   );
   const [chatOpen, setChatOpen] = useState(true);
+  const chatOpenRef = useRef(chatOpen);
+  chatOpenRef.current = chatOpen;
   const [modalState, setModalState] = useState<{
     open: boolean;
     mode: 'settings' | 'share-picker';
@@ -320,12 +322,83 @@ export const App: React.FC = () => {
             transmissionMode: resume.transmissionMode,
             vadThresholdDb: resume.vadThresholdDb,
           });
+          if (typeof resume.chatOpen === 'boolean') {
+            setChatOpen(resume.chatOpen);
+          }
+          if (resume.recentMessages && resume.recentMessages.length > 0) {
+            client.restoreLocalChatMessages(resume.recentMessages);
+          }
           if (resume.deafened) {
             client.setDeafened(true);
           } else if (resume.muted) {
             client.setMuted(true);
           }
           setAudioConfig(client.audio.getConfig());
+
+          if (resume.resumeCamera) {
+            void client.toggleCamera().catch(() => {});
+          }
+
+          if (resume.resumeScreenShare) {
+            const shareOpts = resume.resumeScreenShare;
+            void (async () => {
+              await new Promise((r) => setTimeout(r, 700));
+              if (!client.getSnapshot().connected) return;
+              const pInfo = await window.nullmeshAPI?.getPlatformInfo().catch(() => null);
+              if (pInfo?.displayServer === 'wayland-pipewire') return;
+              let resolvedId = shareOpts.sourceId ?? null;
+              let resolvedName = shareOpts.sourceName ?? null;
+              try {
+                const sources = await window.nullmeshAPI?.listCaptureSources();
+                if (sources && sources.length > 0) {
+                  const exactId = resolvedId
+                    ? sources.find((s) => s.id === resolvedId)
+                    : undefined;
+                  const byName =
+                    !exactId && resolvedName
+                      ? sources.find(
+                          (s) =>
+                            s.name === resolvedName &&
+                            (!shareOpts.sourceKind || s.kind === shareOpts.sourceKind)
+                        )
+                      : undefined;
+                  const fallbackScreen =
+                    !exactId && !byName && shareOpts.sourceKind === 'screen'
+                      ? sources.find((s) => s.kind === 'screen')
+                      : undefined;
+                  const picked = exactId ?? byName ?? fallbackScreen;
+                  if (picked) {
+                    resolvedId = picked.id;
+                    resolvedName = picked.name;
+                  } else if (shareOpts.sourceKind === 'window') {
+                    return;
+                  }
+                }
+              } catch {
+                // Fall back to captured sourceId/name
+              }
+              await client.startScreenShare({
+                ...shareOpts,
+                sourceId: resolvedId,
+                sourceName: resolvedName,
+              });
+            })().catch(() => {});
+          }
+
+          if (resume.resumeMusicBot) {
+            const trackUrls = resume.resumeMusicBot.trackUrls;
+            void (async () => {
+              await new Promise((r) => setTimeout(r, 900));
+              if (!client.getSnapshot().connected) return;
+              const botRes = await client.startMusicBot();
+              if (botRes.ok && trackUrls.length > 0) {
+                for (const url of trackUrls) {
+                  await client.sendMusicQuickCommand(`!play ${url}`);
+                }
+              }
+            })().catch(() => {});
+          }
+
           setDebugToast(
             `Updated to v${__NULLMESH_VERSION__} — rejoined ${resume.permanentRoomName || 'your room'}!`
           );
@@ -362,7 +435,7 @@ export const App: React.FC = () => {
     if (!window.nullmeshAPI?.isElectron || updatingApp) return;
     setUpdatingApp(true);
     setUpdateError(null);
-    const resume = client.getResumeRoomPayload();
+    const resume = client.getResumeRoomPayload({ chatOpen: chatOpenRef.current });
     if (client.getSnapshot().connected) {
       await client.leaveRoom();
     }
@@ -809,7 +882,7 @@ export const App: React.FC = () => {
           await client.updateDisplayName(name);
           persistPrefsIfEnabled({ displayName: name.trim().slice(0, 32) });
         }}
-        updateInfo={updateInfo}
+        updateInfo={showTopUpdateBanner ? null : updateInfo}
         updatingApp={updatingApp}
         onInstallUpdate={
           updateInfo?.canSelfUpdate !== false ? () => void handleInstallUpdateAndRelaunch() : undefined

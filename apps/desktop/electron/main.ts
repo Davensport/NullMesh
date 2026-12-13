@@ -437,7 +437,7 @@ function registerIpcHandlers(): void {
       if (
         typeof resumeRoomJson === 'string' &&
         resumeRoomJson.length > 0 &&
-        resumeRoomJson.length <= 16_384
+        resumeRoomJson.length <= 32_768
       ) {
         childEnv.NULLMESH_RESUME_ROOM = Buffer.from(resumeRoomJson, 'utf8').toString('base64url');
       }

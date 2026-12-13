@@ -167,6 +167,28 @@ export interface ResumeRoomPayload {
   voiceCompressorEnabled?: boolean;
   transmissionMode?: 'vad' | 'ptt';
   vadThresholdDb?: number;
+  resumeScreenShare?: {
+    presetId: VideoPresetId;
+    captureSystemAudio: boolean;
+    sourceId?: string | null;
+    sourceKind?: 'screen' | 'window';
+    sourceName?: string | null;
+    appAudioName?: string | null;
+    appAudioPid?: number | null;
+  };
+  resumeCamera?: boolean;
+  resumeMusicBot?: {
+    trackUrls: string[];
+  };
+  chatOpen?: boolean;
+  recentMessages?: Array<{
+    id: string;
+    senderId: string;
+    senderName: string;
+    text: string;
+    timestampMs: number;
+    channel?: 'chat' | 'music';
+  }>;
 }
 
 export interface JoinRoomConfig {
@@ -196,6 +218,28 @@ export interface JoinRoomConfig {
   voiceCompressorEnabled?: boolean;
   transmissionMode?: 'vad' | 'ptt';
   vadThresholdDb?: number;
+  resumeScreenShare?: {
+    presetId: VideoPresetId;
+    captureSystemAudio: boolean;
+    sourceId?: string | null;
+    sourceKind?: 'screen' | 'window';
+    sourceName?: string | null;
+    appAudioName?: string | null;
+    appAudioPid?: number | null;
+  };
+  resumeCamera?: boolean;
+  resumeMusicBot?: {
+    trackUrls: string[];
+  };
+  chatOpen?: boolean;
+  recentMessages?: Array<{
+    id: string;
+    senderId: string;
+    senderName: string;
+    text: string;
+    timestampMs: number;
+    channel?: 'chat' | 'music';
+  }>;
 }
 
 interface PeerConnectionContext {
@@ -288,6 +332,7 @@ export class NullMeshClient {
   private isGuestSession = false;
   private hostedEmbeddedSignaling = false;
   private readonly guestPeerIds = new Set<string>();
+  private activeScreenShareOptions: ResumeRoomPayload['resumeScreenShare'] | null = null;
   private activePermanentRelays: string[] = [...DEFAULT_NOSTR_RELAYS];
   private permanentRoomName: string | null = null;
   private permanentPassphrase: string | null = null;
@@ -676,9 +721,44 @@ export class NullMeshClient {
     return this.isGuestSession ? null : this.permanentPassphrase;
   }
 
-  getResumeRoomPayload(): ResumeRoomPayload | null {
+  getResumeRoomPayload(extra?: { chatOpen?: boolean }): ResumeRoomPayload | null {
     if (!this.connected) return null;
     const audioCfg = this.audio.getConfig();
+
+    const rawMsgs = this.chatStore
+      .listMessages()
+      .filter((m) => !m.system && !m.imageDataUrl && Boolean(m.text?.trim()));
+    const recentMessages: NonNullable<ResumeRoomPayload['recentMessages']> = [];
+    let totalChars = 0;
+    for (let i = rawMsgs.length - 1; i >= 0 && recentMessages.length < 25; i--) {
+      const m = rawMsgs[i]!;
+      const len = m.text.length;
+      if (totalChars + len > 4000) break;
+      totalChars += len;
+      recentMessages.unshift({
+        id: m.id,
+        senderId: m.senderId,
+        senderName: m.senderName,
+        text: m.text,
+        timestampMs: m.timestampMs,
+        ...(m.channel ? { channel: m.channel } : {}),
+      });
+    }
+
+    const resumeScreenShare =
+      this.slotGuard.isHoldingSlot(this.localPeerId) && this.activeScreenShareOptions
+        ? { ...this.activeScreenShareOptions }
+        : undefined;
+    const resumeCamera = Boolean(this.capture.getCameraStream());
+    const resumeMusicBot = this.isLocalMusicBotHost()
+      ? {
+          trackUrls: [
+            ...(this.musicBotState.nowPlaying ? [this.musicBotState.nowPlaying.url] : []),
+            ...this.musicBotState.queue.map((t) => t.url),
+          ].slice(0, 10),
+        }
+      : undefined;
+
     const common: Omit<ResumeRoomPayload, 'roomMode'> = {
       displayName: this.displayName,
       muted: this.audio.isMuted(),
@@ -698,6 +778,11 @@ export class NullMeshClient {
       voiceCompressorEnabled: audioCfg.voiceCompressorEnabled,
       transmissionMode: audioCfg.transmissionMode,
       vadThresholdDb: audioCfg.vadThresholdDb,
+      ...(resumeScreenShare ? { resumeScreenShare } : {}),
+      ...(resumeCamera ? { resumeCamera: true } : {}),
+      ...(resumeMusicBot ? { resumeMusicBot } : {}),
+      ...(extra?.chatOpen !== undefined ? { chatOpen: extra.chatOpen } : {}),
+      ...(recentMessages.length > 0 ? { recentMessages } : {}),
     };
     if (this.roomMode === 'permanent') {
       if (this.isGuestSession || !this.permanentPassphrase) {
@@ -720,6 +805,20 @@ export class NullMeshClient {
       inviteUri: this.inviteUri,
       ...common,
     };
+  }
+
+  restoreLocalChatMessages(messages: NonNullable<ResumeRoomPayload['recentMessages']>): void {
+    for (const m of messages) {
+      this.chatStore.push({
+        id: m.id,
+        senderId: m.senderId,
+        senderName: m.senderName,
+        text: m.text,
+        timestampMs: m.timestampMs,
+        channel: m.channel ?? 'chat',
+      });
+    }
+    this.emit();
   }
 
   async createPermanentGuestPass(
@@ -3152,6 +3251,15 @@ export class NullMeshClient {
         appAudioName: options.appAudioName,
         appAudioPid: options.appAudioPid,
       });
+      this.activeScreenShareOptions = {
+        presetId,
+        captureSystemAudio: options.captureSystemAudio ?? true,
+        sourceId: options.sourceId,
+        sourceKind: options.sourceKind,
+        sourceName: options.sourceName,
+        appAudioName: options.appAudioName,
+        appAudioPid: options.appAudioPid,
+      };
 
       if (audioFallbackReason) {
         this.diagLog.log('audio', 'Screen share started without system audio', {
@@ -3236,6 +3344,7 @@ export class NullMeshClient {
 
   async stopScreenShare(): Promise<void> {
     this.localScreenStartedAtMs = 0;
+    this.activeScreenShareOptions = null;
     await this.capture.stopScreenShare();
     this.slotGuard.releaseSlot(this.localPeerId);
 
@@ -3908,6 +4017,9 @@ export class NullMeshClient {
     }
     if (opts.screenPresetId) {
       this.screenPresetId = opts.screenPresetId;
+      if (this.activeScreenShareOptions) {
+        this.activeScreenShareOptions.presetId = opts.screenPresetId;
+      }
       this.bandwidth.setSourcePreset(opts.screenPresetId);
       await this.capture.applyScreenPreset(opts.screenPresetId);
       for (const ctx of this.peerCtx.values()) {
@@ -4360,7 +4472,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.39',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.40',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,
@@ -4546,6 +4658,7 @@ export class NullMeshClient {
     this.roomMode = 'ephemeral';
     this.isGuestSession = false;
     this.hostedEmbeddedSignaling = false;
+    this.activeScreenShareOptions = null;
     this.guestPeerIds.clear();
     this.activePermanentRelays = [...DEFAULT_NOSTR_RELAYS];
     this.permanentRoomName = null;
