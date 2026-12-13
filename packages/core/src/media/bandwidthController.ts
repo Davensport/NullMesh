@@ -1,4 +1,9 @@
-import { VIDEO_PRESETS, type VideoPresetId } from './codecNegotiator.js';
+import {
+  VIDEO_PRESETS,
+  type VideoCodecPreference,
+  type VideoPresetId,
+  type VideoQualityPreset,
+} from './codecNegotiator.js';
 
 export interface ViewerQualityRequest {
   presetId: VideoPresetId | 'auto';
@@ -270,4 +275,42 @@ export class MeshBandwidthController {
       peers,
     };
   }
+}
+
+/**
+ * Computes a resolution- and codec-aware bitrate ceiling (in bps) so an
+ * oversized preset (e.g. 1440p60-high on a 1080p window) or a higher-efficiency
+ * codec (AV1) doesn't needlessly saturate the uplink cap.
+ */
+export function computeSmartStreamBitrateBps(
+  baseTargetBps: number,
+  preset: VideoQualityPreset,
+  actualWidth: number | undefined,
+  actualHeight: number | undefined,
+  codec: VideoCodecPreference
+): number {
+  let effectiveBps = baseTargetBps;
+  let resolutionScale = 1;
+
+  if (actualWidth && actualHeight && actualWidth > 0 && actualHeight > 0) {
+    const presetPixels = Math.max(1, preset.width * preset.height);
+    const actualPixels = actualWidth * actualHeight;
+    if (actualPixels < presetPixels * 0.85) {
+      resolutionScale = Math.max(0.45, Math.pow(actualPixels / presetPixels, 0.85));
+      const resCapBps = Math.round(preset.targetBitrateKbps * 1000 * resolutionScale);
+      effectiveBps = Math.min(effectiveBps, resCapBps);
+    }
+  }
+
+  if (codec === 'av1') {
+    const av1Efficiency = preset.targetBitrateKbps <= 5000 ? 0.85 : 0.75;
+    const rawAv1CapBps = Math.round(
+      preset.targetBitrateKbps * 1000 * resolutionScale * av1Efficiency
+    );
+    const minPresetBps = preset.minBitrateKbps * 1000;
+    const av1CapBps = Math.max(minPresetBps, rawAv1CapBps);
+    effectiveBps = Math.min(effectiveBps, av1CapBps);
+  }
+
+  return Math.max(350_000, Math.round(effectiveBps));
 }

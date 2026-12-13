@@ -41,6 +41,7 @@ interface TransformOptions {
 
 const engine = new SFrameCryptoEngine();
 let keyQueue: Promise<void> = Promise.resolve();
+let nextTransformId = 0;
 
 self.addEventListener('message', (event: MessageEvent<SFrameWorkerCommand>) => {
   const msg = event.data;
@@ -117,6 +118,8 @@ function pipeEncodedFrames(
     options.mode === 'encrypt'
       ? `${options.localPeerId}:${options.kind}`
       : `${options.peerId}:${options.kind}`;
+  const replayScope =
+    options.mode === 'decrypt' ? `${scopedSenderId}:rx-${++nextTransformId}` : scopedSenderId;
   let reportedErrCount = 0;
   let encDelta = 0;
   let decDelta = 0;
@@ -186,8 +189,8 @@ function pipeEncodedFrames(
         try {
           const plain =
             options.kind === 'video'
-              ? await decryptVideoFrame(engine, bytes, scopedSenderId)
-              : (await engine.decryptFrame(bytes, scopedSenderId, headerLen)).frame;
+              ? await decryptVideoFrame(engine, bytes, scopedSenderId, replayScope)
+              : (await engine.decryptFrame(bytes, scopedSenderId, headerLen, replayScope)).frame;
           frame.data = toFrameBuffer(plain);
           decDelta++;
           flushCounts();

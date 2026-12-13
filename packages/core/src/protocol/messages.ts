@@ -193,6 +193,31 @@ export type PeerDataChannelPayload =
       totalChunks: number;
       data: string;
       timestampMs: number;
+    }
+  | {
+      kind: 'file-offer';
+      transferId: string;
+      fileName: string;
+      fileSize: number;
+      mimeType: string;
+      totalChunks: number;
+      chunkSize: number;
+      caption?: string;
+      timestampMs: number;
+    }
+  | {
+      kind: 'file-accept';
+      transferId: string;
+    }
+  | {
+      kind: 'file-complete';
+      transferId: string;
+      sha256?: string;
+    }
+  | {
+      kind: 'file-cancel';
+      transferId: string;
+      reason?: string;
     };
 
 export function isValidRoomToken(token: unknown): token is string {
@@ -320,6 +345,45 @@ export function isValidDataChannelPayload(msg: unknown): msg is PeerDataChannelP
         typeof candidate.data === 'string' &&
         candidate.data.length <= 48_000 &&
         typeof candidate.timestampMs === 'number'
+      );
+    case 'file-offer':
+      return (
+        typeof candidate.transferId === 'string' &&
+        /^[a-f0-9]{32}$/.test(candidate.transferId) &&
+        typeof candidate.fileName === 'string' &&
+        candidate.fileName.length >= 1 &&
+        candidate.fileName.length <= 255 &&
+        typeof candidate.fileSize === 'number' &&
+        Number.isInteger(candidate.fileSize) &&
+        candidate.fileSize >= 0 &&
+        typeof candidate.mimeType === 'string' &&
+        candidate.mimeType.length <= 128 &&
+        typeof candidate.totalChunks === 'number' &&
+        Number.isInteger(candidate.totalChunks) &&
+        candidate.totalChunks >= 1 &&
+        typeof candidate.chunkSize === 'number' &&
+        Number.isInteger(candidate.chunkSize) &&
+        candidate.chunkSize >= 1024 &&
+        candidate.chunkSize <= 131_072 &&
+        (candidate.caption === undefined ||
+          (typeof candidate.caption === 'string' && candidate.caption.length <= 1024)) &&
+        typeof candidate.timestampMs === 'number'
+      );
+    case 'file-accept':
+      return typeof candidate.transferId === 'string' && /^[a-f0-9]{32}$/.test(candidate.transferId);
+    case 'file-complete':
+      return (
+        typeof candidate.transferId === 'string' &&
+        /^[a-f0-9]{32}$/.test(candidate.transferId) &&
+        (candidate.sha256 === undefined ||
+          (typeof candidate.sha256 === 'string' && /^[a-f0-9]{64}$/.test(candidate.sha256)))
+      );
+    case 'file-cancel':
+      return (
+        typeof candidate.transferId === 'string' &&
+        /^[a-f0-9]{32}$/.test(candidate.transferId) &&
+        (candidate.reason === undefined ||
+          (typeof candidate.reason === 'string' && candidate.reason.length <= 200))
       );
     default:
       return false;

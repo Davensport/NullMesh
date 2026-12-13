@@ -5,6 +5,8 @@ import {
   DiagnosticLogStore,
   EphemeralChatStore,
   EphemeralIdentity,
+  FILE_CHUNK_SIZE,
+  MAX_RAM_FILE_BYTES,
   MAX_ROOM_PEERS,
   MeshBandwidthController,
   PanicWipeRegistry,
@@ -14,21 +16,25 @@ import {
   ScreenShareSlotGuard,
   VIDEO_PRESETS,
   ZeroizeBuffer,
+  computeSmartStreamBitrateBps,
   computeTotpCode,
   createInitialMusicBotState,
   createPermanentGuestPassUri,
   decryptEnvelope,
+  decryptFileChunk,
   decryptVideoFrame,
   deriveRendezvousToken,
   deriveRoomMediaKeyMaterial,
   deriveRoomSignalingKey,
   deriveSecretFromPassphrase,
   encryptEnvelope,
+  encryptFileChunk,
   encryptVideoFrame,
   formatDurationSec,
   formatRoomInviteUri,
   fromBase64Url,
   generateRoomInvite,
+  generateTransferId,
   getSlotKey,
   isGuestPassUri,
   isPolitePeer,
@@ -104,6 +110,41 @@ export interface StreamOverlayItem {
   timestampMs: number;
 }
 
+export type FileTransferStatus =
+  | 'offered'
+  | 'transferring'
+  | 'completed-ram'
+  | 'completed-disk'
+  | 'completed-sent'
+  | 'declined'
+  | 'cancelled'
+  | 'error';
+
+export interface FileTransferView {
+  transferId: string;
+  direction: 'send' | 'receive';
+  senderId: string;
+  senderName: string;
+  fileName: string;
+  fileSize: number;
+  mimeType: string;
+  totalChunks: number;
+  chunkSize: number;
+  caption: string;
+  timestampMs: number;
+  mode: 'ram' | 'disk-stream' | null;
+  status: FileTransferStatus;
+  bytesTransferred: number;
+  speedBytesPerSec: number;
+  activePeerCount: number;
+  completedPeerCount: number;
+  verifiedSha256: boolean;
+  errorMessage: string | null;
+  savedFileName: string | null;
+  canReceiveToRam: boolean;
+  canStreamToDisk: boolean;
+}
+
 export interface MeshUiState {
   connected: boolean;
   joining: boolean;
@@ -160,6 +201,7 @@ export interface MeshUiState {
   soundboardMuted: boolean;
   lastSoundboardNotice: { clipName: string; senderName: string; timestampMs: number } | null;
   streamOverlays: Record<string, StreamOverlayItem[]>;
+  fileTransfers: FileTransferView[];
 }
 
 export interface ResumeRoomPayload {
@@ -281,10 +323,47 @@ interface RemoteScreenSenderState {
   } | null;
 }
 
+interface FileTransferInternalState {
+  transferId: string;
+  direction: 'send' | 'receive';
+  senderId: string;
+  senderName: string;
+  fileName: string;
+  fileSize: number;
+  mimeType: string;
+  totalChunks: number;
+  chunkSize: number;
+  caption: string;
+  timestampMs: number;
+  mode: 'ram' | 'disk-stream' | null;
+  status: FileTransferStatus;
+  bytesTransferred: number;
+  speedBytesPerSec: number;
+  verifiedSha256: boolean;
+  errorMessage: string | null;
+  savedFileName: string | null;
+  file: File | null;
+  revoked: boolean;
+  activeReceivers: Map<
+    string,
+    { abortController: AbortController; bytesSent: number; startedAtMs: number }
+  >;
+  completedPeers: Set<string>;
+  expectedChunkIndex: number;
+  startedAtMs: number;
+  diskStreamId: string | null;
+  ramChunks: Uint8Array[] | null;
+  pendingCompleteSha256?: string;
+  actualSha256?: string;
+  finalizing: boolean;
+}
+
 interface PeerConnectionContext {
   peerId: string;
   pc: RTCPeerConnection;
   dc: RTCDataChannel | null;
+  fileDc: RTCDataChannel | null;
+  fileRxChain: Promise<void>;
   pairwiseKey: CryptoKey | null;
   remoteX25519PubKey: string | null;
   makingOffer: boolean;
@@ -405,6 +484,9 @@ export class NullMeshClient {
   private readonly streamMuted = new Map<string, boolean>();
   private readonly remoteWatching = new Map<string, Set<string>>();
   private readonly remoteWatchingUpdatedAt = new Map<string, number>();
+  private nextFallbackTransformId = 0;
+  private lastFileEmitMs = 0;
+  private readonly fileTransfers = new Map<string, FileTransferInternalState>();
   private localScreenStartedAtMs = 0;
   private localStreamSeq = 0;
   private localWatchingIds = new Set<string>();
@@ -688,7 +770,43 @@ export class NullMeshClient {
       streamOverlays: Object.fromEntries(
         Array.from(this.streamOverlayMap.entries()).map(([k, list]) => [k, [...list]])
       ),
+      fileTransfers: this.buildFileTransferViews(),
     };
+  }
+
+  private buildFileTransferViews(): FileTransferView[] {
+    const canStreamToDisk = Boolean(window.nullmeshAPI?.isElectron);
+    return Array.from(this.fileTransfers.values()).map((ft) => ({
+      transferId: ft.transferId,
+      direction: ft.direction,
+      senderId: ft.senderId,
+      senderName: ft.senderName,
+      fileName: ft.fileName,
+      fileSize: ft.fileSize,
+      mimeType: ft.mimeType,
+      totalChunks: ft.totalChunks,
+      chunkSize: ft.chunkSize,
+      caption: ft.caption,
+      timestampMs: ft.timestampMs,
+      mode: ft.mode,
+      status: ft.status,
+      bytesTransferred: ft.bytesTransferred,
+      speedBytesPerSec: ft.speedBytesPerSec,
+      activePeerCount: ft.activeReceivers.size,
+      completedPeerCount: ft.completedPeers.size,
+      verifiedSha256: ft.verifiedSha256,
+      errorMessage: ft.errorMessage,
+      savedFileName: ft.savedFileName,
+      canReceiveToRam: ft.fileSize <= MAX_RAM_FILE_BYTES,
+      canStreamToDisk,
+    }));
+  }
+
+  private emitFileProgressThrottled(force = false): void {
+    const now = performance.now();
+    if (!force && now - this.lastFileEmitMs < 150) return;
+    this.lastFileEmitMs = now;
+    this.emit();
   }
 
   setSoundboardVolume(volumePct: number): void {
@@ -1393,7 +1511,11 @@ export class NullMeshClient {
     this.sframeStats.mode = 'none';
   }
 
-  private async ensureSFrameEpochInstalled(epoch: number, makeActive: boolean): Promise<void> {
+  private async ensureSFrameEpochInstalled(
+    epoch: number,
+    makeActive: boolean,
+    skipLookahead = false
+  ): Promise<void> {
     if (!this.roomSecret) return;
     if (!this.sframeWorker && !this.localSframeEngine) return;
     if (!Number.isInteger(epoch) || epoch < 1 || epoch > 255) return;
@@ -1401,6 +1523,9 @@ export class NullMeshClient {
     const alreadyInstalled = this.installedSFrameEpochs.has(epoch);
     const alreadyActive = this.activeSFrameEpoch === epoch;
     if (alreadyInstalled && (!makeActive || alreadyActive)) {
+      if (makeActive && !skipLookahead) {
+        void this.preinstallLookaheadEpochs(epoch);
+      }
       return;
     }
 
@@ -1438,6 +1563,21 @@ export class NullMeshClient {
 
     mat.keyBytes.zeroize();
     mat.baseSalt.zeroize();
+
+    if (makeActive && !skipLookahead) {
+      void this.preinstallLookaheadEpochs(epoch);
+    }
+  }
+
+  private async preinstallLookaheadEpochs(baseEpoch: number): Promise<void> {
+    if (this.isGuestSession || !this.roomSecret) return;
+    if (!this.sframeWorker && !this.localSframeEngine) return;
+    for (const offset of [1, 2]) {
+      const nextEpoch = baseEpoch + offset;
+      if (nextEpoch <= 255) {
+        await this.ensureSFrameEpochInstalled(nextEpoch, false, true).catch(() => {});
+      }
+    }
   }
 
   private async installExplicitSFrameEpoch(
@@ -1553,6 +1693,7 @@ export class NullMeshClient {
 
     mat.keyBytes.zeroize();
     mat.baseSalt.zeroize();
+    void this.preinstallLookaheadEpochs(epoch);
   }
 
   private stopWsKeepalive(): void {
@@ -2186,6 +2327,8 @@ export class NullMeshClient {
       peerId: remotePeerId,
       pc,
       dc: null,
+      fileDc: null,
+      fileRxChain: Promise.resolve(),
       pairwiseKey: null,
       remoteX25519PubKey: null,
       makingOffer: false,
@@ -2487,9 +2630,15 @@ export class NullMeshClient {
     if (!polite) {
       const dc = pc.createDataChannel('nullmesh-e2ee', { ordered: true });
       this.wireDataChannel(ctx, dc);
+      const fileDc = pc.createDataChannel('nullmesh-file', { ordered: true });
+      this.wireFileDataChannel(ctx, fileDc);
     } else {
       pc.ondatachannel = (ev) => {
-        this.wireDataChannel(ctx, ev.channel);
+        if (ev.channel.label === 'nullmesh-file') {
+          this.wireFileDataChannel(ctx, ev.channel);
+        } else {
+          this.wireDataChannel(ctx, ev.channel);
+        }
       };
     }
 
@@ -2551,6 +2700,10 @@ export class NullMeshClient {
           if (!ctx.dc) {
             const dc = ctx.pc.createDataChannel('nullmesh-e2ee', { ordered: true });
             this.wireDataChannel(ctx, dc);
+          }
+          if (!ctx.fileDc) {
+            const fileDc = ctx.pc.createDataChannel('nullmesh-file', { ordered: true });
+            this.wireFileDataChannel(ctx, fileDc);
           }
           void this.runNegotiation(ctx, true);
         }
@@ -2792,6 +2945,26 @@ export class NullMeshClient {
       } catch {
         // Reject tampered or replayed DataChannel payloads silently
       }
+    };
+  }
+
+  private wireFileDataChannel(ctx: PeerConnectionContext, dc: RTCDataChannel): void {
+    ctx.fileDc = dc;
+    dc.binaryType = 'arraybuffer';
+    dc.onopen = () => {
+      this.diagLog.log('webrtc', `File DataChannel open with ${ctx.peerId}`);
+    };
+    dc.onclose = () => {
+      this.handleFileDataChannelClosed(ctx.peerId);
+    };
+    dc.onmessage = (ev) => {
+      if (!(ev.data instanceof ArrayBuffer)) return;
+      const frame = new Uint8Array(ev.data);
+      ctx.fileRxChain = ctx.fileRxChain
+        .then(async () => {
+          await this.handleIncomingFileChunk(ctx, frame);
+        })
+        .catch(() => {});
     };
   }
 
@@ -3150,6 +3323,123 @@ export class NullMeshClient {
         }
         break;
       }
+      case 'file-offer': {
+        if (this.fileTransfers.has(payload.transferId)) break;
+        const senderName = this.room?.getPeer(fromPeerId)?.displayName ?? fromPeerId;
+        const caption = payload.caption?.trim().slice(0, 500) ?? '';
+        this.fileTransfers.set(payload.transferId, {
+          transferId: payload.transferId,
+          direction: 'receive',
+          senderId: fromPeerId,
+          senderName,
+          fileName: payload.fileName,
+          fileSize: payload.fileSize,
+          mimeType: payload.mimeType || 'application/octet-stream',
+          totalChunks: payload.totalChunks,
+          chunkSize: payload.chunkSize,
+          caption,
+          timestampMs: payload.timestampMs,
+          mode: null,
+          status: 'offered',
+          bytesTransferred: 0,
+          speedBytesPerSec: 0,
+          verifiedSha256: false,
+          errorMessage: null,
+          savedFileName: null,
+          file: null,
+          revoked: false,
+          activeReceivers: new Map(),
+          completedPeers: new Set(),
+          expectedChunkIndex: 0,
+          startedAtMs: 0,
+          diskStreamId: null,
+          ramChunks: null,
+          finalizing: false,
+        });
+        try {
+          this.chatStore.push({
+            id: randomId('file'),
+            senderId: fromPeerId,
+            senderName,
+            text: caption,
+            timestampMs: payload.timestampMs,
+            channel: 'chat',
+            fileTransferId: payload.transferId,
+          });
+        } catch {
+          // ignore invalid caption length
+        }
+        this.emitFileProgressThrottled(true);
+        break;
+      }
+      case 'file-accept': {
+        const ft = this.fileTransfers.get(payload.transferId);
+        if (!ft || ft.direction !== 'send' || ft.revoked || !ft.file) break;
+        if (ft.activeReceivers.has(fromPeerId)) break;
+        void this.streamFileToPeer(payload.transferId, fromPeerId);
+        break;
+      }
+      case 'file-complete': {
+        const ft = this.fileTransfers.get(payload.transferId);
+        if (!ft || ft.direction !== 'receive' || ft.senderId !== fromPeerId) break;
+        ft.pendingCompleteSha256 = payload.sha256;
+        if (ft.status === 'transferring' && ft.expectedChunkIndex === ft.totalChunks) {
+          await this.finalizeCompletedReceiveTransfer(ft);
+        } else if (
+          (ft.status === 'completed-ram' || ft.status === 'completed-disk') &&
+          payload.sha256 &&
+          ft.actualSha256
+        ) {
+          if (ft.actualSha256 === payload.sha256) {
+            ft.verifiedSha256 = true;
+          } else {
+            ft.status = 'error';
+            ft.errorMessage = 'SHA-256 verification failed';
+          }
+          this.emitFileProgressThrottled(true);
+        } else if (
+          (ft.status === 'completed-ram' || ft.status === 'completed-disk') &&
+          payload.sha256 &&
+          !ft.actualSha256 &&
+          ft.mode === 'ram' &&
+          ft.ramChunks &&
+          ft.fileSize <= 100 * 1024 * 1024
+        ) {
+          const digest = await this.computeChunksSha256(ft.ramChunks, ft.fileSize);
+          ft.actualSha256 = digest;
+          if (digest === payload.sha256) {
+            ft.verifiedSha256 = true;
+          } else {
+            ft.status = 'error';
+            ft.errorMessage = 'SHA-256 verification failed';
+          }
+          this.emitFileProgressThrottled(true);
+        }
+        break;
+      }
+      case 'file-cancel': {
+        const ft = this.fileTransfers.get(payload.transferId);
+        if (!ft) break;
+        if (ft.direction === 'send') {
+          const rec = ft.activeReceivers.get(fromPeerId);
+          if (rec) {
+            rec.abortController.abort();
+            ft.activeReceivers.delete(fromPeerId);
+            if (ft.activeReceivers.size === 0 && ft.status === 'transferring') {
+              ft.status = ft.completedPeers.size > 0 ? 'completed-sent' : 'offered';
+            }
+            this.emitFileProgressThrottled(true);
+          }
+        } else if (ft.senderId === fromPeerId) {
+          await this.abortReceiveStorage(ft);
+          if (ft.status === 'offered' || ft.status === 'transferring') {
+            ft.status = 'cancelled';
+            ft.errorMessage = payload.reason ?? 'Sender stopped sharing';
+            this.emitFileProgressThrottled(true);
+          }
+        }
+        break;
+      }
     }
   }
 
@@ -3253,6 +3543,10 @@ export class NullMeshClient {
       const headerLen = 0;
       const scopedSenderId =
         mode === 'encrypt' ? `${this.localPeerId}:${kind}` : `${remotePeerId}:${kind}`;
+      const replayScope =
+        mode === 'decrypt'
+          ? `${scopedSenderId}:fb-${++this.nextFallbackTransformId}`
+          : scopedSenderId;
       const stats = this.sframeStats;
       const diag = this.diagLog;
       let loggedErrs = 0;
@@ -3295,8 +3589,8 @@ export class NullMeshClient {
             try {
               const plain =
                 kind === 'video'
-                  ? await decryptVideoFrame(engine, bytes, scopedSenderId)
-                  : (await engine.decryptFrame(bytes, scopedSenderId, headerLen)).frame;
+                  ? await decryptVideoFrame(engine, bytes, scopedSenderId, replayScope)
+                  : (await engine.decryptFrame(bytes, scopedSenderId, headerLen, replayScope)).frame;
               const outBuf = new ArrayBuffer(plain.byteLength);
               new Uint8Array(outBuf).set(plain);
               plain.fill(0);
@@ -3418,6 +3712,550 @@ export class NullMeshClient {
     }
   }
 
+  async offerP2PFile(file: File, caption = ''): Promise<void> {
+    if (!this.connected) return;
+    const transferId = generateTransferId();
+    const cleanName = (file.name || 'shared-file').trim().slice(0, 250) || 'shared-file';
+    const cleanCaption = caption.trim().slice(0, 500);
+    const totalChunks = Math.max(1, Math.ceil(file.size / FILE_CHUNK_SIZE));
+    const timestampMs = Date.now();
+
+    this.fileTransfers.set(transferId, {
+      transferId,
+      direction: 'send',
+      senderId: this.localPeerId,
+      senderName: this.displayName,
+      fileName: cleanName,
+      fileSize: file.size,
+      mimeType: (file.type || 'application/octet-stream').slice(0, 128),
+      totalChunks,
+      chunkSize: FILE_CHUNK_SIZE,
+      caption: cleanCaption,
+      timestampMs,
+      mode: null,
+      status: 'offered',
+      bytesTransferred: 0,
+      speedBytesPerSec: 0,
+      verifiedSha256: false,
+      errorMessage: null,
+      savedFileName: null,
+      file,
+      revoked: false,
+      activeReceivers: new Map(),
+      completedPeers: new Set(),
+      expectedChunkIndex: 0,
+      startedAtMs: 0,
+      diskStreamId: null,
+      ramChunks: null,
+      finalizing: false,
+    });
+
+    this.chatStore.push({
+      id: randomId('file'),
+      senderId: this.localPeerId,
+      senderName: this.displayName,
+      text: cleanCaption,
+      timestampMs,
+      channel: 'chat',
+      fileTransferId: transferId,
+    });
+    this.emitFileProgressThrottled(true);
+
+    await this.broadcastDataChannel({
+      kind: 'file-offer',
+      transferId,
+      fileName: cleanName,
+      fileSize: file.size,
+      mimeType: (file.type || 'application/octet-stream').slice(0, 128),
+      totalChunks,
+      chunkSize: FILE_CHUNK_SIZE,
+      ...(cleanCaption ? { caption: cleanCaption } : {}),
+      timestampMs,
+    });
+  }
+
+  async acceptFileTransfer(transferId: string, mode: 'ram' | 'disk-stream'): Promise<void> {
+    const ft = this.fileTransfers.get(transferId);
+    if (!ft || ft.direction !== 'receive' || ft.status !== 'offered') return;
+
+    const ctx = this.peerCtx.get(ft.senderId);
+    if (!ctx || !ctx.pairwiseKey || ctx.fileDc?.readyState !== 'open') {
+      ft.status = 'error';
+      ft.errorMessage = 'Sender must be connected on NullMesh v0.1.48+ for P2P file transfer';
+      this.emitFileProgressThrottled(true);
+      return;
+    }
+
+    if (mode === 'ram') {
+      if (ft.fileSize > MAX_RAM_FILE_BYTES) {
+        ft.errorMessage = 'File exceeds 250 MB RAM limit — use Save to Disk (Stream)';
+        this.emitFileProgressThrottled(true);
+        return;
+      }
+      ft.ramChunks = [];
+      ft.mode = 'ram';
+    } else {
+      if (!window.nullmeshAPI?.openFileReceiveStream) {
+        ft.errorMessage = 'Direct disk streaming is only available in the desktop app';
+        this.emitFileProgressThrottled(true);
+        return;
+      }
+      const openRes = await window.nullmeshAPI.openFileReceiveStream({
+        suggestedFilename: ft.fileName,
+        fileSize: ft.fileSize,
+      });
+      if (openRes.cancelled) return;
+      if (!openRes.accepted || !openRes.streamId) {
+        ft.status = 'error';
+        ft.errorMessage = openRes.error ?? 'Could not open destination file';
+        this.emitFileProgressThrottled(true);
+        return;
+      }
+      ft.diskStreamId = openRes.streamId;
+      ft.savedFileName = openRes.savedName ?? ft.fileName;
+      ft.mode = 'disk-stream';
+    }
+
+    ft.errorMessage = null;
+    ft.status = 'transferring';
+    ft.expectedChunkIndex = 0;
+    ft.bytesTransferred = 0;
+    ft.speedBytesPerSec = 0;
+    ft.startedAtMs = performance.now();
+    this.emitFileProgressThrottled(true);
+
+    await this.sendDataChannelMessage(ctx, {
+      kind: 'file-accept',
+      transferId,
+    });
+  }
+
+  declineFileTransfer(transferId: string): void {
+    const ft = this.fileTransfers.get(transferId);
+    if (!ft || ft.direction !== 'receive' || ft.status !== 'offered') return;
+    ft.status = 'declined';
+    this.emitFileProgressThrottled(true);
+  }
+
+  async cancelFileTransfer(transferId: string): Promise<void> {
+    const ft = this.fileTransfers.get(transferId);
+    if (!ft) return;
+    if (ft.direction === 'send') {
+      ft.revoked = true;
+      for (const rec of ft.activeReceivers.values()) {
+        rec.abortController.abort();
+      }
+      ft.activeReceivers.clear();
+      ft.file = null;
+      ft.status = 'cancelled';
+      await this.broadcastDataChannel({
+        kind: 'file-cancel',
+        transferId,
+        reason: 'Sender stopped sharing',
+      });
+    } else {
+      await this.abortReceiveStorage(ft);
+      ft.status = 'cancelled';
+      const ctx = this.peerCtx.get(ft.senderId);
+      if (ctx) {
+        await this.sendDataChannelMessage(ctx, {
+          kind: 'file-cancel',
+          transferId,
+          reason: 'Cancelled by receiver',
+        });
+      }
+    }
+    this.emitFileProgressThrottled(true);
+  }
+
+  async saveRamFileTransfer(transferId: string): Promise<void> {
+    const ft = this.fileTransfers.get(transferId);
+    if (!ft || ft.direction !== 'receive' || ft.status !== 'completed-ram' || !ft.ramChunks) {
+      return;
+    }
+    const merged = new Uint8Array(ft.bytesTransferred);
+    let offset = 0;
+    for (const chunk of ft.ramChunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    try {
+      if (window.nullmeshAPI?.saveBinaryFile) {
+        const res = await window.nullmeshAPI.saveBinaryFile({
+          suggestedFilename: ft.fileName,
+          bytes: merged,
+        });
+        if (!res.cancelled && !res.saved && res.error) {
+          ft.errorMessage = res.error;
+          this.emitFileProgressThrottled(true);
+        }
+      } else {
+        const ab = new ArrayBuffer(merged.byteLength);
+        new Uint8Array(ab).set(merged);
+        const blob = new Blob([ab], { type: ft.mimeType || 'application/octet-stream' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = ft.fileName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    } finally {
+      merged.fill(0);
+    }
+  }
+
+  wipeRamFileTransfer(transferId: string): void {
+    const ft = this.fileTransfers.get(transferId);
+    if (!ft || ft.direction !== 'receive') return;
+    if (ft.ramChunks) {
+      for (const c of ft.ramChunks) {
+        c.fill(0);
+      }
+      ft.ramChunks = null;
+    }
+    ft.status = 'cancelled';
+    ft.errorMessage = 'Wiped from RAM';
+    this.emitFileProgressThrottled(true);
+  }
+
+  private async abortReceiveStorage(
+    ft: {
+      diskStreamId: string | null;
+      ramChunks: Uint8Array[] | null;
+    }
+  ): Promise<void> {
+    if (ft.diskStreamId) {
+      const sid = ft.diskStreamId;
+      ft.diskStreamId = null;
+      await window.nullmeshAPI?.abortFileReceiveStream?.(sid).catch(() => {});
+    }
+    if (ft.ramChunks) {
+      for (const c of ft.ramChunks) {
+        c.fill(0);
+      }
+      ft.ramChunks = null;
+    }
+  }
+
+  private async computeChunksSha256(chunks: Uint8Array[], totalBytes: number): Promise<string> {
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    const digestBuf = await globalThis.crypto.subtle.digest('SHA-256', merged.buffer);
+    merged.fill(0);
+    const bytes = new Uint8Array(digestBuf);
+    let hex = '';
+    for (let i = 0; i < bytes.length; i++) {
+      hex += bytes[i]!.toString(16).padStart(2, '0');
+    }
+    return hex;
+  }
+
+  private async streamFileToPeer(transferId: string, receiverPeerId: string): Promise<void> {
+    const ft = this.fileTransfers.get(transferId);
+    const ctx = this.peerCtx.get(receiverPeerId);
+    const file = ft?.file;
+    if (!ft || !file || ft.revoked || !ctx || !ctx.pairwiseKey || !ctx.fileDc) return;
+
+    const fileDc = ctx.fileDc;
+    const isFileChannelOpen = (): boolean => fileDc.readyState === 'open';
+    if (!isFileChannelOpen()) {
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(resolve, 4000);
+        const done = () => {
+          clearTimeout(timer);
+          fileDc.removeEventListener('open', done);
+          resolve();
+        };
+        fileDc.addEventListener('open', done);
+      });
+      if (!isFileChannelOpen()) return;
+    }
+
+    const abortController = new AbortController();
+    const rec = { abortController, bytesSent: 0, startedAtMs: performance.now() };
+    ft.activeReceivers.set(receiverPeerId, rec);
+    ft.status = 'transferring';
+    this.emitFileProgressThrottled(true);
+
+    const aadContext = `file:${this.rendezvousToken}:${this.localPeerId}:${receiverPeerId}`;
+    const totalChunks = ft.totalChunks;
+
+    try {
+      for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+        if (abortController.signal.aborted || ft.revoked || fileDc.readyState !== 'open') {
+          return;
+        }
+
+        const highWater = this.capture.getScreenStreams().length > 0 ? 192 * 1024 : 512 * 1024;
+        fileDc.bufferedAmountLowThreshold = Math.floor(highWater / 2);
+        while (fileDc.bufferedAmount >= highWater) {
+          if (abortController.signal.aborted || ft.revoked || fileDc.readyState !== 'open') {
+            return;
+          }
+          await new Promise<void>((resolve) => {
+            const onLow = () => {
+              clearTimeout(timer);
+              fileDc.removeEventListener('bufferedamountlow', onLow);
+              resolve();
+            };
+            const timer = window.setTimeout(() => {
+              fileDc.removeEventListener('bufferedamountlow', onLow);
+              resolve();
+            }, 120);
+            fileDc.addEventListener('bufferedamountlow', onLow);
+          });
+        }
+
+        const start = chunkIndex * ft.chunkSize;
+        const end = Math.min(file.size, start + ft.chunkSize);
+        const sliceBuf = start < end ? await file.slice(start, end).arrayBuffer() : new ArrayBuffer(0);
+        const plain = new Uint8Array(sliceBuf);
+        const encrypted = await encryptFileChunk(ctx.pairwiseKey, {
+          transferId,
+          chunkIndex,
+          totalChunks,
+          plaintext: plain,
+          aadContext,
+        });
+        plain.fill(0);
+
+        if (abortController.signal.aborted || ft.revoked || fileDc.readyState !== 'open') {
+          return;
+        }
+
+        const wireBuf = new ArrayBuffer(encrypted.byteLength);
+        new Uint8Array(wireBuf).set(encrypted);
+        fileDc.send(wireBuf);
+
+        rec.bytesSent += end - start;
+        let maxBytes = 0;
+        let maxSpeed = 0;
+        for (const r of ft.activeReceivers.values()) {
+          if (r.bytesSent >= maxBytes) maxBytes = r.bytesSent;
+          const elapsedSec = Math.max(0.1, (performance.now() - r.startedAtMs) / 1000);
+          maxSpeed += r.bytesSent / elapsedSec;
+        }
+        ft.bytesTransferred = maxBytes;
+        ft.speedBytesPerSec = Math.round(maxSpeed);
+        this.emitFileProgressThrottled(false);
+      }
+
+      let sha256: string | undefined;
+      if (file.size <= 100 * 1024 * 1024) {
+        const fullBuf = await file.arrayBuffer();
+        const digestBuf = await globalThis.crypto.subtle.digest('SHA-256', fullBuf);
+        new Uint8Array(fullBuf).fill(0);
+        const bytes = new Uint8Array(digestBuf);
+        sha256 = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+      }
+
+      await this.sendDataChannelMessage(ctx, {
+        kind: 'file-complete',
+        transferId,
+        ...(sha256 ? { sha256 } : {}),
+      });
+
+      ft.completedPeers.add(receiverPeerId);
+    } catch (err) {
+      this.diagLog.log('error', `P2P file send failed (${transferId})`, {
+        receiverPeerId,
+        msg: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      ft.activeReceivers.delete(receiverPeerId);
+      if (!ft.revoked) {
+        if (ft.activeReceivers.size === 0) {
+          ft.status = ft.completedPeers.size > 0 ? 'completed-sent' : 'offered';
+          ft.bytesTransferred = ft.completedPeers.size > 0 ? ft.fileSize : 0;
+          ft.speedBytesPerSec = 0;
+        }
+        this.emitFileProgressThrottled(true);
+      }
+    }
+  }
+
+  private async handleIncomingFileChunk(
+    ctx: PeerConnectionContext,
+    frame: Uint8Array
+  ): Promise<void> {
+    if (!ctx.pairwiseKey) return;
+    let parsed: { transferId: string; chunkIndex: number; totalChunks: number; plaintext: Uint8Array };
+    try {
+      parsed = await decryptFileChunk(
+        ctx.pairwiseKey,
+        frame,
+        `file:${this.rendezvousToken}:${ctx.peerId}:${this.localPeerId}`
+      );
+    } catch {
+      return;
+    }
+
+    const ft = this.fileTransfers.get(parsed.transferId);
+    if (!ft || ft.direction !== 'receive' || ft.senderId !== ctx.peerId || ft.status !== 'transferring') {
+      parsed.plaintext.fill(0);
+      return;
+    }
+
+    if (
+      parsed.totalChunks !== ft.totalChunks ||
+      parsed.chunkIndex !== ft.expectedChunkIndex ||
+      ft.bytesTransferred + parsed.plaintext.byteLength > ft.fileSize
+    ) {
+      parsed.plaintext.fill(0);
+      await this.abortReceiveStorage(ft);
+      ft.status = 'error';
+      ft.errorMessage = 'Out-of-order or invalid file chunk';
+      this.emitFileProgressThrottled(true);
+      return;
+    }
+
+    if (ft.mode === 'disk-stream') {
+      if (!ft.diskStreamId || !window.nullmeshAPI?.writeFileReceiveChunk) {
+        parsed.plaintext.fill(0);
+        ft.status = 'error';
+        ft.errorMessage = 'Disk stream unavailable';
+        this.emitFileProgressThrottled(true);
+        return;
+      }
+      const writeRes = await window.nullmeshAPI.writeFileReceiveChunk({
+        streamId: ft.diskStreamId,
+        chunk: parsed.plaintext,
+      });
+      parsed.plaintext.fill(0);
+      if (!writeRes.ok) {
+        await this.abortReceiveStorage(ft);
+        ft.status = 'error';
+        ft.errorMessage = writeRes.error ?? 'Disk write failed';
+        this.emitFileProgressThrottled(true);
+        return;
+      }
+      ft.bytesTransferred += parsed.plaintext.byteLength;
+    } else {
+      if (!ft.ramChunks) {
+        parsed.plaintext.fill(0);
+        return;
+      }
+      ft.ramChunks.push(parsed.plaintext);
+      ft.bytesTransferred += parsed.plaintext.byteLength;
+    }
+
+    ft.expectedChunkIndex++;
+    const elapsedSec = Math.max(0.1, (performance.now() - ft.startedAtMs) / 1000);
+    ft.speedBytesPerSec = Math.round(ft.bytesTransferred / elapsedSec);
+
+    if (ft.expectedChunkIndex === ft.totalChunks) {
+      await this.finalizeCompletedReceiveTransfer(ft);
+    } else {
+      this.emitFileProgressThrottled(false);
+    }
+  }
+
+  private async finalizeCompletedReceiveTransfer(ft: FileTransferInternalState): Promise<void> {
+    if (ft.finalizing) return;
+    ft.finalizing = true;
+    try {
+      if (ft.bytesTransferred !== ft.fileSize) {
+        await this.abortReceiveStorage(ft);
+        ft.status = 'error';
+        ft.errorMessage = `Size mismatch (${ft.bytesTransferred} / ${ft.fileSize})`;
+        this.emitFileProgressThrottled(true);
+        return;
+      }
+
+      if (ft.mode === 'disk-stream') {
+        if (!ft.diskStreamId || !window.nullmeshAPI?.finishFileReceiveStream) {
+          ft.status = 'error';
+          ft.errorMessage = 'Missing file receive stream';
+          this.emitFileProgressThrottled(true);
+          return;
+        }
+        const sid = ft.diskStreamId;
+        ft.diskStreamId = null;
+        const finRes = await window.nullmeshAPI.finishFileReceiveStream(sid);
+        if (!finRes.ok) {
+          ft.status = 'error';
+          ft.errorMessage = finRes.error ?? 'Failed to finalize saved file';
+          this.emitFileProgressThrottled(true);
+          return;
+        }
+        ft.actualSha256 = finRes.sha256;
+        if (ft.pendingCompleteSha256 && finRes.sha256) {
+          if (finRes.sha256 !== ft.pendingCompleteSha256) {
+            ft.status = 'error';
+            ft.errorMessage = 'SHA-256 verification failed';
+            this.emitFileProgressThrottled(true);
+            return;
+          }
+          ft.verifiedSha256 = true;
+        }
+        ft.status = 'completed-disk';
+      } else {
+        if (ft.pendingCompleteSha256 && ft.ramChunks && ft.fileSize <= 100 * 1024 * 1024) {
+          const digest = await this.computeChunksSha256(ft.ramChunks, ft.fileSize);
+          ft.actualSha256 = digest;
+          if (digest !== ft.pendingCompleteSha256) {
+            await this.abortReceiveStorage(ft);
+            ft.status = 'error';
+            ft.errorMessage = 'SHA-256 verification failed';
+            this.emitFileProgressThrottled(true);
+            return;
+          }
+          ft.verifiedSha256 = true;
+        }
+        ft.status = 'completed-ram';
+      }
+      ft.speedBytesPerSec = 0;
+      this.emitFileProgressThrottled(true);
+    } finally {
+      ft.finalizing = false;
+    }
+  }
+
+  private handleFileDataChannelClosed(peerId: string): void {
+    let changed = false;
+    for (const ft of this.fileTransfers.values()) {
+      if (ft.direction === 'send') {
+        const rec = ft.activeReceivers.get(peerId);
+        if (rec) {
+          rec.abortController.abort();
+          ft.activeReceivers.delete(peerId);
+          if (ft.activeReceivers.size === 0 && ft.status === 'transferring') {
+            ft.status = ft.completedPeers.size > 0 ? 'completed-sent' : 'offered';
+          }
+          changed = true;
+        }
+      } else if (ft.senderId === peerId && ft.status === 'transferring') {
+        void this.abortReceiveStorage(ft);
+        ft.status = 'error';
+        ft.errorMessage = 'Sender disconnected mid-transfer';
+        changed = true;
+      }
+    }
+    if (changed) this.emitFileProgressThrottled(true);
+  }
+
+  private async wipeAllFileTransfers(clearEntries = true): Promise<void> {
+    for (const ft of this.fileTransfers.values()) {
+      ft.revoked = true;
+      for (const rec of ft.activeReceivers.values()) {
+        rec.abortController.abort();
+      }
+      ft.activeReceivers.clear();
+      ft.file = null;
+      await this.abortReceiveStorage(ft);
+    }
+    if (clearEntries) {
+      this.fileTransfers.clear();
+    }
+  }
+
   async updateDisplayName(nextName: string): Promise<void> {
     const clean = nextName.trim().slice(0, 32);
     if (!clean || clean === this.displayName) return;
@@ -3432,6 +4270,7 @@ export class NullMeshClient {
 
   wipeChatHistory(): number {
     const bytes = this.chatStore.wipe();
+    void this.wipeAllFileTransfers(true);
     this.emit();
     return bytes;
   }
@@ -3773,10 +4612,18 @@ export class NullMeshClient {
           !watchedSet.has(senderState.streamId) &&
           !watchedSet.has(this.localPeerId)
         );
-        const perStreamBitrate = Math.max(
-          250_000,
-          Math.round(target.maxBitrateBps / streamDivisor)
+        const capturedStreams = this.capture.getScreenStreams();
+        const streamEntry = capturedStreams.find((s) => s.streamId === senderState.streamId);
+        const streamPresetId = streamEntry?.presetId ?? this.screenPresetId;
+        const trackSettings = senderState.videoSender.track?.getSettings?.();
+        const smartBps = computeSmartStreamBitrateBps(
+          Math.round(target.maxBitrateBps / streamDivisor),
+          VIDEO_PRESETS[streamPresetId],
+          trackSettings?.width,
+          trackSettings?.height,
+          this.preferredCodec
         );
+        const perStreamBitrate = Math.max(250_000, smartBps);
 
         const prev = senderState.lastAppliedEncoding;
         if (
@@ -4445,12 +5292,14 @@ export class NullMeshClient {
       }
       try {
         ctx.dc?.close();
+        ctx.fileDc?.close();
         ctx.pc.close();
       } catch {
         // ignore
       }
       this.peerCtx.delete(peerId);
     }
+    this.handleFileDataChannelClosed(peerId);
     this.audio.detachRemotePeerAudio(peerId);
     for (const c of this.slotGuard.getSlotsForPeer(peerId)) {
       const sk = getSlotKey(c);
@@ -4824,7 +5673,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.47',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.48',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,
@@ -4940,12 +5789,14 @@ export class NullMeshClient {
       }
       try {
         ctx.dc?.close();
+        ctx.fileDc?.close();
         ctx.pc.close();
       } catch {
         // ignore
       }
     }
     this.peerCtx.clear();
+    await this.wipeAllFileTransfers(true);
     this.activeSFrameEpoch = 0;
     this.installedSFrameEpochs.clear();
 

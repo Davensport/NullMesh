@@ -51,6 +51,19 @@ export {
 } from './crypto/sframe.js';
 
 export {
+  FILE_CHUNK_SIZE,
+  MAX_RAM_FILE_BYTES,
+  FILE_FRAME_VERSION,
+  FILE_FRAME_HEADER_BYTES,
+  generateTransferId,
+  transferIdToBytes,
+  bytesToTransferId,
+  encryptFileChunk,
+  decryptFileChunk,
+  formatFileSize,
+} from './crypto/fileTransferCrypto.js';
+
+export {
   decodeLeb128,
   encodeLeb128,
   encryptVideoFrame,
@@ -96,6 +109,7 @@ export {
 export {
   MeshBandwidthController,
   DEFAULT_SOURCE_SPEC,
+  computeSmartStreamBitrateBps,
   type ViewerQualityRequest,
   type PeerEncodingParams,
   type PeerStatsSample,

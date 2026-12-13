@@ -15,6 +15,7 @@ export interface EphemeralChatSlot {
   channel: ChatChannel;
   payload: ZeroizeBuffer;
   imagePayload?: ZeroizeBuffer;
+  fileTransferId?: string;
 }
 
 export interface EphemeralChatView {
@@ -27,6 +28,7 @@ export interface EphemeralChatView {
   text: string;
   byteLength: number;
   imageDataUrl?: string;
+  fileTransferId?: string;
 }
 
 export interface AppendMessageInput {
@@ -38,6 +40,7 @@ export interface AppendMessageInput {
   system?: boolean;
   channel?: ChatChannel;
   imageDataUrl?: string;
+  fileTransferId?: string;
 }
 
 /**
@@ -103,6 +106,7 @@ export class EphemeralChatStore implements WipeableStore {
       channel: input.channel ?? 'chat',
       payload: buf,
       ...(imagePayload ? { imagePayload } : {}),
+      ...(input.fileTransferId ? { fileTransferId: input.fileTransferId } : {}),
     };
 
     const writeIndex = (this.head + this.count) % this.capacity;
@@ -132,6 +136,7 @@ export class EphemeralChatStore implements WipeableStore {
       text: input.text,
       byteLength: buf.byteLength + (imagePayload?.byteLength ?? 0),
       ...(input.imageDataUrl !== undefined ? { imageDataUrl: input.imageDataUrl } : {}),
+      ...(slot.fileTransferId !== undefined ? { fileTransferId: slot.fileTransferId } : {}),
     };
   }
 
@@ -152,6 +157,7 @@ export class EphemeralChatStore implements WipeableStore {
         text: slot.payload.toUtf8(),
         byteLength: slot.payload.byteLength + (hasImage ? slot.imagePayload!.byteLength : 0),
         ...(hasImage ? { imageDataUrl: slot.imagePayload!.toUtf8() } : {}),
+        ...(slot.fileTransferId !== undefined ? { fileTransferId: slot.fileTransferId } : {}),
       });
     }
     return result;

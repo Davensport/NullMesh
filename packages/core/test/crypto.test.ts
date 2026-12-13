@@ -1,20 +1,27 @@
 import { describe, expect, it } from 'vitest';
 import {
   EphemeralIdentity,
+  FILE_CHUNK_SIZE,
   ReplayGuard,
   SFrameCryptoEngine,
+  bytesToTransferId,
   decodeLeb128,
   decryptEnvelope,
+  decryptFileChunk,
   decryptVideoFrame,
   deriveRendezvousToken,
   deriveRoomMediaKeyMaterial,
   deriveRoomSignalingKey,
   encryptEnvelope,
+  encryptFileChunk,
   encryptVideoFrame,
+  formatFileSize,
   formatRoomInviteUri,
   generateRoomInvite,
+  generateTransferId,
   parseRoomInvite,
   parseRoomInviteDetails,
+  transferIdToBytes,
 } from '@nullmesh/core';
 
 describe('E2EE Room Secrets, ECDH P-256 Pairwise Keys, ReplayGuard, and SFrame', () => {
@@ -319,5 +326,81 @@ describe('E2EE Room Secrets, ECDH P-256 Pairwise Keys, ReplayGuard, and SFrame',
     epoch1.keyBytes.zeroize();
     epoch1.baseSalt.zeroize();
     invite.secret.zeroize();
+  });
+
+  it('isolates per-track SFrame replayScope while still rejecting replays within the same track', async () => {
+    const invite = await generateRoomInvite();
+    const epoch1 = await deriveRoomMediaKeyMaterial(invite.secret, 1);
+
+    const senderTrackA = new SFrameCryptoEngine();
+    const senderTrackB = new SFrameCryptoEngine();
+    const receiver = new SFrameCryptoEngine();
+    await senderTrackA.setEpochKey(1, epoch1.keyBytes.view(), epoch1.baseSalt.view(), true);
+    await senderTrackB.setEpochKey(1, epoch1.keyBytes.view(), epoch1.baseSalt.view(), true);
+    await receiver.setEpochKey(1, epoch1.keyBytes.view(), epoch1.baseSalt.view(), true);
+
+    const pktA = await senderTrackA.encryptFrame(new Uint8Array([1, 2, 3, 4]), 'peer-1:audio', 0);
+    const pktB = await senderTrackB.encryptFrame(new Uint8Array([5, 6, 7, 8]), 'peer-1:audio', 0);
+
+    // Both start at txCounter=0 with same wire senderId 'peer-1:audio' (compat with v0.1.42)
+    const decA = await receiver.decryptFrame(pktA, 'peer-1:audio', 0, 'peer-1:audio:rx-1');
+    const decB = await receiver.decryptFrame(pktB, 'peer-1:audio', 0, 'peer-1:audio:rx-2');
+    expect(decA.frame).toEqual(new Uint8Array([1, 2, 3, 4]));
+    expect(decB.frame).toEqual(new Uint8Array([5, 6, 7, 8]));
+
+    // Replaying pktA on the same replayScope must still be rejected
+    await expect(
+      receiver.decryptFrame(pktA, 'peer-1:audio', 0, 'peer-1:audio:rx-1')
+    ).rejects.toThrow(/replay/i);
+
+    senderTrackA.destroy();
+    senderTrackB.destroy();
+    receiver.destroy();
+    epoch1.keyBytes.zeroize();
+    epoch1.baseSalt.zeroize();
+    invite.secret.zeroize();
+  });
+
+  it('encrypts/decrypts binary P2P file chunks with AAD binding and transferId validation', async () => {
+    const alice = await EphemeralIdentity.create();
+    const bob = await EphemeralIdentity.create();
+    const token = 'file-test-room';
+    const aliceKey = await alice.derivePeerKey(bob.publicKeyBase64Url, token, 'alice', 'bob');
+    const bobKey = await bob.derivePeerKey(alice.publicKeyBase64Url, token, 'bob', 'alice');
+
+    const transferId = generateTransferId();
+    expect(transferId).toMatch(/^[a-f0-9]{32}$/);
+    expect(bytesToTransferId(transferIdToBytes(transferId))).toBe(transferId);
+    expect(FILE_CHUNK_SIZE).toBe(32 * 1024);
+    expect(formatFileSize(0)).toBe('0 B');
+    expect(formatFileSize(1536)).toBe('1.50 KB');
+    expect(formatFileSize(500 * 1024 * 1024)).toBe('500 MB');
+
+    const payload = new Uint8Array([10, 20, 30, 40, 50]);
+    const aad = `file:${token}:alice:bob`;
+    const frame = await encryptFileChunk(aliceKey, {
+      transferId,
+      chunkIndex: 0,
+      totalChunks: 2,
+      plaintext: payload,
+      aadContext: aad,
+    });
+
+    const dec = await decryptFileChunk(bobKey, frame, aad);
+    expect(dec.transferId).toBe(transferId);
+    expect(dec.chunkIndex).toBe(0);
+    expect(dec.totalChunks).toBe(2);
+    expect(dec.plaintext).toEqual(payload);
+
+    // Wrong AAD context must fail authentication
+    await expect(decryptFileChunk(bobKey, frame, 'file:wrong:alice:bob')).rejects.toThrow();
+
+    // Tampered ciphertext must fail authentication
+    const tampered = new Uint8Array(frame);
+    tampered[tampered.byteLength - 1]! ^= 0xff;
+    await expect(decryptFileChunk(bobKey, tampered, aad)).rejects.toThrow();
+
+    alice.wipe();
+    bob.wipe();
   });
 });

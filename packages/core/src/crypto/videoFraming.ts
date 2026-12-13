@@ -263,7 +263,8 @@ export async function encryptVideoFrame(
 export async function decryptVideoFrame(
   engine: SFrameCryptoEngine,
   wire: Uint8Array,
-  senderId: string
+  senderId: string,
+  replayScope?: string
 ): Promise<Uint8Array> {
   if (wire.byteLength === 0) {
     return wire;
@@ -271,7 +272,7 @@ export async function decryptVideoFrame(
 
   // Raw SFrame (VP9 / VP8 / headerLen=0)
   if (wire[0] === 0x80) {
-    const { frame } = await engine.decryptFrame(wire, senderId, 0);
+    const { frame } = await engine.decryptFrame(wire, senderId, 0, replayScope);
     return frame;
   }
 
@@ -283,7 +284,7 @@ export async function decryptVideoFrame(
     const sframeBuf = new Uint8Array(hdrLen + unescapedTail.byteLength);
     sframeBuf.set(wire.subarray(0, hdrLen), 0);
     sframeBuf.set(unescapedTail, hdrLen);
-    const { frame } = await engine.decryptFrame(sframeBuf, senderId, hdrLen);
+    const { frame } = await engine.decryptFrame(sframeBuf, senderId, hdrLen, replayScope);
     return frame;
   }
 
@@ -318,6 +319,6 @@ export async function decryptVideoFrame(
   combined.set(unencSeq, 0);
   combined.set(sframePayload, unencSeq.byteLength);
 
-  const { frame } = await engine.decryptFrame(combined, senderId, unencSeq.byteLength);
+  const { frame } = await engine.decryptFrame(combined, senderId, unencSeq.byteLength, replayScope);
   return frame;
 }

@@ -1,3 +1,4 @@
+import nodeCrypto from 'node:crypto';
 import fs from 'node:fs';
 import https from 'node:https';
 import path from 'node:path';
@@ -101,6 +102,44 @@ let scrubbedOnExit = false;
 const nativeLoopbacks = new Map<string, NativeAudioLoopbackManager>();
 const publicTunnel = new PublicTunnelManager();
 const musicBot = new MusicBotManager();
+
+const activeFileReceiveStreams = new Map<
+  string,
+  { fd: number; filePath: string; hash: nodeCrypto.Hash; bytesWritten: number }
+>();
+
+function sanitizeSuggestedFilename(name: string): string {
+  const base = path.basename(String(name || 'received-file').trim());
+  const cleaned = base
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .replace(/\.\.+/g, '.')
+    .trim();
+  return cleaned && cleaned !== '.' && cleaned !== '..' ? cleaned.slice(0, 200) : 'received-file';
+}
+
+function abortFileReceiveStreamById(streamId: string): void {
+  const entry = activeFileReceiveStreams.get(streamId);
+  if (!entry) return;
+  activeFileReceiveStreams.delete(streamId);
+  try {
+    fs.closeSync(entry.fd);
+  } catch {
+    // ignore
+  }
+  try {
+    if (fs.existsSync(entry.filePath)) {
+      fs.unlinkSync(entry.filePath);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function abortAllActiveFileReceiveStreams(): void {
+  for (const streamId of Array.from(activeFileReceiveStreams.keys())) {
+    abortFileReceiveStreamById(streamId);
+  }
+}
 
 function stopNativeLoopback(streamKey?: string): void {
   if (streamKey !== undefined) {
@@ -884,10 +923,126 @@ function registerIpcHandlers(): void {
     }
   );
 
+  ipcMain.handle(
+    'nullmesh:file-receive-open',
+    async (_event, payload: { suggestedFilename: string; fileSize: number }) => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        return { accepted: false, cancelled: true };
+      }
+      const safeName = sanitizeSuggestedFilename(payload.suggestedFilename);
+      const result = await dialog.showSaveDialog(mainWindow, {
+        title: 'Save P2P File Directly (Zero Temp Files)',
+        defaultPath: safeName,
+      });
+      if (result.canceled || !result.filePath) {
+        return { accepted: false, cancelled: true };
+      }
+      try {
+        const fd = fs.openSync(result.filePath, 'w', 0o600);
+        const streamId = nodeCrypto.randomBytes(16).toString('hex');
+        activeFileReceiveStreams.set(streamId, {
+          fd,
+          filePath: result.filePath,
+          hash: nodeCrypto.createHash('sha256'),
+          bytesWritten: 0,
+        });
+        return {
+          accepted: true,
+          cancelled: false,
+          streamId,
+          savedName: path.basename(result.filePath),
+        };
+      } catch (err) {
+        return {
+          accepted: false,
+          cancelled: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+  );
+
+  ipcMain.handle(
+    'nullmesh:file-receive-chunk',
+    (_event, payload: { streamId: string; chunk: Uint8Array }) => {
+      const entry = activeFileReceiveStreams.get(payload.streamId);
+      if (!entry) {
+        return { ok: false, error: 'Receive stream closed or not found' };
+      }
+      try {
+        const buf = Buffer.from(payload.chunk.buffer, payload.chunk.byteOffset, payload.chunk.byteLength);
+        if (buf.byteLength > 0) {
+          fs.writeSync(entry.fd, buf);
+          entry.hash.update(buf);
+          entry.bytesWritten += buf.byteLength;
+        }
+        return { ok: true };
+      } catch (err) {
+        abortFileReceiveStreamById(payload.streamId);
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+  );
+
+  ipcMain.handle('nullmesh:file-receive-finish', (_event, streamId: string) => {
+    const entry = activeFileReceiveStreams.get(streamId);
+    if (!entry) {
+      return { ok: false, error: 'Receive stream closed or not found' };
+    }
+    activeFileReceiveStreams.delete(streamId);
+    try {
+      fs.closeSync(entry.fd);
+      const sha256 = entry.hash.digest('hex');
+      return { ok: true, sha256, bytesWritten: entry.bytesWritten };
+    } catch (err) {
+      try {
+        if (fs.existsSync(entry.filePath)) {
+          fs.unlinkSync(entry.filePath);
+        }
+      } catch {
+        // ignore
+      }
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle('nullmesh:file-receive-abort', (_event, streamId: string) => {
+    abortFileReceiveStreamById(streamId);
+  });
+
+  ipcMain.handle(
+    'nullmesh:save-binary-file',
+    async (_event, payload: { suggestedFilename: string; bytes: Uint8Array }) => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        return { saved: false, cancelled: true };
+      }
+      const safeName = sanitizeSuggestedFilename(payload.suggestedFilename);
+      const result = await dialog.showSaveDialog(mainWindow, {
+        title: 'Save Ephemeral P2P File (Zero-Trace Export)',
+        defaultPath: safeName,
+      });
+      if (result.canceled || !result.filePath) {
+        return { saved: false, cancelled: true };
+      }
+      try {
+        const buf = Buffer.from(payload.bytes.buffer, payload.bytes.byteOffset, payload.bytes.byteLength);
+        fs.writeFileSync(result.filePath, buf, { mode: 0o600 });
+        return { saved: true, cancelled: false };
+      } catch (err) {
+        return {
+          saved: false,
+          cancelled: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+  );
+
   ipcMain.handle('nullmesh:panic-wipe', async (_event, quitAfterWipe = false) => {
     closeVoiceHudWindow(false);
     lastHudState = null;
     stopNativeLoopback();
+    abortAllActiveFileReceiveStreams();
     musicBot.stop(mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined);
     publicTunnel.stop();
     scrubAndDeleteRoomVault();
@@ -975,6 +1130,7 @@ app.on('window-all-closed', () => {
 app.on('before-quit', async () => {
   closeVoiceHudWindow(false);
   stopNativeLoopback();
+  abortAllActiveFileReceiveStreams();
   musicBot.stop();
   publicTunnel.stop();
   if (embeddedSignaling) {

@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
+  EphemeralChatStore,
   MAX_ROOM_PEERS,
   MeshBandwidthController,
   RoomController,
   ScreenShareSlotGuard,
+  VIDEO_PRESETS,
+  computeSmartStreamBitrateBps,
   isPolitePeer,
   isValidDataChannelPayload,
   optimizeOpusSdp,
@@ -242,10 +245,12 @@ describe('RoomController, ScreenShareSlotGuard, Codec & Bandwidth Controller', (
     expect(audioSections[0]).toContain('9 UDP/TLS/RTP/SAVPF 111 0');
     expect(audioSections[0]).toContain('maxaveragebitrate=96000');
     expect(audioSections[0]).toContain('stereo=0');
+    expect(audioSections[0]).toContain('usedtx=1');
     expect(audioSections[1]).toContain('9 UDP/TLS/RTP/SAVPF 111 0');
     expect(audioSections[1]).toContain('maxaveragebitrate=192000');
     expect(audioSections[1]).toContain('stereo=1');
     expect(audioSections[1]).toContain('sprop-stereo=1');
+    expect(audioSections[1]).toContain('usedtx=0');
   });
 
   it('syncEpoch advances monotonically and ignores lower or invalid epochs', () => {
@@ -425,5 +430,92 @@ describe('RoomController, ScreenShareSlotGuard, Codec & Bandwidth Controller', (
       '46',
       '96',
     ]);
+  });
+
+  it('caps oversized 1440p60 presets on 1080p windows & applies AV1 efficiency without starving 1080p30', () => {
+    // 1440p60-high (16 Mbps) capturing a 1920x1032 window with AV1
+    const av1Scaled = computeSmartStreamBitrateBps(
+      12_244_000,
+      VIDEO_PRESETS['1440p60-high'],
+      1920,
+      1032,
+      'av1'
+    );
+    expect(av1Scaled).toBeLessThan(8_000_000);
+    expect(av1Scaled).toBeGreaterThanOrEqual(VIDEO_PRESETS['1440p60-high'].minBitrateKbps * 1000);
+
+    // H.264 on same 1920x1032 window scales for resolution without the AV1 multiplier
+    const h264Scaled = computeSmartStreamBitrateBps(
+      12_244_000,
+      VIDEO_PRESETS['1440p60-high'],
+      1920,
+      1032,
+      'h264'
+    );
+    expect(h264Scaled).toBeGreaterThan(av1Scaled);
+    expect(h264Scaled).toBeLessThan(12_000_000);
+
+    // 1080p30 on native 1920x1080 preserves healthy bitrate
+    const av11080 = computeSmartStreamBitrateBps(
+      4_500_000,
+      VIDEO_PRESETS['1080p30'],
+      1920,
+      1080,
+      'av1'
+    );
+    expect(av11080).toBeGreaterThanOrEqual(3_500_000);
+    expect(av11080).toBeLessThanOrEqual(4_500_000);
+  });
+
+  it('validates P2P file transfer DataChannel payloads and preserves fileTransferId in EphemeralChatStore', () => {
+    const validId = '0123456789abcdef0123456789abcdef';
+    expect(
+      isValidDataChannelPayload({
+        kind: 'file-offer',
+        transferId: validId,
+        fileName: 'build.zip',
+        fileSize: 1024 * 1024,
+        mimeType: 'application/zip',
+        totalChunks: 32,
+        chunkSize: 32768,
+        timestampMs: Date.now(),
+      })
+    ).toBe(true);
+    expect(
+      isValidDataChannelPayload({
+        kind: 'file-offer',
+        transferId: 'bad-id',
+        fileName: 'build.zip',
+        fileSize: 100,
+        mimeType: 'application/zip',
+        totalChunks: 1,
+        chunkSize: 32768,
+        timestampMs: Date.now(),
+      })
+    ).toBe(false);
+    expect(isValidDataChannelPayload({ kind: 'file-accept', transferId: validId })).toBe(true);
+    expect(
+      isValidDataChannelPayload({
+        kind: 'file-complete',
+        transferId: validId,
+        sha256: 'a'.repeat(64),
+      })
+    ).toBe(true);
+    expect(
+      isValidDataChannelPayload({ kind: 'file-cancel', transferId: validId, reason: 'Cancelled' })
+    ).toBe(true);
+
+    const store = new EphemeralChatStore(10);
+    store.push({
+      id: 'm-file-1',
+      senderId: 'peer-1',
+      senderName: 'Alice',
+      text: 'Latest clip',
+      fileTransferId: validId,
+    });
+    const list = store.listMessages();
+    expect(list).toHaveLength(1);
+    expect(list[0]!.fileTransferId).toBe(validId);
+    store.wipe();
   });
 });

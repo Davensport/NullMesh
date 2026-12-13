@@ -842,6 +842,7 @@ export const StageView: React.FC<StageViewProps> = ({
                 type="button"
                 className="btn btn-primary"
                 style={{ padding: '4px 10px', fontSize: 11 }}
+                title="Switch to GPU hardware H.264 to offload CPU software libaom encoding"
                 onClick={() => onSwitchCodec('h264')}
               >
                 Switch to GPU H.264
@@ -1147,7 +1148,11 @@ export const StageView: React.FC<StageViewProps> = ({
                       </div>
                       <div style={{ color: 'var(--text-muted)' }}>
                         TX {p.outboundKbps}k (target {p.targetBitrateKbps}k) · RX {p.inboundKbps}k
-                        · {p.codecName ?? 'AV1'} {p.viewerCapHeight}p@{p.viewerCapFps}
+                        {' · '}
+                        {p.codecName ?? 'AV1'}{' '}
+                        {p.actualWidth && p.actualHeight
+                          ? `${p.actualWidth}x${p.actualHeight}@${Math.round(p.actualFps ?? p.viewerCapFps)}`
+                          : `${p.viewerCapHeight}p@${p.viewerCapFps}`}
                         {p.encoderImpl
                           ? ` · ${p.encoderImpl} (${p.isHardwareEncoder ? 'GPU' : 'CPU'})`
                           : ''}

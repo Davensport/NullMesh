@@ -100,6 +100,28 @@ export interface NullMeshDesktopAPI {
     content: string;
     format: 'txt' | 'json';
   }): Promise<{ saved: boolean; cancelled: boolean }>;
+  openFileReceiveStream(payload: {
+    suggestedFilename: string;
+    fileSize: number;
+  }): Promise<{
+    accepted: boolean;
+    cancelled: boolean;
+    streamId?: string;
+    savedName?: string;
+    error?: string;
+  }>;
+  writeFileReceiveChunk(payload: {
+    streamId: string;
+    chunk: Uint8Array;
+  }): Promise<{ ok: boolean; error?: string }>;
+  finishFileReceiveStream(
+    streamId: string
+  ): Promise<{ ok: boolean; sha256?: string; bytesWritten?: number; error?: string }>;
+  abortFileReceiveStream(streamId: string): Promise<void>;
+  saveBinaryFile(payload: {
+    suggestedFilename: string;
+    bytes: Uint8Array;
+  }): Promise<{ saved: boolean; cancelled: boolean; error?: string }>;
   panicWipe(quitAfterWipe?: boolean): Promise<{ scrubbedFiles: number; scrubbedBytes: number }>;
 }
 
@@ -234,6 +256,11 @@ const api: NullMeshDesktopAPI = {
     return () => ipcRenderer.removeListener('nullmesh:music-event', handler);
   },
   oneOffExport: (payload) => ipcRenderer.invoke('nullmesh:one-off-export', payload),
+  openFileReceiveStream: (payload) => ipcRenderer.invoke('nullmesh:file-receive-open', payload),
+  writeFileReceiveChunk: (payload) => ipcRenderer.invoke('nullmesh:file-receive-chunk', payload),
+  finishFileReceiveStream: (streamId) => ipcRenderer.invoke('nullmesh:file-receive-finish', streamId),
+  abortFileReceiveStream: (streamId) => ipcRenderer.invoke('nullmesh:file-receive-abort', streamId),
+  saveBinaryFile: (payload) => ipcRenderer.invoke('nullmesh:save-binary-file', payload),
   panicWipe: (quitAfterWipe = false) => ipcRenderer.invoke('nullmesh:panic-wipe', quitAfterWipe),
 };
 

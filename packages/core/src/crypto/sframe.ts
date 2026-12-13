@@ -198,19 +198,22 @@ export class SFrameCryptoEngine {
   async decryptFrame(
     encryptedFrameBytes: Uint8Array,
     senderId: string,
-    expectedUnencryptedHeaderBytes = 0
+    expectedUnencryptedHeaderBytes = 0,
+    replayScope?: string
   ): Promise<{ frame: Uint8Array; epoch: number; counter: number }> {
     return this.decryptFrameWithHeaderLen(
       encryptedFrameBytes,
       senderId,
-      expectedUnencryptedHeaderBytes
+      expectedUnencryptedHeaderBytes,
+      replayScope
     );
   }
 
   async decryptFrameWithHeaderLen(
     encryptedFrameBytes: Uint8Array,
     senderId: string,
-    expectedUnencryptedHeaderBytes = 0
+    expectedUnencryptedHeaderBytes = 0,
+    replayScope?: string
   ): Promise<{ frame: Uint8Array; epoch: number; counter: number }> {
     if (this.destroyed) {
       throw new Error('SFrameCryptoEngine has been destroyed');
@@ -265,7 +268,7 @@ export class SFrameCryptoEngine {
       )
     );
 
-    if (!this.acceptReplay(senderId, epoch, counter)) {
+    if (!this.acceptReplay(replayScope ?? senderId, epoch, counter)) {
       decrypted.fill(0);
       throw new Error(`SFrame replay rejected from ${senderId} epoch=${epoch} ctr=${counter}`);
     }
@@ -278,7 +281,7 @@ export class SFrameCryptoEngine {
   }
 
   private acceptReplay(senderId: string, epoch: number, counter: number): boolean {
-    const windowSize = 512;
+    const windowSize = 1024;
     const key = `${senderId}:${epoch}`;
     const state = this.senderReplay.get(key);
     if (!state) {

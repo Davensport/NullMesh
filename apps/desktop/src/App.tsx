@@ -1141,9 +1141,16 @@ export const App: React.FC = () => {
           localDisplayName={state.displayName}
           musicBotActive={state.musicBot.active}
           musicBotPaused={state.musicBot.paused}
+          fileTransfers={state.fileTransfers}
           onStartMusicBot={() => void handleStartMusicBot()}
           onSendMessage={(txt) => client.sendChatMessage(txt)}
           onSendImage={(dataUrl, caption) => client.sendChatImage(dataUrl, caption)}
+          onOfferFile={(file, caption) => client.offerP2PFile(file, caption)}
+          onAcceptFile={(transferId, mode) => client.acceptFileTransfer(transferId, mode)}
+          onDeclineFile={(transferId) => client.declineFileTransfer(transferId)}
+          onCancelFile={(transferId) => client.cancelFileTransfer(transferId)}
+          onSaveRamFile={(transferId) => client.saveRamFileTransfer(transferId)}
+          onWipeRamFile={(transferId) => client.wipeRamFileTransfer(transferId)}
           onWipeChat={() => {
             client.wipeChatHistory();
           }}
