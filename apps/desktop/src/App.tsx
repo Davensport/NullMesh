@@ -399,6 +399,7 @@ export const App: React.FC = () => {
         musicBotDepsNotice={musicBotDepsNotice}
         onLeave={() => void client.leaveRoom()}
         onPanicWipe={() => void client.panicWipe(false)}
+        onReconnect={() => void client.reconnectNow()}
       />
 
       <StageView
@@ -418,6 +419,7 @@ export const App: React.FC = () => {
           void client.updateMediaPreferences({ preferredCodec: codec });
           persistPrefsIfEnabled({ preferredCodec: codec });
         }}
+        onReconnect={() => void client.reconnectNow()}
       />
 
       {chatOpen && (

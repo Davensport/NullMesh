@@ -64,6 +64,8 @@ export interface PeerMediaStreams {
 export interface MeshUiState {
   connected: boolean;
   joining: boolean;
+  signalingState: 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
+  reconnectAttempt: number;
   error: string | null;
   localPeerId: string;
   displayName: string;
@@ -137,6 +139,8 @@ interface PeerConnectionContext {
   negotiationQueued: boolean;
   sdpChain: Promise<void>;
   pendingOfferFallbackTimer: number | null;
+  iceRestartTimer: number | null;
+  lastIceRestartMs: number;
   negotiationStats: {
     offersSent: number;
     offersRecv: number;
@@ -243,6 +247,14 @@ export class NullMeshClient {
 
   private connected = false;
   private joining = false;
+  private signalingState: 'disconnected' | 'connecting' | 'connected' | 'reconnecting' =
+    'disconnected';
+  private reconnectAttempt = 0;
+  private reconnectTimer: number | null = null;
+  private wsKeepaliveTimer: number | null = null;
+  private lastSignalingActivityMs = 0;
+  private intentionalLeave = false;
+  private onlineHandler: (() => void) | null = null;
   private error: string | null = null;
   private txSignalSeq = 1;
   private txDataSeq = 1;
@@ -317,6 +329,8 @@ export class NullMeshClient {
     return {
       connected: this.connected,
       joining: this.joining,
+      signalingState: this.signalingState,
+      reconnectAttempt: this.reconnectAttempt,
       error: this.error,
       localPeerId: this.localPeerId,
       displayName: this.displayName,
@@ -363,8 +377,19 @@ export class NullMeshClient {
   async createOrJoinRoom(config: JoinRoomConfig): Promise<void> {
     await this.leaveRoom();
 
+    this.intentionalLeave = false;
     this.joining = true;
+    this.signalingState = 'connecting';
+    this.reconnectAttempt = 0;
     this.error = null;
+    if (typeof window !== 'undefined') {
+      this.onlineHandler = () => {
+        if (this.connected && this.signalingState === 'reconnecting') {
+          void this.reconnectNow();
+        }
+      };
+      window.addEventListener('online', this.onlineHandler);
+    }
     this.localPeerId = randomId('nm');
     this.displayName =
       config.displayName.trim() || `Peer-${this.localPeerId.slice(-4).toUpperCase()}`;
@@ -687,7 +712,112 @@ export class NullMeshClient {
     mat.baseSalt.zeroize();
   }
 
-  private connectSignaling(): Promise<void> {
+  private stopWsKeepalive(): void {
+    if (this.wsKeepaliveTimer !== null) {
+      clearInterval(this.wsKeepaliveTimer);
+      this.wsKeepaliveTimer = null;
+    }
+  }
+
+  private startWsKeepalive(ws: WebSocket): void {
+    this.stopWsKeepalive();
+    this.lastSignalingActivityMs = performance.now();
+    this.wsKeepaliveTimer = window.setInterval(() => {
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+        this.stopWsKeepalive();
+        return;
+      }
+      if (performance.now() - this.lastSignalingActivityMs > 50_000) {
+        this.diagLog.log('signaling', 'Signaling heartbeat timeout; forcing reconnect');
+        this.stopWsKeepalive();
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      try {
+        ws.send(JSON.stringify({ type: 'ping' } satisfies ClientToServerSignal));
+      } catch {
+        // Ignore transient send error; onclose handles reconnect
+      }
+    }, 20_000);
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private async resetRemotePeersForReconnect(): Promise<void> {
+    const peerIds = Array.from(this.peerCtx.keys());
+    for (const pid of peerIds) {
+      await this.handlePeerDisconnected(pid);
+    }
+  }
+
+  private scheduleSignalingReconnect(immediate = false): void {
+    if (!this.connected || this.intentionalLeave || !this.rendezvousToken || !this.signalingKey) {
+      return;
+    }
+    this.clearReconnectTimer();
+    const backoffSchedule = [1000, 2000, 3000, 5000];
+    const delayMs = immediate
+      ? 0
+      : backoffSchedule[Math.min(this.reconnectAttempt, backoffSchedule.length - 1)]!;
+
+    this.reconnectTimer = window.setTimeout(async () => {
+      this.reconnectTimer = null;
+      if (!this.connected || this.intentionalLeave) return;
+      this.reconnectAttempt++;
+      this.signalingState = 'reconnecting';
+      this.emit();
+      try {
+        await this.connectSignaling(true);
+      } catch (err) {
+        if (this.connected && !this.intentionalLeave) {
+          this.diagLog.log('signaling', `Reconnect attempt #${this.reconnectAttempt} failed`, {
+            message: err instanceof Error ? err.message : String(err),
+          });
+          this.scheduleSignalingReconnect(false);
+        }
+      }
+    }, delayMs);
+  }
+
+  async reconnectNow(): Promise<void> {
+    if (!this.connected || this.intentionalLeave) return;
+    this.clearReconnectTimer();
+    this.stopWsKeepalive();
+    const oldWs = this.ws;
+    this.ws = null;
+    if (oldWs) {
+      try {
+        oldWs.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.signalingState = 'reconnecting';
+    this.reconnectAttempt = Math.max(1, this.reconnectAttempt + 1);
+    this.error = 'Reconnecting to room server...';
+    this.emit();
+    try {
+      await this.connectSignaling(true);
+    } catch (err) {
+      if (this.connected && !this.intentionalLeave) {
+        this.diagLog.log('signaling', 'Manual reconnect failed; resuming auto-retry', {
+          message: err instanceof Error ? err.message : String(err),
+        });
+        this.scheduleSignalingReconnect(false);
+      }
+    }
+  }
+
+  private connectSignaling(isReconnect = false): Promise<void> {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(this.signalingUrl);
       this.ws = ws;
@@ -696,6 +826,8 @@ export class NullMeshClient {
       let settled = false;
 
       ws.onopen = () => {
+        if (this.ws !== ws) return;
+        this.startWsKeepalive(ws);
         const joinFrame: ClientToServerSignal = {
           type: 'join',
           roomToken: this.rendezvousToken,
@@ -705,28 +837,44 @@ export class NullMeshClient {
       };
 
       ws.onerror = () => {
+        if (this.ws !== ws) return;
         if (!settled) {
           settled = true;
+          this.stopWsKeepalive();
           reject(new Error(`Unable to reach signaling server at ${this.signalingUrl}`));
         }
       };
 
       ws.onclose = (ev) => {
+        if (this.ws !== ws) return;
+        this.stopWsKeepalive();
         if (!settled) {
           settled = true;
           reject(new Error(ev.reason || 'Signaling socket closed during join'));
           return;
         }
-        if (this.connected) {
-          this.error = 'Disconnected from signaling server';
+        if (this.connected && !this.intentionalLeave) {
+          this.signalingState = 'reconnecting';
+          this.error = 'Connection to room server lost — reconnecting...';
+          this.diagLog.log('signaling', 'Signaling socket closed unexpectedly; scheduling reconnect', {
+            code: ev.code,
+            reason: ev.reason,
+          });
+          this.scheduleSignalingReconnect(false);
           this.emit();
         }
       };
 
       ws.onmessage = (event) => {
+        if (this.ws !== ws) return;
+        this.lastSignalingActivityMs = performance.now();
         this.signalQueue = this.signalQueue
           .then(async () => {
+            if (this.ws !== ws) return;
             const msg = JSON.parse(String(event.data)) as ServerToClientSignal;
+            if (msg.type === 'pong') {
+              return;
+            }
             if (msg.type === 'room-full') {
               if (!settled) {
                 settled = true;
@@ -742,14 +890,27 @@ export class NullMeshClient {
               return;
             }
             if (msg.type === 'joined') {
+              this.signalingState = 'connected';
+              this.reconnectAttempt = 0;
+              this.error = null;
               if (!settled) {
                 settled = true;
                 resolve();
               }
-              this.diagLog.log('signaling', 'Joined room', {
+              this.diagLog.log('signaling', isReconnect ? 'Rejoined room' : 'Joined room', {
                 existingPeers: msg.peers,
                 epoch: this.room?.currentEpoch ?? 1,
               });
+              if (isReconnect) {
+                await this.resetRemotePeersForReconnect();
+                this.chatStore.push({
+                  id: randomId('sys'),
+                  senderId: 'system',
+                  senderName: 'NullMesh',
+                  text: 'Reconnected to room signaling — resyncing peers.',
+                  system: true,
+                });
+              }
               for (const remoteId of msg.peers) {
                 await this.ensurePeerContext(remoteId);
               }
@@ -759,6 +920,7 @@ export class NullMeshClient {
                 x25519PublicKey: this.identity!.publicKeyBase64Url,
                 epoch: this.room!.currentEpoch,
               });
+              this.emit();
               return;
             }
             if (msg.type === 'peer-joined') {
@@ -1032,6 +1194,8 @@ export class NullMeshClient {
       negotiationQueued: false,
       sdpChain: Promise.resolve(),
       pendingOfferFallbackTimer: null,
+      iceRestartTimer: null,
+      lastIceRestartMs: 0,
       negotiationStats: {
         offersSent: 0,
         offersRecv: 0,
@@ -1084,13 +1248,48 @@ export class NullMeshClient {
       const mapped =
         st === 'connected' || iceSt === 'connected' || iceSt === 'completed'
           ? 'connected'
-          : st === 'failed' || st === 'disconnected' || iceSt === 'failed'
+          : st === 'failed' || st === 'disconnected' || iceSt === 'failed' || iceSt === 'disconnected'
             ? 'reconnecting'
             : st === 'closed'
               ? 'disconnected'
               : 'connecting';
       this.room?.updatePeer(remotePeerId, { connectionState: mapped });
       this.diagLog.log('webrtc', `Peer ${remotePeerId} state: pc=${st} ice=${iceSt}`);
+
+      if (mapped === 'connected' || st === 'closed') {
+        if (ctx.iceRestartTimer !== null) {
+          clearTimeout(ctx.iceRestartTimer);
+          ctx.iceRestartTimer = null;
+        }
+      } else if (st === 'failed' || iceSt === 'failed') {
+        if (ctx.iceRestartTimer !== null) {
+          clearTimeout(ctx.iceRestartTimer);
+          ctx.iceRestartTimer = null;
+        }
+        if (ctx.readyToNegotiate && performance.now() - ctx.lastIceRestartMs >= 5000) {
+          ctx.lastIceRestartMs = performance.now();
+          this.diagLog.log('webrtc', `Triggering ICE restart (failed) for ${remotePeerId}`);
+          void this.runNegotiation(ctx, true, true);
+        }
+      } else if (st === 'disconnected' || iceSt === 'disconnected') {
+        if (ctx.iceRestartTimer === null && ctx.readyToNegotiate) {
+          ctx.iceRestartTimer = window.setTimeout(() => {
+            ctx.iceRestartTimer = null;
+            if (this.peerCtx.get(remotePeerId) !== ctx) return;
+            const curPc = ctx.pc.connectionState;
+            const curIce = ctx.pc.iceConnectionState;
+            if (
+              (curPc === 'disconnected' || curPc === 'failed' || curIce === 'disconnected' || curIce === 'failed') &&
+              performance.now() - ctx.lastIceRestartMs >= 5000
+            ) {
+              ctx.lastIceRestartMs = performance.now();
+              this.diagLog.log('webrtc', `Triggering ICE restart (disconnected) for ${remotePeerId}`);
+              void this.runNegotiation(ctx, true, true);
+            }
+          }, 3500);
+        }
+      }
+
       this.emit();
     };
     pc.onconnectionstatechange = syncConnState;
@@ -1283,7 +1482,11 @@ export class NullMeshClient {
     }
   }
 
-  private runNegotiation(ctx: PeerConnectionContext, forceFallback = false): Promise<void> {
+  private runNegotiation(
+    ctx: PeerConnectionContext,
+    forceFallback = false,
+    iceRestart = false
+  ): Promise<void> {
     ctx.sdpChain = ctx.sdpChain
       .then(async () => {
         if (this.peerCtx.get(ctx.peerId) !== ctx || ctx.pc.signalingState === 'closed') {
@@ -1308,7 +1511,7 @@ export class NullMeshClient {
         ctx.makingOffer = true;
         ctx.negotiationQueued = false;
         try {
-          const offer = await ctx.pc.createOffer();
+          const offer = await ctx.pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
           offer.sdp = this.mungeSdp(offer.sdp ?? '');
           await ctx.pc.setLocalDescription(offer);
           ctx.negotiationStats.offersSent++;
@@ -2558,6 +2761,10 @@ export class NullMeshClient {
         clearTimeout(ctx.pendingOfferFallbackTimer);
         ctx.pendingOfferFallbackTimer = null;
       }
+      if (ctx.iceRestartTimer !== null) {
+        clearTimeout(ctx.iceRestartTimer);
+        ctx.iceRestartTimer = null;
+      }
       try {
         ctx.dc?.close();
         ctx.pc.close();
@@ -2923,8 +3130,10 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.20',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.21',
       connected: this.connected,
+      signalingState: this.signalingState,
+      reconnectAttempt: this.reconnectAttempt,
       localPeerId: this.localPeerId,
       displayName: this.displayName,
       preferredCodec: this.preferredCodec,
@@ -2954,6 +3163,13 @@ export class NullMeshClient {
   }
 
   async leaveRoom(): Promise<void> {
+    this.intentionalLeave = true;
+    this.clearReconnectTimer();
+    this.stopWsKeepalive();
+    if (this.onlineHandler && typeof window !== 'undefined') {
+      window.removeEventListener('online', this.onlineHandler);
+      this.onlineHandler = null;
+    }
     this.stopTimers();
     this.signalQueue = Promise.resolve();
     if (this.unsubscribeMusicEvent) {
@@ -2986,6 +3202,10 @@ export class NullMeshClient {
       if (ctx.pendingOfferFallbackTimer !== null) {
         clearTimeout(ctx.pendingOfferFallbackTimer);
         ctx.pendingOfferFallbackTimer = null;
+      }
+      if (ctx.iceRestartTimer !== null) {
+        clearTimeout(ctx.iceRestartTimer);
+        ctx.iceRestartTimer = null;
       }
       try {
         ctx.dc?.close();
@@ -3044,6 +3264,8 @@ export class NullMeshClient {
     this.rendezvousToken = '';
     this.publicSignalingUrl = null;
     this.connected = false;
+    this.signalingState = 'disconnected';
+    this.reconnectAttempt = 0;
     this.e2eeFramesActive = false;
     if (window.nullmeshAPI?.isElectron) {
       await window.nullmeshAPI.stopPublicTunnel().catch(() => {});

@@ -11,6 +11,7 @@ import {
   EyeOff,
   Volume2,
   VolumeX,
+  RefreshCw,
 } from 'lucide-react';
 import type { VideoCodecPreference, VideoPresetId } from '@nullmesh/core';
 import type { MeshUiState } from '../webrtc/peerMesh.js';
@@ -349,6 +350,7 @@ interface StageViewProps {
   onWatchingStreamsChange: (broadcasterPeerIds: string[], hiddenPeerIds: string[]) => void;
   onStartScreenShare: () => void;
   onSwitchCodec?: (codec: VideoCodecPreference) => void;
+  onReconnect?: () => void;
 }
 
 export const StageView: React.FC<StageViewProps> = ({
@@ -361,6 +363,7 @@ export const StageView: React.FC<StageViewProps> = ({
   onWatchingStreamsChange,
   onStartScreenShare,
   onSwitchCodec,
+  onReconnect,
 }) => {
   const [showHud, setShowHud] = useState(true);
   const [showSelfPreview, setShowSelfPreview] = useState(false);
@@ -536,7 +539,41 @@ export const StageView: React.FC<StageViewProps> = ({
       </header>
 
       <div className="stage-body">
-        {state.error && <div className="error-banner">{state.error}</div>}
+        {state.signalingState === 'reconnecting' ? (
+          <div
+            style={{
+              background: 'rgba(240, 178, 50, 0.14)',
+              border: '1px solid rgba(240, 178, 50, 0.45)',
+              color: '#f6c967',
+              borderRadius: 10,
+              padding: '10px 14px',
+              marginBottom: 12,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              fontSize: 13,
+            }}
+          >
+            <span>
+              Connection to room server lost — automatically retrying (attempt #
+              {Math.max(1, state.reconnectAttempt)})…
+            </span>
+            {onReconnect && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ padding: '5px 12px', fontSize: 12, whiteSpace: 'nowrap' }}
+                onClick={onReconnect}
+              >
+                <RefreshCw size={13} />
+                Reconnect Now
+              </button>
+            )}
+          </div>
+        ) : (
+          state.error && <div className="error-banner">{state.error}</div>
+        )}
 
         {visibleStreams.length > 0 ? (
           <div className={`screen-grid count-${Math.min(6, visibleStreams.length)}`}>

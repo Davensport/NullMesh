@@ -51,6 +51,9 @@ export type ClientToServerSignal =
     }
   | {
       type: 'leave';
+    }
+  | {
+      type: 'ping';
     };
 
 export type ServerToClientSignal =
@@ -59,6 +62,9 @@ export type ServerToClientSignal =
       peerId: string;
       peers: string[];
       maxPeers: number;
+    }
+  | {
+      type: 'pong';
     }
   | {
       type: 'peer-joined';

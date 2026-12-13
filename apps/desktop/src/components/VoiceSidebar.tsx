@@ -20,6 +20,7 @@ import {
   SkipForward,
   Square,
   Download,
+  RefreshCw,
 } from 'lucide-react';
 import { formatDurationSec } from '@nullmesh/core';
 import type { MeshUiState } from '../webrtc/peerMesh.js';
@@ -49,6 +50,7 @@ interface VoiceSidebarProps {
   musicBotDepsNotice?: MusicBotDepsNotice | null;
   onLeave: () => void;
   onPanicWipe: () => void;
+  onReconnect?: () => void;
 }
 
 export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
@@ -69,6 +71,7 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
   musicBotDepsNotice,
   onLeave,
   onPanicWipe,
+  onReconnect,
 }) => {
   const [copied, setCopied] = useState(false);
 
@@ -86,6 +89,7 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
     !state.localScreenSharing && state.activeScreenSlots.length >= state.maxScreenSlots;
 
   const totalPeers = 1 + state.peers.length;
+  const isReconnecting = state.signalingState === 'reconnecting';
 
   return (
     <aside className="sidebar">
@@ -97,8 +101,8 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
                 width: 9,
                 height: 9,
                 borderRadius: '50%',
-                background: 'var(--green)',
-                boxShadow: '0 0 8px var(--green)',
+                background: isReconnecting ? '#f0b232' : 'var(--green)',
+                boxShadow: `0 0 8px ${isReconnecting ? '#f0b232' : 'var(--green)'}`,
               }}
             />
             Voice Stage
@@ -106,8 +110,8 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
               v{__NULLMESH_VERSION__}
             </span>
           </div>
-          <span className="pill pill-green">
-            {totalPeers} / {state.maxPeers} Peers
+          <span className={`pill ${isReconnecting ? 'pill-amber' : 'pill-green'}`}>
+            {isReconnecting ? 'Reconnecting' : `${totalPeers} / ${state.maxPeers} Peers`}
           </span>
         </div>
 
@@ -125,6 +129,37 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
             {copied ? 'Copied!' : 'Copy Invite'}
           </button>
         </div>
+
+        {isReconnecting && (
+          <div
+            style={{
+              marginTop: 8,
+              padding: '7px 9px',
+              borderRadius: 8,
+              background: 'rgba(240, 178, 50, 0.14)',
+              border: '1px solid rgba(240, 178, 50, 0.45)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              fontSize: 11.5,
+              color: '#f6c967',
+            }}
+          >
+            <span>Reconnecting (#{Math.max(1, state.reconnectAttempt)})…</span>
+            {onReconnect && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ padding: '3px 8px', fontSize: 11, whiteSpace: 'nowrap' }}
+                onClick={onReconnect}
+              >
+                <RefreshCw size={11} />
+                Retry Now
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="roster-section">

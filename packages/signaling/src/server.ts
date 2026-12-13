@@ -137,6 +137,12 @@ export async function createSignalingServer(
       return;
     }
 
+    if (parsed.type === 'ping') {
+      state.alive = true;
+      sendJson(ws, { type: 'pong' });
+      return;
+    }
+
     if (parsed.type === 'join') {
       if (state.roomToken !== null) {
         sendJson(ws, { type: 'error', code: 'ALREADY_JOINED', message: 'Already in room' });
@@ -158,14 +164,19 @@ export async function createSignalingServer(
         rooms.set(parsed.roomToken, room);
       }
 
-      if (room.has(parsed.peerId)) {
-        sendJson(ws, {
-          type: 'error',
-          code: 'DUPLICATE_PEER',
-          message: 'Peer ID already active in room',
-        });
-        ws.close(1008, 'DUPLICATE_PEER');
-        return;
+      const existingWs = room.get(parsed.peerId);
+      if (existingWs) {
+        detachClient(existingWs);
+        try {
+          existingWs.terminate();
+        } catch {
+          // ignore
+        }
+        room = rooms.get(parsed.roomToken);
+        if (!room) {
+          room = new Map<string, WebSocket>();
+          rooms.set(parsed.roomToken, room);
+        }
       }
 
       if (room.size >= maxPeersPerRoom) {

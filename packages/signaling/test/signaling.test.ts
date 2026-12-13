@@ -97,4 +97,59 @@ describe('Stateless RAM-only Signaling Server', () => {
     expect(server.getMetrics()).toEqual({ activeRooms: 0, activePeers: 0 });
     invite.secret.zeroize();
   });
+
+  it('responds to keepalive ping with pong and replaces stale sockets on same-peer reconnect', async () => {
+    server = await createSignalingServer({ host: '127.0.0.1', port: 0, maxPeersPerRoom: 6 });
+    const invite = await generateRoomInvite();
+
+    const p1 = await connectAndJoin(server.url, invite.rendezvousToken, 'peer-1');
+    const p2Old = await connectAndJoin(server.url, invite.rendezvousToken, 'peer-2');
+    expect(p2Old.firstMessage).toEqual({
+      type: 'joined',
+      peerId: 'peer-2',
+      peers: ['peer-1'],
+      maxPeers: 6,
+    });
+
+    // Verify application-level ping/pong keepalive
+    const pongPromise = new Promise<ServerToClientSignal>((resolve) => {
+      p1.ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as ServerToClientSignal;
+        if (msg.type === 'pong') resolve(msg);
+      });
+    });
+    p1.ws.send(JSON.stringify({ type: 'ping' }));
+    expect(await pongPromise).toEqual({ type: 'pong' });
+
+    // Track peer-left + peer-joined on p1 when peer-2 reconnects before old socket closes
+    const p1Events: string[] = [];
+    p1.ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8')) as ServerToClientSignal;
+      if (msg.type === 'peer-left' || msg.type === 'peer-joined') {
+        p1Events.push(`${msg.type}:${msg.peerId}`);
+      }
+    });
+    const oldClosed = new Promise<void>((resolve) => {
+      p2Old.ws.once('close', () => resolve());
+    });
+
+    const p2New = await connectAndJoin(server.url, invite.rendezvousToken, 'peer-2');
+    expect(p2New.firstMessage).toEqual({
+      type: 'joined',
+      peerId: 'peer-2',
+      peers: ['peer-1'],
+      maxPeers: 6,
+    });
+
+    await oldClosed;
+    for (let i = 0; i < 10 && p1Events.length < 2; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(p1Events).toEqual(['peer-left:peer-2', 'peer-joined:peer-2']);
+    expect(server.getMetrics()).toEqual({ activeRooms: 1, activePeers: 2 });
+
+    p1.ws.close();
+    p2New.ws.close();
+    invite.secret.zeroize();
+  });
 });
