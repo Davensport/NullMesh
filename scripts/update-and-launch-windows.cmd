@@ -46,17 +46,23 @@ if exist "%ROOT_DIR%\.git" (
 where npm.cmd >nul 2>&1
 if errorlevel 1 goto :fail_node
 
-if not exist "%ROOT_DIR%\node_modules\electron\dist\electron.exe" (
+if not exist "%ROOT_DIR%\node_modules\electron\package.json" (
   echo [NullMesh] Installing dependencies ^(first launch takes ~1 minute^)...
   call npm.cmd install
   if errorlevel 1 goto :fail_install
-  if not exist "%ROOT_DIR%\node_modules\electron\dist\electron.exe" (
-    echo [NullMesh] Completing Electron binary install...
-    node "%ROOT_DIR%\node_modules\electron\install.js"
-    if errorlevel 1 goto :fail_install
-  )
   set "NEED_BUILD=1"
 )
+
+if not exist "%ROOT_DIR%\node_modules\electron\path.txt" goto :repair_electron
+if not exist "%ROOT_DIR%\node_modules\electron\dist\electron.exe" goto :repair_electron
+goto :electron_ok
+
+:repair_electron
+echo [NullMesh] Downloading Electron runtime binary...
+node "%ROOT_DIR%\scripts\ensure-electron-binary.mjs"
+if errorlevel 1 goto :fail_install
+
+:electron_ok
 
 if "!NEED_BUILD!"=="1" (
   echo [NullMesh] Building NullMesh...

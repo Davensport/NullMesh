@@ -34,6 +34,11 @@ if [[ ! -d "${ROOT_DIR}/node_modules" ]]; then
   NEED_BUILD=1
 fi
 
+if [[ ! -f "${ROOT_DIR}/node_modules/electron/path.txt" || ! -f "${ROOT_DIR}/node_modules/electron/dist/electron" ]]; then
+  echo "[NullMesh] Downloading Electron runtime binary..."
+  node "${ROOT_DIR}/scripts/ensure-electron-binary.mjs"
+fi
+
 if [[ "${NEED_BUILD}" -eq 1 ]]; then
   npm run build
 fi
