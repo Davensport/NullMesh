@@ -469,6 +469,12 @@ export class NullMeshClient {
             this.sframeStats.decOk += ev.data.decDelta ?? 0;
             return;
           }
+          if (ev.data?.type === 'sframe-attached') {
+            this.diagLog.log('sframe', `Worker rtctransform attached (${ev.data.mode}/${ev.data.kind})`, {
+              peerId: ev.data.peerId,
+            });
+            return;
+          }
           if (ev.data?.type === 'sframe-error') {
             if (ev.data.mode === 'encrypt') {
               this.sframeStats.encErr++;
@@ -1058,6 +1064,8 @@ export class NullMeshClient {
     if (micTrack && micStream) {
       ctx.audioSender = pc.addTrack(micTrack, micStream);
       this.attachSFrameTransform(ctx.audioSender, 'encrypt', 'audio', remotePeerId);
+      // Attach receiver decrypt BEFORE SDP negotiation (required on Chromium 131+ RTCRtpScriptTransform)
+      this.attachTransceiverReceiverDecrypt(pc, ctx.audioSender, 'audio', remotePeerId);
     }
 
     // Attach camera if active
@@ -1341,6 +1349,18 @@ export class NullMeshClient {
     }
   }
 
+  private attachTransceiverReceiverDecrypt(
+    pc: RTCPeerConnection,
+    sender: RTCRtpSender,
+    kind: 'audio' | 'video',
+    remotePeerId: string
+  ): void {
+    const transceiver = pc.getTransceivers().find((t) => t.sender === sender);
+    if (transceiver?.receiver) {
+      this.attachSFrameTransform(transceiver.receiver, 'decrypt', kind, remotePeerId);
+    }
+  }
+
   private attachSFrameTransform(
     transceiverEndpoint: RTCRtpSender | RTCRtpReceiver,
     mode: 'encrypt' | 'decrypt',
@@ -1360,19 +1380,32 @@ export class NullMeshClient {
           peerId: remotePeerId,
           localPeerId: this.localPeerId,
         });
+        this.diagLog.log('sframe', `Attached RTCRtpScriptTransform (${mode}/${kind})`, {
+          peerId: remotePeerId,
+        });
         return;
-      } catch {
+      } catch (err) {
+        this.transformedEndpoints.delete(transceiverEndpoint);
+        this.diagLog.log('error', `RTCRtpScriptTransform attach failed (${mode}/${kind})`, {
+          peerId: remotePeerId,
+          message: err instanceof Error ? err.message : String(err),
+        });
         // Fallback to createEncodedStreams below if available
       }
     }
 
     const engine = this.localSframeEngine;
     if (!engine || typeof transceiverEndpoint.createEncodedStreams !== 'function') {
+      this.transformedEndpoints.delete(transceiverEndpoint);
       return;
     }
 
     try {
       const { readable, writable } = transceiverEndpoint.createEncodedStreams();
+      this.transformedEndpoints.add(transceiverEndpoint);
+      this.diagLog.log('sframe', `Attached createEncodedStreams (${mode}/${kind})`, {
+        peerId: remotePeerId,
+      });
       const headerLen = 0;
       const scopedSenderId =
         mode === 'encrypt' ? `${this.localPeerId}:${kind}` : `${remotePeerId}:${kind}`;
@@ -1731,10 +1764,15 @@ export class NullMeshClient {
           if (stream) {
             ctx.audioSender = ctx.pc.addTrack(track, stream);
             this.attachSFrameTransform(ctx.audioSender, 'encrypt', 'audio', ctx.peerId);
+            this.attachTransceiverReceiverDecrypt(ctx.pc, ctx.audioSender, 'audio', ctx.peerId);
           }
         }
       }
     }
+    this.diagLog.log('audio', 'Updated audio config', {
+      patch,
+      diagnostics: this.audio.getDiagnostics(),
+    });
     this.emit();
   }
 
@@ -2031,7 +2069,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.6',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.7',
       connected: this.connected,
       localPeerId: this.localPeerId,
       displayName: this.displayName,

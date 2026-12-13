@@ -27,20 +27,22 @@ interface TransformOptions {
 }
 
 const engine = new SFrameCryptoEngine();
+let keyQueue: Promise<void> = Promise.resolve();
 
 self.addEventListener('message', (event: MessageEvent<SFrameWorkerCommand>) => {
   const msg = event.data;
   if (!msg) return;
 
   if (msg.type === 'set-key') {
-    if (msg.makeActive === false && engine.hasEpoch(msg.epoch)) {
-      msg.keyBytes.fill(0);
-      msg.baseSalt.fill(0);
-      return;
-    }
-    void engine
-      .setEpochKey(msg.epoch, msg.keyBytes, msg.baseSalt, msg.makeActive ?? true)
-      .then(() => {
+    keyQueue = keyQueue
+      .then(async () => {
+        if (msg.makeActive === false && engine.hasEpoch(msg.epoch)) {
+          return;
+        }
+        await engine.setEpochKey(msg.epoch, msg.keyBytes, msg.baseSalt, msg.makeActive ?? true);
+      })
+      .catch(() => {})
+      .finally(() => {
         msg.keyBytes.fill(0);
         msg.baseSalt.fill(0);
       });
@@ -48,9 +50,12 @@ self.addEventListener('message', (event: MessageEvent<SFrameWorkerCommand>) => {
   }
 
   if (msg.type === 'rotate-key') {
-    void engine
-      .rotateEpoch(msg.epoch, msg.keyBytes, msg.baseSalt, true)
-      .then(() => {
+    keyQueue = keyQueue
+      .then(async () => {
+        await engine.rotateEpoch(msg.epoch, msg.keyBytes, msg.baseSalt, true);
+      })
+      .catch(() => {})
+      .finally(() => {
         msg.keyBytes.fill(0);
         msg.baseSalt.fill(0);
       });
@@ -58,14 +63,16 @@ self.addEventListener('message', (event: MessageEvent<SFrameWorkerCommand>) => {
   }
 
   if (msg.type === 'wipe') {
-    engine.destroy();
+    keyQueue = keyQueue
+      .then(() => {
+        engine.destroy();
+      })
+      .catch(() => {});
   }
 });
 
 // Handle RTCRtpScriptTransform events from Chromium's WebRTC media worker
-(self as unknown as { onrtctransform?: (ev: unknown) => void }).onrtctransform = (
-  event: unknown
-) => {
+const handleRtcTransform = (event: unknown) => {
   const ev = event as {
     transformer: {
       readable: ReadableStream<{ data: ArrayBuffer }>;
@@ -82,6 +89,13 @@ self.addEventListener('message', (event: MessageEvent<SFrameWorkerCommand>) => {
   let reportedErrCount = 0;
   let encDelta = 0;
   let decDelta = 0;
+
+  self.postMessage({
+    type: 'sframe-attached',
+    mode: options.mode,
+    kind: options.kind,
+    peerId: options.peerId,
+  });
 
   const flushCounts = () => {
     if (encDelta + decDelta >= 50) {
@@ -100,6 +114,9 @@ self.addEventListener('message', (event: MessageEvent<SFrameWorkerCommand>) => {
       }
 
       if (options.mode === 'encrypt') {
+        if (!engine.hasEpoch(engine.currentEpoch)) {
+          await keyQueue;
+        }
         if (!engine.hasEpoch(engine.currentEpoch)) {
           // Drop unencrypted frame until epoch key is installed (strict E2EE)
           return;
@@ -125,6 +142,9 @@ self.addEventListener('message', (event: MessageEvent<SFrameWorkerCommand>) => {
           }
         }
       } else {
+        if (!engine.hasEpoch(engine.currentEpoch)) {
+          await keyQueue;
+        }
         try {
           const { frame: plain } = await engine.decryptFrame(bytes, scopedSenderId, headerLen);
           const outBuf = new ArrayBuffer(plain.byteLength);
@@ -154,3 +174,5 @@ self.addEventListener('message', (event: MessageEvent<SFrameWorkerCommand>) => {
     // Stream closed on track teardown
   });
 };
+
+self.addEventListener('rtctransform', handleRtcTransform as EventListener);
