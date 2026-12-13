@@ -19,6 +19,8 @@ interface MediaSettingsModalProps {
   audioConfig: AudioPipelineConfig;
   micTestEnabled: boolean;
   pttAccelerator: string;
+  rememberSettings?: boolean;
+  onToggleRememberSettings?: (enabled: boolean) => Promise<void> | void;
   onClose: () => void;
   onUpdateAudioConfig: (patch: Partial<AudioPipelineConfig>) => Promise<void>;
   onToggleMicTest: (enabled: boolean) => void;
@@ -50,6 +52,8 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
   audioConfig,
   micTestEnabled,
   pttAccelerator,
+  rememberSettings = false,
+  onToggleRememberSettings,
   onClose,
   onUpdateAudioConfig,
   onToggleMicTest,
@@ -590,9 +594,54 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
               </div>
             </div>
 
+            {onToggleRememberSettings && (
+              <label
+                style={{
+                  gridColumn: '1 / -1',
+                  marginTop: 6,
+                  padding: '9px 11px',
+                  borderRadius: 8,
+                  background: rememberSettings
+                    ? 'rgba(245, 158, 11, 0.08)'
+                    : 'rgba(15, 23, 42, 0.55)',
+                  border: rememberSettings
+                    ? '1px solid rgba(245, 158, 11, 0.35)'
+                    : '1px solid var(--border)',
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: 9,
+                  cursor: 'pointer',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={rememberSettings}
+                  onChange={(e) => void onToggleRememberSettings(e.target.checked)}
+                  style={{ marginTop: 2 }}
+                />
+                <div>
+                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                    Remember local device &amp; media settings on this PC (opt-in)
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 11,
+                      color: 'var(--text-muted)',
+                      marginTop: 2,
+                      lineHeight: 1.35,
+                    }}
+                  >
+                    Saves display name, mic/headset &amp; codec/audio prefs locally — never rooms,
+                    peers, or chat. Uncheck to scrub.
+                  </div>
+                </div>
+              </label>
+            )}
+
             {onExportDebugLog && (
               <div
                 style={{
+                  gridColumn: '1 / -1',
                   marginTop: 12,
                   paddingTop: 10,
                   borderTop: '1px solid var(--border)',

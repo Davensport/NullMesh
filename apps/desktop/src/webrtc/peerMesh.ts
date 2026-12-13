@@ -105,6 +105,11 @@ export interface JoinRoomConfig {
   uplinkCapKbps?: number;
   inputDeviceId?: string;
   outputDeviceId?: string;
+  noiseSuppression?: boolean;
+  echoCancellation?: boolean;
+  autoGainControl?: boolean;
+  transmissionMode?: 'vad' | 'ptt';
+  vadThresholdDb?: number;
 }
 
 interface PeerConnectionContext {
@@ -378,13 +383,19 @@ export class NullMeshClient {
       // Start local microphone pipeline gracefully (allow listen-only if no mic is attached)
       let micNotice: string | null = null;
       try {
+        const currentAudioCfg = this.audio.getConfig();
         await this.audio.startMicrophone({
           profileId: this.audioProfileId,
           inputDeviceId: config.inputDeviceId,
           outputDeviceId: config.outputDeviceId,
-          noiseSuppression: AUDIO_PROFILES[this.audioProfileId].defaultNoiseSuppression,
-          echoCancellation: AUDIO_PROFILES[this.audioProfileId].defaultEchoCancellation,
-          autoGainControl: AUDIO_PROFILES[this.audioProfileId].defaultAutoGainControl,
+          noiseSuppression:
+            config.noiseSuppression ?? AUDIO_PROFILES[this.audioProfileId].defaultNoiseSuppression,
+          echoCancellation:
+            config.echoCancellation ?? AUDIO_PROFILES[this.audioProfileId].defaultEchoCancellation,
+          autoGainControl:
+            config.autoGainControl ?? AUDIO_PROFILES[this.audioProfileId].defaultAutoGainControl,
+          transmissionMode: config.transmissionMode ?? currentAudioCfg.transmissionMode,
+          vadThresholdDb: config.vadThresholdDb ?? currentAudioCfg.vadThresholdDb,
         });
         this.diagLog.log('audio', 'Local microphone initialized', this.audio.getDiagnostics());
       } catch (micErr) {
@@ -2345,7 +2356,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.15',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.16',
       connected: this.connected,
       localPeerId: this.localPeerId,
       displayName: this.displayName,

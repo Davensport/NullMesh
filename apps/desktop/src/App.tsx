@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PlatformCaptureInfo } from '@nullmesh/core';
+import type { LocalPreferences } from '../electron/localPreferences.js';
 import { NullMeshClient, type MeshUiState } from './webrtc/peerMesh.js';
 import type { AudioPipelineConfig } from './webrtc/audioPipeline.js';
 import { RoomGate } from './components/RoomGate.js';
@@ -29,6 +30,133 @@ export const App: React.FC = () => {
   const [initialOutputDeviceId, setInitialOutputDeviceId] = useState(
     () => audioConfig.outputDeviceId ?? ''
   );
+  const [rememberSettings, setRememberSettings] = useState(false);
+  const [savedPrefs, setSavedPrefs] = useState<LocalPreferences>({});
+  const rememberRef = useRef(false);
+  const savedPrefsRef = useRef<LocalPreferences>({});
+
+  const persistPrefsIfEnabled = useCallback(
+    (patch: LocalPreferences, forceEnabled?: boolean) => {
+      const merged: LocalPreferences = { ...savedPrefsRef.current, ...patch };
+      savedPrefsRef.current = merged;
+      setSavedPrefs(merged);
+      if ((forceEnabled ?? rememberRef.current) && window.nullmeshAPI?.isElectron) {
+        void window.nullmeshAPI.saveLocalPrefs(merged);
+      }
+    },
+    []
+  );
+
+  const resolveDeviceLabels = useCallback(
+    async (inputId?: string, outputId?: string) => {
+      const labels: { inputDeviceLabel?: string; outputDeviceLabel?: string } = {};
+      if (inputId === '' && inputId !== undefined) labels.inputDeviceLabel = '';
+      if (outputId === '' && outputId !== undefined) labels.outputDeviceLabel = '';
+      if ((!inputId && !outputId) || !navigator.mediaDevices?.enumerateDevices) {
+        return labels;
+      }
+      try {
+        const list = await navigator.mediaDevices.enumerateDevices();
+        if (inputId) {
+          const match = list.find((d) => d.kind === 'audioinput' && d.deviceId === inputId);
+          if (match?.label) labels.inputDeviceLabel = match.label;
+        }
+        if (outputId) {
+          const match = list.find((d) => d.kind === 'audiooutput' && d.deviceId === outputId);
+          if (match?.label) labels.outputDeviceLabel = match.label;
+        }
+      } catch {
+        // Ignore device enumeration errors
+      }
+      return labels;
+    },
+    []
+  );
+
+  const handleToggleRememberSettings = useCallback(
+    async (enabled: boolean, currentSnapshot?: LocalPreferences) => {
+      rememberRef.current = enabled;
+      setRememberSettings(enabled);
+      if (!window.nullmeshAPI?.isElectron) return;
+      if (enabled) {
+        const snap = client.getSnapshot();
+        const cfg = client.audio.getConfig();
+        const labels = await resolveDeviceLabels(cfg.inputDeviceId, cfg.outputDeviceId);
+        const merged: LocalPreferences = {
+          ...savedPrefsRef.current,
+          preferredCodec: snap.preferredCodec,
+          screenPresetId: snap.screenPresetId,
+          audioProfileId: cfg.profileId,
+          uplinkCapKbps: snap.bandwidthSummary.uplinkCapKbps,
+          maxScreenSlots: snap.maxScreenSlots,
+          transmissionMode: cfg.transmissionMode,
+          vadThresholdDb: cfg.vadThresholdDb,
+          noiseSuppression: cfg.noiseSuppression,
+          echoCancellation: cfg.echoCancellation,
+          autoGainControl: cfg.autoGainControl,
+          pttAccelerator,
+          inputDeviceId: cfg.inputDeviceId ?? '',
+          outputDeviceId: cfg.outputDeviceId ?? '',
+          ...labels,
+          ...(snap.connected && snap.displayName ? { displayName: snap.displayName } : {}),
+          ...currentSnapshot,
+        };
+        savedPrefsRef.current = merged;
+        setSavedPrefs(merged);
+        await window.nullmeshAPI.saveLocalPrefs(merged);
+      } else {
+        await window.nullmeshAPI.clearLocalPrefs();
+      }
+    },
+    [client, pttAccelerator, resolveDeviceLabels]
+  );
+
+  useEffect(() => {
+    if (!window.nullmeshAPI?.isElectron) return;
+    void window.nullmeshAPI.loadLocalPrefs().then((res) => {
+      if (!res.enabled) return;
+      rememberRef.current = true;
+      setRememberSettings(true);
+      savedPrefsRef.current = res.prefs;
+      setSavedPrefs(res.prefs);
+
+      const audioPatch: Partial<AudioPipelineConfig> = {};
+      if (res.prefs.audioProfileId) audioPatch.profileId = res.prefs.audioProfileId;
+      if (res.prefs.inputDeviceId !== undefined) {
+        audioPatch.inputDeviceId = res.prefs.inputDeviceId;
+        setInitialInputDeviceId(res.prefs.inputDeviceId);
+      }
+      if (res.prefs.outputDeviceId !== undefined) {
+        audioPatch.outputDeviceId = res.prefs.outputDeviceId;
+        setInitialOutputDeviceId(res.prefs.outputDeviceId);
+      }
+      if (res.prefs.noiseSuppression !== undefined) {
+        audioPatch.noiseSuppression = res.prefs.noiseSuppression;
+      }
+      if (res.prefs.echoCancellation !== undefined) {
+        audioPatch.echoCancellation = res.prefs.echoCancellation;
+      }
+      if (res.prefs.autoGainControl !== undefined) {
+        audioPatch.autoGainControl = res.prefs.autoGainControl;
+      }
+      if (res.prefs.transmissionMode) audioPatch.transmissionMode = res.prefs.transmissionMode;
+      if (res.prefs.vadThresholdDb !== undefined) {
+        audioPatch.vadThresholdDb = res.prefs.vadThresholdDb;
+      }
+
+      if (Object.keys(audioPatch).length > 0) {
+        void client.audio.updateConfig(audioPatch).then(() => {
+          setAudioConfig(client.audio.getConfig());
+        });
+      }
+      if (res.prefs.pttAccelerator !== undefined) {
+        setPttAccelerator(res.prefs.pttAccelerator);
+        if (res.prefs.pttAccelerator) {
+          void window.nullmeshAPI?.setPttHotkey(res.prefs.pttAccelerator);
+        }
+      }
+    });
+  }, [client]);
 
   useEffect(() => {
     if (!state.connected || !modalState.open) {
@@ -100,6 +228,22 @@ export const App: React.FC = () => {
     setAudioConfig(updated);
     if (patch.inputDeviceId !== undefined) setInitialInputDeviceId(patch.inputDeviceId);
     if (patch.outputDeviceId !== undefined) setInitialOutputDeviceId(patch.outputDeviceId);
+
+    const labels = await resolveDeviceLabels(
+      patch.inputDeviceId !== undefined ? patch.inputDeviceId : undefined,
+      patch.outputDeviceId !== undefined ? patch.outputDeviceId : undefined
+    );
+    persistPrefsIfEnabled({
+      audioProfileId: updated.profileId,
+      inputDeviceId: updated.inputDeviceId ?? '',
+      outputDeviceId: updated.outputDeviceId ?? '',
+      ...labels,
+      noiseSuppression: updated.noiseSuppression,
+      echoCancellation: updated.echoCancellation,
+      autoGainControl: updated.autoGainControl,
+      transmissionMode: updated.transmissionMode,
+      vadThresholdDb: updated.vadThresholdDb,
+    });
   };
 
   const handleBindPttHotkey = async (accel: string) => {
@@ -107,6 +251,7 @@ export const App: React.FC = () => {
     if (window.nullmeshAPI?.isElectron) {
       await window.nullmeshAPI.setPttHotkey(accel || null);
     }
+    persistPrefsIfEnabled({ pttAccelerator: accel });
   };
 
   const handleOneOffExport = async (format: 'txt' | 'json') => {
@@ -150,11 +295,28 @@ export const App: React.FC = () => {
         error={state.error}
         initialInputDeviceId={initialInputDeviceId}
         initialOutputDeviceId={initialOutputDeviceId}
+        rememberSettings={rememberSettings}
+        savedPrefs={savedPrefs}
+        onToggleRememberSettings={handleToggleRememberSettings}
+        onUpdateSavedPrefs={(patch) => persistPrefsIfEnabled(patch)}
         onExportDebugLog={handleExportDebugLog}
-        onJoinOrCreate={(cfg) => {
+        onJoinOrCreate={async (cfg) => {
           if (cfg.inputDeviceId !== undefined) setInitialInputDeviceId(cfg.inputDeviceId);
           if (cfg.outputDeviceId !== undefined) setInitialOutputDeviceId(cfg.outputDeviceId);
-          return client.createOrJoinRoom(cfg);
+          const labels = await resolveDeviceLabels(cfg.inputDeviceId ?? '', cfg.outputDeviceId ?? '');
+          persistPrefsIfEnabled({
+            displayName: cfg.displayName,
+            inputDeviceId: cfg.inputDeviceId ?? '',
+            outputDeviceId: cfg.outputDeviceId ?? '',
+            ...labels,
+            preferredCodec: cfg.preferredCodec,
+            screenPresetId: cfg.screenPresetId,
+            audioProfileId: cfg.audioProfileId,
+            uplinkCapKbps: cfg.uplinkCapKbps,
+            maxScreenSlots: cfg.maxScreenSlots,
+          });
+          await client.createOrJoinRoom(cfg);
+          setAudioConfig(client.audio.getConfig());
         }}
       />
     );
@@ -226,7 +388,12 @@ export const App: React.FC = () => {
           client.audio.setMicTestEnabled(enabled);
           setMicTestEnabled(enabled);
         }}
-        onUpdateMediaPrefs={(opts) => client.updateMediaPreferences(opts)}
+        rememberSettings={rememberSettings}
+        onToggleRememberSettings={(enabled) => void handleToggleRememberSettings(enabled)}
+        onUpdateMediaPrefs={async (opts) => {
+          await client.updateMediaPreferences(opts);
+          persistPrefsIfEnabled(opts);
+        }}
         onUpdatePttHotkey={handleBindPttHotkey}
         onExportDebugLog={handleExportDebugLog}
         onStartShareWithSource={async (opts) => {

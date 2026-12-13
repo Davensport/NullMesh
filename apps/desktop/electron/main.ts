@@ -29,6 +29,12 @@ import {
   type LoopbackStartOptions,
 } from './nativeAudioLoopback.js';
 import { PublicTunnelManager } from './publicTunnel.js';
+import {
+  loadLocalPreferences,
+  saveLocalPreferences,
+  scrubAndDeleteLocalPreferences,
+  type LocalPreferences,
+} from './localPreferences.js';
 
 // 1. Configure zero-trace ephemeral paths & Chromium switches BEFORE app.whenReady()
 const runtimeDir = createEphemeralRuntimeDir(process.platform, process.env);
@@ -253,6 +259,18 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('nullmesh:stop-public-tunnel', () => {
     publicTunnel.stop();
+  });
+
+  ipcMain.handle('nullmesh:load-local-prefs', () => {
+    return loadLocalPreferences();
+  });
+
+  ipcMain.handle('nullmesh:save-local-prefs', (_event, prefs: LocalPreferences) => {
+    return saveLocalPreferences(prefs);
+  });
+
+  ipcMain.handle('nullmesh:clear-local-prefs', () => {
+    return scrubAndDeleteLocalPreferences();
   });
 
   ipcMain.handle(

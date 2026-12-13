@@ -22,6 +22,7 @@ import type {
   VideoPresetId,
 } from '@nullmesh/core';
 import type { JoinRoomConfig } from '../webrtc/peerMesh.js';
+import type { LocalPreferences } from '../../electron/localPreferences.js';
 
 interface RoomGateProps {
   platformInfo: PlatformCaptureInfo | null;
@@ -29,6 +30,10 @@ interface RoomGateProps {
   error: string | null;
   initialInputDeviceId?: string;
   initialOutputDeviceId?: string;
+  rememberSettings?: boolean;
+  savedPrefs?: LocalPreferences;
+  onToggleRememberSettings?: (enabled: boolean, currentPrefs: LocalPreferences) => Promise<void> | void;
+  onUpdateSavedPrefs?: (patch: LocalPreferences) => void;
   onExportDebugLog?: () => void;
   onJoinOrCreate: (config: JoinRoomConfig) => Promise<void>;
 }
@@ -39,6 +44,10 @@ export const RoomGate: React.FC<RoomGateProps> = ({
   error,
   initialInputDeviceId = '',
   initialOutputDeviceId = '',
+  rememberSettings = false,
+  savedPrefs,
+  onToggleRememberSettings,
+  onUpdateSavedPrefs,
   onExportDebugLog,
   onJoinOrCreate,
 }) => {
@@ -208,6 +217,95 @@ export const RoomGate: React.FC<RoomGateProps> = ({
   const [screenPresetId, setScreenPresetId] = useState<VideoPresetId>('1440p60-high');
   const [audioProfileId, setAudioProfileId] = useState<AudioProfileId>('voice-clean');
   const [uplinkCapKbps, setUplinkCapKbps] = useState(25000);
+  const hydratedPrefsRef = useRef(false);
+  const savedPrefsRef = useRef<LocalPreferences | undefined>(savedPrefs);
+  savedPrefsRef.current = savedPrefs;
+
+  useEffect(() => {
+    if (!rememberSettings || !savedPrefs || hydratedPrefsRef.current) return;
+    hydratedPrefsRef.current = true;
+    if (savedPrefs.displayName !== undefined) setDisplayName(savedPrefs.displayName);
+    if (savedPrefs.inputDeviceId !== undefined) setInputDeviceId(savedPrefs.inputDeviceId);
+    if (savedPrefs.outputDeviceId !== undefined) setOutputDeviceId(savedPrefs.outputDeviceId);
+    if (savedPrefs.preferredCodec) setPreferredCodec(savedPrefs.preferredCodec);
+    if (savedPrefs.screenPresetId) setScreenPresetId(savedPrefs.screenPresetId);
+    if (savedPrefs.audioProfileId) setAudioProfileId(savedPrefs.audioProfileId);
+    if (savedPrefs.maxScreenSlots !== undefined) setMaxScreenSlots(savedPrefs.maxScreenSlots);
+    if (savedPrefs.uplinkCapKbps !== undefined) setUplinkCapKbps(savedPrefs.uplinkCapKbps);
+  }, [rememberSettings, savedPrefs]);
+
+  useEffect(() => {
+    const inputs = audioDevices.inputs.filter(
+      (d) => d.deviceId !== 'default' && d.deviceId !== 'communications'
+    );
+    const outputs = audioDevices.outputs.filter(
+      (d) => d.deviceId !== 'default' && d.deviceId !== 'communications'
+    );
+    if (savedPrefs?.inputDeviceLabel) {
+      setInputDeviceId((prev) => {
+        if (prev && inputs.some((d) => d.deviceId === prev)) return prev;
+        const byLabel = inputs.find((d) => d.label === savedPrefs.inputDeviceLabel);
+        return byLabel ? byLabel.deviceId : prev;
+      });
+    }
+    if (savedPrefs?.outputDeviceLabel) {
+      setOutputDeviceId((prev) => {
+        if (prev && outputs.some((d) => d.deviceId === prev)) return prev;
+        const byLabel = outputs.find((d) => d.label === savedPrefs.outputDeviceLabel);
+        return byLabel ? byLabel.deviceId : prev;
+      });
+    }
+  }, [audioDevices, savedPrefs?.inputDeviceLabel, savedPrefs?.outputDeviceLabel]);
+
+  const buildPrefsSnapshot = useCallback(
+    (overrides?: Partial<LocalPreferences>): LocalPreferences => {
+      const nextInId = overrides?.inputDeviceId ?? inputDeviceId;
+      const nextOutId = overrides?.outputDeviceId ?? outputDeviceId;
+      const inLabel = nextInId
+        ? audioDevices.inputs.find((d) => d.deviceId === nextInId)?.label ??
+          savedPrefsRef.current?.inputDeviceLabel ??
+          ''
+        : '';
+      const outLabel = nextOutId
+        ? audioDevices.outputs.find((d) => d.deviceId === nextOutId)?.label ??
+          savedPrefsRef.current?.outputDeviceLabel ??
+          ''
+        : '';
+      return {
+        displayName,
+        inputDeviceId: nextInId,
+        inputDeviceLabel: inLabel,
+        outputDeviceId: nextOutId,
+        outputDeviceLabel: outLabel,
+        preferredCodec,
+        screenPresetId,
+        audioProfileId,
+        uplinkCapKbps,
+        maxScreenSlots,
+        ...overrides,
+      };
+    },
+    [
+      audioDevices.inputs,
+      audioDevices.outputs,
+      audioProfileId,
+      displayName,
+      inputDeviceId,
+      maxScreenSlots,
+      outputDeviceId,
+      preferredCodec,
+      screenPresetId,
+      uplinkCapKbps,
+    ]
+  );
+
+  const notifySavedPrefs = useCallback(
+    (overrides?: Partial<LocalPreferences>) => {
+      if (!rememberSettings || !onUpdateSavedPrefs) return;
+      onUpdateSavedPrefs(buildPrefsSnapshot(overrides));
+    },
+    [buildPrefsSnapshot, onUpdateSavedPrefs, rememberSettings]
+  );
 
   const buildIceServers = (): RTCIceServer[] => {
     const servers: RTCIceServer[] = [];
@@ -243,6 +341,11 @@ export const RoomGate: React.FC<RoomGateProps> = ({
       uplinkCapKbps,
       inputDeviceId: inputDeviceId || undefined,
       outputDeviceId: outputDeviceId || undefined,
+      noiseSuppression: savedPrefs?.noiseSuppression,
+      echoCancellation: savedPrefs?.echoCancellation,
+      autoGainControl: savedPrefs?.autoGainControl,
+      transmissionMode: savedPrefs?.transmissionMode,
+      vadThresholdDb: savedPrefs?.vadThresholdDb,
     });
   };
 
@@ -293,7 +396,11 @@ export const RoomGate: React.FC<RoomGateProps> = ({
             <input
               className="text-input"
               value={displayName}
-              onChange={(e) => setDisplayName(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setDisplayName(next);
+                notifySavedPrefs({ displayName: next });
+              }}
               placeholder="Enter your display name (RAM-only)"
               autoFocus
               maxLength={32}
@@ -309,6 +416,7 @@ export const RoomGate: React.FC<RoomGateProps> = ({
                 onChange={(e) => {
                   const next = e.target.value;
                   setInputDeviceId(next);
+                  notifySavedPrefs({ inputDeviceId: next });
                   if (micTesting) void startMicTest(next, outputDeviceId);
                 }}
               >
@@ -330,6 +438,7 @@ export const RoomGate: React.FC<RoomGateProps> = ({
                 onChange={(e) => {
                   const next = e.target.value;
                   setOutputDeviceId(next);
+                  notifySavedPrefs({ outputDeviceId: next });
                   if (micTesting) void startMicTest(inputDeviceId, next);
                 }}
               >
@@ -403,6 +512,42 @@ export const RoomGate: React.FC<RoomGateProps> = ({
               </div>
             </div>
           </div>
+
+          {onToggleRememberSettings && (
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: 9,
+                marginBottom: 12,
+                padding: '9px 11px',
+                borderRadius: 8,
+                background: rememberSettings ? 'rgba(245, 158, 11, 0.08)' : 'rgba(15, 23, 42, 0.55)',
+                border: rememberSettings
+                  ? '1px solid rgba(245, 158, 11, 0.35)'
+                  : '1px solid var(--border)',
+                cursor: 'pointer',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={rememberSettings}
+                onChange={(e) =>
+                  void onToggleRememberSettings(e.target.checked, buildPrefsSnapshot())
+                }
+                style={{ marginTop: 2 }}
+              />
+              <div>
+                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                  Remember local settings on this PC (opt-in)
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2, lineHeight: 1.35 }}>
+                  Only saves display name, mic/headset &amp; media prefs locally — never rooms, peers,
+                  IPs, or chat. Uncheck anytime to scrub.
+                </div>
+              </div>
+            </label>
+          )}
 
           {/* 1-Click Create Room Box */}
           <div
@@ -549,7 +694,11 @@ export const RoomGate: React.FC<RoomGateProps> = ({
                   <select
                     className="select-input"
                     value={preferredCodec}
-                    onChange={(e) => setPreferredCodec(e.target.value as VideoCodecPreference)}
+                    onChange={(e) => {
+                      const next = e.target.value as VideoCodecPreference;
+                      setPreferredCodec(next);
+                      notifySavedPrefs({ preferredCodec: next });
+                    }}
                   >
                     <option value="av1">AV1 (HW/SVT Priority)</option>
                     <option value="hevc">HEVC / H.265</option>
@@ -562,7 +711,11 @@ export const RoomGate: React.FC<RoomGateProps> = ({
                   <select
                     className="select-input"
                     value={screenPresetId}
-                    onChange={(e) => setScreenPresetId(e.target.value as VideoPresetId)}
+                    onChange={(e) => {
+                      const next = e.target.value as VideoPresetId;
+                      setScreenPresetId(next);
+                      notifySavedPrefs({ screenPresetId: next });
+                    }}
                   >
                     <option value="4k60">4K60 (28 Mbps)</option>
                     <option value="1440p60-high">1440p60 High (16 Mbps)</option>
@@ -579,7 +732,11 @@ export const RoomGate: React.FC<RoomGateProps> = ({
                   <select
                     className="select-input"
                     value={audioProfileId}
-                    onChange={(e) => setAudioProfileId(e.target.value as AudioProfileId)}
+                    onChange={(e) => {
+                      const next = e.target.value as AudioProfileId;
+                      setAudioProfileId(next);
+                      notifySavedPrefs({ audioProfileId: next });
+                    }}
                   >
                     <option value="voice-clean">Voice (96k)</option>
                     <option value="music-128">Music (128k Stereo)</option>
@@ -591,7 +748,11 @@ export const RoomGate: React.FC<RoomGateProps> = ({
                   <select
                     className="select-input"
                     value={maxScreenSlots}
-                    onChange={(e) => setMaxScreenSlots(Number(e.target.value))}
+                    onChange={(e) => {
+                      const next = Number(e.target.value);
+                      setMaxScreenSlots(next);
+                      notifySavedPrefs({ maxScreenSlots: next });
+                    }}
                   >
                     <option value={1}>1 Concurrent</option>
                     <option value={2}>2 Concurrent</option>
@@ -609,7 +770,11 @@ export const RoomGate: React.FC<RoomGateProps> = ({
                     min={2000}
                     max={150000}
                     step={1000}
-                    onChange={(e) => setUplinkCapKbps(Number(e.target.value))}
+                    onChange={(e) => {
+                      const next = Number(e.target.value);
+                      setUplinkCapKbps(next);
+                      notifySavedPrefs({ uplinkCapKbps: next });
+                    }}
                   />
                 </div>
               </div>
@@ -675,7 +840,9 @@ export const RoomGate: React.FC<RoomGateProps> = ({
 
           <div className="status-row">
             <span>Disk Persistence</span>
-            <span className="pill pill-green">DISABLED (RAM-ONLY)</span>
+            <span className={`pill ${rememberSettings ? 'pill-amber' : 'pill-green'}`}>
+              {rememberSettings ? 'LOCAL PREFS ONLY' : 'DISABLED (RAM-ONLY)'}
+            </span>
           </div>
           <div className="status-row">
             <span>DRM / HDCP / Blackout</span>

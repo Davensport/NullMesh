@@ -7,6 +7,10 @@ import type {
 } from './nativeAudioLoopback.js';
 import type { PipeWireAudioApp } from './pipewireExclusion.js';
 import type { PublicTunnelResult } from './publicTunnel.js';
+import type {
+  LocalPreferences,
+  LocalPreferencesLoadResult,
+} from './localPreferences.js';
 
 export interface EmbeddedSignalingStatus {
   running: boolean;
@@ -30,6 +34,9 @@ export interface NullMeshDesktopAPI {
   listAudioApplications(): Promise<PipeWireAudioApp[]>;
   startPublicTunnel(port?: number): Promise<PublicTunnelResult>;
   stopPublicTunnel(): Promise<void>;
+  loadLocalPrefs(): Promise<LocalPreferencesLoadResult>;
+  saveLocalPrefs(prefs: LocalPreferences): Promise<LocalPreferences>;
+  clearLocalPrefs(): Promise<{ scrubbed: boolean }>;
   readClipboardText(): Promise<string>;
   writeClipboardText(text: string): Promise<boolean>;
   onDeepLink(listener: (inviteUri: string) => void): () => void;
@@ -87,6 +94,9 @@ const api: NullMeshDesktopAPI = {
   listAudioApplications: () => ipcRenderer.invoke('nullmesh:list-audio-apps'),
   startPublicTunnel: (port) => ipcRenderer.invoke('nullmesh:start-public-tunnel', port),
   stopPublicTunnel: () => ipcRenderer.invoke('nullmesh:stop-public-tunnel'),
+  loadLocalPrefs: () => ipcRenderer.invoke('nullmesh:load-local-prefs'),
+  saveLocalPrefs: (prefs) => ipcRenderer.invoke('nullmesh:save-local-prefs', prefs),
+  clearLocalPrefs: () => ipcRenderer.invoke('nullmesh:clear-local-prefs'),
   readClipboardText: () => ipcRenderer.invoke('nullmesh:read-clipboard'),
   writeClipboardText: (text) => ipcRenderer.invoke('nullmesh:write-clipboard', text),
   onDeepLink: (listener) => {
