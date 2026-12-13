@@ -10,12 +10,13 @@ namespace NullMesh.WasapiLoopback
     {
         private const int TARGET_SAMPLE_RATE = 48000;
         private const int TARGET_CHANNELS = 2;
-        private const int CHUNK_FRAMES = 480; // 10ms @ 48 kHz
-        private const int CHUNK_BYTES = CHUNK_FRAMES * TARGET_CHANNELS * 4; // 3840 bytes
+        private const int CHUNK_FRAMES = 960; // 20ms @ 48 kHz
+        private const int CHUNK_BYTES = CHUNK_FRAMES * TARGET_CHANNELS * 4; // 7680 bytes
 
         private const int CLSCTX_ALL = 23;
         private const int AUDCLNT_SHAREMODE_SHARED = 0;
         private const uint AUDCLNT_STREAMFLAGS_LOOPBACK = 0x00020000;
+        private const uint AUDCLNT_STREAMFLAGS_EVENTCALLBACK = 0x00040000;
         private const uint AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM = 0x80000000;
         private const uint AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY = 0x08000000;
         private const int AUDCLNT_BUFFERFLAGS_SILENT = 0x2;
@@ -30,12 +31,7 @@ namespace NullMesh.WasapiLoopback
         private static readonly Guid KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = new Guid("00000003-0000-0010-8000-00aa00389b71");
 
         private static volatile bool _running = true;
-
-        [DllImport("winmm.dll", ExactSpelling = true)]
-        private static extern uint timeBeginPeriod(uint uPeriod);
-
-        [DllImport("winmm.dll", ExactSpelling = true)]
-        private static extern uint timeEndPeriod(uint uPeriod);
+        private static AutoResetEvent _captureEvent = new AutoResetEvent(false);
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
@@ -77,6 +73,7 @@ namespace NullMesh.WasapiLoopback
             {
                 e.Cancel = true;
                 _running = false;
+                try { _captureEvent.Set(); } catch { }
             };
 
             // Exit immediately if parent closes stdin pipe
@@ -92,6 +89,7 @@ namespace NullMesh.WasapiLoopback
                 {
                 }
                 _running = false;
+                try { _captureEvent.Set(); } catch { }
             });
             stdinWatcher.IsBackground = true;
             stdinWatcher.Start();
@@ -99,12 +97,14 @@ namespace NullMesh.WasapiLoopback
             IAudioClient audioClient = null;
             CaptureFormat inputFormat = new CaptureFormat();
             string activeTier = null;
+            bool useEventCallback = false;
+            IntPtr eventHandle = _captureEvent.SafeWaitHandle.DangerousGetHandle();
 
             // Tier 1a: Target-app-only Process Loopback (when sharing a specific application window)
             if (includePid != 0)
             {
                 string tier1aErr;
-                audioClient = TryInitProcessLoopback(includePid, 0, out inputFormat, out tier1aErr);
+                audioClient = TryInitProcessLoopback(includePid, 0, eventHandle, out inputFormat, out useEventCallback, out tier1aErr);
                 if (audioClient != null)
                 {
                     activeTier = "app-loopback";
@@ -115,7 +115,7 @@ namespace NullMesh.WasapiLoopback
             if (audioClient == null && excludePid != 0)
             {
                 string tier1Err;
-                audioClient = TryInitProcessLoopback(excludePid, 1, out inputFormat, out tier1Err);
+                audioClient = TryInitProcessLoopback(excludePid, 1, eventHandle, out inputFormat, out useEventCallback, out tier1Err);
                 if (audioClient != null)
                 {
                     activeTier = "process-loopback";
@@ -129,6 +129,7 @@ namespace NullMesh.WasapiLoopback
                 if (audioClient != null)
                 {
                     activeTier = "endpoint-autoconvert";
+                    useEventCallback = false;
                 }
             }
 
@@ -139,12 +140,14 @@ namespace NullMesh.WasapiLoopback
                 if (audioClient != null)
                 {
                     activeTier = "endpoint-mixformat";
+                    useEventCallback = false;
                 }
             }
 
             if (audioClient == null)
             {
                 Console.Error.WriteLine("ERROR:All WASAPI loopback tiers failed");
+                try { _captureEvent.Dispose(); } catch { }
                 return 2;
             }
 
@@ -155,6 +158,7 @@ namespace NullMesh.WasapiLoopback
             {
                 Console.Error.WriteLine("ERROR:IAudioCaptureClient failed hr=0x" + hr.ToString("X8"));
                 Marshal.ReleaseComObject(audioClient);
+                try { _captureEvent.Dispose(); } catch { }
                 return 3;
             }
 
@@ -165,40 +169,36 @@ namespace NullMesh.WasapiLoopback
                 Console.Error.WriteLine("ERROR:IAudioClient.Start failed hr=0x" + hr.ToString("X8"));
                 Marshal.ReleaseComObject(captureClient);
                 Marshal.ReleaseComObject(audioClient);
+                try { _captureEvent.Dispose(); } catch { }
                 return 4;
             }
 
             Console.Error.WriteLine("READY:" + activeTier);
             Console.Error.Flush();
 
-            timeBeginPeriod(1);
             try
             {
                 Stream stdout = Console.OpenStandardOutput();
-                StreamAudioLoop(captureClient, inputFormat, stdout);
+                StreamAudioLoop(captureClient, inputFormat, stdout, _captureEvent, useEventCallback);
             }
             finally
             {
-                timeEndPeriod(1);
                 try { audioClient.Stop(); } catch { }
                 Marshal.ReleaseComObject(captureClient);
                 Marshal.ReleaseComObject(audioClient);
+                try { _captureEvent.Dispose(); } catch { }
             }
 
             return 0;
         }
 
-        private static IAudioClient TryInitProcessLoopback(
+        private static IAudioClient ActivateProcessLoopbackClient(
             uint targetPid,
             uint loopbackMode,
-            out CaptureFormat fmt,
             out string error)
         {
-            fmt = CreateTargetFormat();
             error = null;
-
             IntPtr paramsPtr = IntPtr.Zero;
-            IntPtr wfxPtr = IntPtr.Zero;
             try
             {
                 AUDIOCLIENT_ACTIVATION_PARAMS actParams = new AUDIOCLIENT_ACTIVATION_PARAMS();
@@ -248,20 +248,7 @@ namespace NullMesh.WasapiLoopback
                     return null;
                 }
 
-                IAudioClient client = (IAudioClient)activatedObj;
-                wfxPtr = AllocTargetWaveFormatEx();
-                uint flags = AUDCLNT_STREAMFLAGS_LOOPBACK |
-                             AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
-                             AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-                int initHr = client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1000000, 0, wfxPtr, IntPtr.Zero);
-                if (initHr < 0)
-                {
-                    error = "ProcessLoopback Initialize hr=0x" + initHr.ToString("X8");
-                    Marshal.ReleaseComObject(client);
-                    return null;
-                }
-
-                return client;
+                return (IAudioClient)activatedObj;
             }
             catch (Exception ex)
             {
@@ -271,8 +258,93 @@ namespace NullMesh.WasapiLoopback
             finally
             {
                 if (paramsPtr != IntPtr.Zero) Marshal.FreeHGlobal(paramsPtr);
-                if (wfxPtr != IntPtr.Zero) Marshal.FreeHGlobal(wfxPtr);
             }
+        }
+
+        private static IAudioClient TryInitProcessLoopback(
+            uint targetPid,
+            uint loopbackMode,
+            IntPtr eventHandle,
+            out CaptureFormat fmt,
+            out bool useEventCallback,
+            out string error)
+        {
+            fmt = CreateTargetFormat();
+            useEventCallback = false;
+            error = null;
+
+            uint[] attemptFlags = new uint[]
+            {
+                // Attempt 1: Native 48 kHz event-driven without autoconvert resampler
+                AUDCLNT_STREAMFLAGS_LOOPBACK |
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                // Attempt 2: Event-driven with OS autoconvert fallback
+                AUDCLNT_STREAMFLAGS_LOOPBACK |
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                // Attempt 3: Polling fallback for older Windows builds
+                AUDCLNT_STREAMFLAGS_LOOPBACK |
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+            };
+            bool[] attemptEvent = new bool[] { true, true, false };
+            long[] attemptBuffer = new long[] { 0, 0, 1000000 };
+
+            for (int i = 0; i < attemptFlags.Length; i++)
+            {
+                string actErr;
+                IAudioClient client = ActivateProcessLoopbackClient(targetPid, loopbackMode, out actErr);
+                if (client == null)
+                {
+                    error = actErr;
+                    return null;
+                }
+
+                IntPtr wfxPtr = IntPtr.Zero;
+                try
+                {
+                    wfxPtr = AllocTargetWaveFormatEx();
+                    int initHr = client.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        attemptFlags[i],
+                        attemptBuffer[i],
+                        0,
+                        wfxPtr,
+                        IntPtr.Zero);
+                    if (initHr < 0)
+                    {
+                        error = "ProcessLoopback Initialize hr=0x" + initHr.ToString("X8");
+                        Marshal.ReleaseComObject(client);
+                        continue;
+                    }
+
+                    if (attemptEvent[i])
+                    {
+                        int evHr = client.SetEventHandle(eventHandle);
+                        if (evHr < 0)
+                        {
+                            error = "ProcessLoopback SetEventHandle hr=0x" + evHr.ToString("X8");
+                            Marshal.ReleaseComObject(client);
+                            continue;
+                        }
+                    }
+
+                    useEventCallback = attemptEvent[i];
+                    return client;
+                }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                    try { Marshal.ReleaseComObject(client); } catch { }
+                }
+                finally
+                {
+                    if (wfxPtr != IntPtr.Zero) Marshal.FreeHGlobal(wfxPtr);
+                }
+            }
+
+            return null;
         }
 
         private static IAudioClient TryInitDefaultEndpoint(bool useAutoConvert, out CaptureFormat fmt)
@@ -346,16 +418,13 @@ namespace NullMesh.WasapiLoopback
             }
         }
 
-        private static void StreamAudioLoop(IAudioCaptureClient captureClient, CaptureFormat fmt, Stream stdout)
+        private static void StreamAudioLoop(
+            IAudioCaptureClient captureClient,
+            CaptureFormat fmt,
+            Stream stdout,
+            AutoResetEvent captureEvent,
+            bool useEventCallback)
         {
-            try
-            {
-                Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
-            }
-            catch
-            {
-            }
-
             byte[] outChunk = new byte[CHUNK_BYTES];
             float[] stereoAccum = new float[CHUNK_FRAMES * 2 * 16];
             int stereoAccumFrames = 0;
@@ -378,14 +447,21 @@ namespace NullMesh.WasapiLoopback
                     // Only inject keepalive silence after 100ms of true desktop silence
                     long nowTicks = Stopwatch.GetTimestamp();
                     if ((nowTicks - lastRealPacketTicks) / ticksPerMs >= 100.0 &&
-                        (nowTicks - lastEmitTicks) / ticksPerMs >= 10.0)
+                        (nowTicks - lastEmitTicks) / ticksPerMs >= 20.0)
                     {
                         Array.Clear(outChunk, 0, outChunk.Length);
                         stdout.Write(outChunk, 0, outChunk.Length);
                         stdout.Flush();
                         lastEmitTicks = Stopwatch.GetTimestamp();
                     }
-                    Thread.Sleep(2);
+                    if (useEventCallback && captureEvent != null)
+                    {
+                        captureEvent.WaitOne(20);
+                    }
+                    else
+                    {
+                        Thread.Sleep(5);
+                    }
                     continue;
                 }
 

@@ -847,7 +847,7 @@ export class NullMeshClient {
 
           if (desc.type === 'offer') {
             const answer = await ctx.pc.createAnswer();
-            answer.sdp = this.mungeSdp(answer.sdp ?? '');
+            answer.sdp = this.mungeSdp(answer.sdp ?? '', false);
             await ctx.pc.setLocalDescription(answer);
             ctx.negotiationStats.answersSent++;
             this.diagLog.log(
@@ -1580,8 +1580,8 @@ export class NullMeshClient {
     }
   }
 
-  private mungeSdp(sdp: string): string {
-    let out = prioritizeVideoCodecInSdp(sdp, this.preferredCodec);
+  private mungeSdp(sdp: string, prioritizeVideo = true): string {
+    let out = prioritizeVideo ? prioritizeVideoCodecInSdp(sdp, this.preferredCodec) : sdp;
     out = optimizeOpusSdp(out, this.audioProfileId);
     return out;
   }
@@ -1935,7 +1935,21 @@ export class NullMeshClient {
     uplinkCapKbps?: number;
     maxScreenSlots?: number;
   }): Promise<void> {
+    const codecChanged = Boolean(opts.preferredCodec && opts.preferredCodec !== this.preferredCodec);
     if (opts.preferredCodec) this.preferredCodec = opts.preferredCodec;
+    if (codecChanged) {
+      for (const ctx of this.peerCtx.values()) {
+        if (ctx.screenSender) {
+          this.applyCodecPreferences(ctx.screenSender);
+        }
+        if (ctx.cameraSender) {
+          this.applyCodecPreferences(ctx.cameraSender);
+        }
+        if ((ctx.screenSender || ctx.cameraSender) && ctx.readyToNegotiate) {
+          void this.runNegotiation(ctx, true);
+        }
+      }
+    }
     if (opts.screenPresetId) {
       this.screenPresetId = opts.screenPresetId;
       this.bandwidth.setSourcePreset(opts.screenPresetId);
@@ -2076,6 +2090,7 @@ export class NullMeshClient {
         let videoRxFrames = 0;
         let videoFramesDecoded = 0;
         let encoderImpl: string | undefined;
+        let qualityLimitationReason: string | undefined;
         let iceRoute: IceRouteType = 'unknown';
         let audioTxPackets = 0;
         let audioTxBytes = 0;
@@ -2088,6 +2103,7 @@ export class NullMeshClient {
 
         const codecs = new Map<string, { mime: string; fmtp?: string }>();
         const localCandidates = new Map<string, string>();
+        const mediaSourceTrackIds = new Map<string, string>();
 
         stats.forEach((report) => {
           if (report.type === 'codec' && typeof report.mimeType === 'string') {
@@ -2099,7 +2115,26 @@ export class NullMeshClient {
           if (report.type === 'local-candidate' && typeof report.candidateType === 'string') {
             localCandidates.set(report.id, report.candidateType);
           }
+          if (report.type === 'media-source' && typeof report.trackIdentifier === 'string') {
+            mediaSourceTrackIds.set(report.id, report.trackIdentifier);
+          }
         });
+
+        const activeOutVideoTrackId =
+          ctx.screenSender?.track?.id ?? ctx.cameraSender?.track?.id ?? null;
+        const activeInVideoTrackId =
+          ctx.remoteScreenStream.getVideoTracks().find((t) => t.readyState === 'live')?.id ??
+          ctx.remoteCameraStream.getVideoTracks().find((t) => t.readyState === 'live')?.id ??
+          null;
+
+        let bestOutExact = false;
+        let bestOutActive = false;
+        let bestOutFps = -1;
+        let bestOutBytes = -1;
+
+        let bestInExact = false;
+        let bestInFps = -1;
+        let bestInDecoded = -1;
 
         stats.forEach((report) => {
           if (report.type === 'candidate-pair' && report.state === 'succeeded') {
@@ -2125,12 +2160,51 @@ export class NullMeshClient {
               if (c) audioCodecFmtps.add(`${c.mime}${c.fmtp ? ` (${c.fmtp})` : ''}`);
             }
             if (report.kind === 'video') {
-              outWidth = report.frameWidth ?? outWidth;
-              outHeight = report.frameHeight ?? outHeight;
-              outFps = report.framesPerSecond ?? outFps;
               videoTxFrames += Number(report.framesEncoded ?? 0);
-              encoderImpl = report.encoderImplementation ?? encoderImpl;
-              outCodec = codecs.get(report.codecId)?.mime.replace('video/', '').toUpperCase() ?? outCodec;
+              if (activeOutVideoTrackId !== null) {
+                const trackId =
+                  typeof report.mediaSourceId === 'string'
+                    ? mediaSourceTrackIds.get(report.mediaSourceId)
+                    : undefined;
+                const isExact = trackId === activeOutVideoTrackId;
+                const isActive = report.active !== false;
+                const fps = Number(report.framesPerSecond ?? 0);
+                const bytes = Number(report.bytesSent ?? 0);
+
+                let take = false;
+                if (isExact && !bestOutExact) {
+                  take = true;
+                } else if (isExact === bestOutExact) {
+                  if (isExact) {
+                    take =
+                      fps > bestOutFps || (fps === bestOutFps && bytes >= bestOutBytes);
+                  } else if (isActive && !bestOutActive) {
+                    take = true;
+                  } else if (isActive === bestOutActive) {
+                    take =
+                      fps > bestOutFps || (fps === bestOutFps && bytes >= bestOutBytes);
+                  }
+                }
+
+                if (take) {
+                  bestOutExact = isExact;
+                  bestOutActive = isActive;
+                  bestOutFps = fps;
+                  bestOutBytes = bytes;
+                  outWidth = report.frameWidth;
+                  outHeight = report.frameHeight;
+                  outFps = report.framesPerSecond;
+                  encoderImpl = report.encoderImplementation;
+                  qualityLimitationReason =
+                    typeof report.qualityLimitationReason === 'string'
+                      ? report.qualityLimitationReason
+                      : undefined;
+                  outCodec = codecs
+                    .get(report.codecId)
+                    ?.mime.replace('video/', '')
+                    .toUpperCase();
+                }
+              }
             }
           }
           if (report.type === 'inbound-rtp') {
@@ -2149,12 +2223,34 @@ export class NullMeshClient {
               }
             }
             if (report.kind === 'video') {
-              inWidth = report.frameWidth ?? inWidth;
-              inHeight = report.frameHeight ?? inHeight;
-              inFps = report.framesPerSecond ?? inFps;
               videoRxFrames += Number(report.framesReceived ?? 0);
               videoFramesDecoded += Number(report.framesDecoded ?? 0);
-              inCodec = codecs.get(report.codecId)?.mime.replace('video/', '').toUpperCase() ?? inCodec;
+              if (activeInVideoTrackId !== null) {
+                const isExact = report.trackIdentifier === activeInVideoTrackId;
+                const fps = Number(report.framesPerSecond ?? 0);
+                const decoded = Number(report.framesDecoded ?? 0);
+
+                let take = false;
+                if (isExact && !bestInExact) {
+                  take = true;
+                } else if (isExact === bestInExact) {
+                  take =
+                    fps > bestInFps || (fps === bestInFps && decoded >= bestInDecoded);
+                }
+
+                if (take) {
+                  bestInExact = isExact;
+                  bestInFps = fps;
+                  bestInDecoded = decoded;
+                  inWidth = report.frameWidth;
+                  inHeight = report.frameHeight;
+                  inFps = report.framesPerSecond;
+                  inCodec = codecs
+                    .get(report.codecId)
+                    ?.mime.replace('video/', '')
+                    .toUpperCase();
+                }
+              }
             }
             packetsLost += Math.max(0, Number(report.packetsLost ?? 0));
             packetsTotal += Math.max(0, Number(report.packetsReceived ?? 0));
@@ -2228,6 +2324,8 @@ export class NullMeshClient {
             videoFramesDecoded,
             videoInCodec: inCodec ?? null,
             videoOutCodec: outCodec ?? null,
+            videoEncoderImpl: encoderImpl ?? null,
+            videoQualityLimitation: qualityLimitationReason ?? null,
             localMicDb: this.audio.getLocalLevelDb(),
             localSpeaking: this.audio.isSpeaking(),
             vadThresholdDb: this.audio.getConfig().vadThresholdDb,
@@ -2247,7 +2345,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.14',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.15',
       connected: this.connected,
       localPeerId: this.localPeerId,
       displayName: this.displayName,

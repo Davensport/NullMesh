@@ -187,10 +187,19 @@ export class NativeLoopbackAudioTrack {
 
     let blobUrl: string | null = null;
     try {
-      const ctx = new AudioContext({
-        sampleRate: 48000,
-        latencyHint: 'playback',
-      });
+      let ctx: AudioContext;
+      try {
+        ctx = new AudioContext({
+          sampleRate: 48000,
+          latencyHint: 'playback',
+          sinkId: { type: 'none' },
+        } as AudioContextOptions);
+      } catch {
+        ctx = new AudioContext({
+          sampleRate: 48000,
+          latencyHint: 'playback',
+        });
+      }
       this.ctx = ctx;
       if (ctx.state === 'suspended') {
         await ctx.resume();
