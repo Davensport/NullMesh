@@ -1,6 +1,6 @@
 # NullMesh Versioning & Auto-Commit Policy
 
-**Current Version:** `0.1.46`
+**Current Version:** `0.1.47`
 
 ## Mandatory Workflow on Every Change
 
@@ -39,6 +39,7 @@ If `git` is not on `PATH` in the shell, locate it automatically from:
 
 ## Changelog
 
+- **v0.1.47** — Added simultaneous multi-stream support per peer (up to 3 concurrent screens/applications per peer within room slot limits), each with isolated per-stream WASAPI/PipeWire audio loopback, independent WebRTC video/audio transceivers, individual Stage tiles, Swap/Stop/+ Add Stream controls, and per-stream viewer volume/mute/hide/popout/quality controls.
 - **v0.1.46** — Completely removed the Watch Party media bot, custom iframe scraper, and Watch Browser capture, restoring the codebase back to the `v0.1.42` feature baseline.
 - **v0.1.45** — Watch Browser now uses the signed-in system Chrome/Edge profile by default (closing only its specific HWND on stop), added automatic Watch Browser fallback on `code 4` / FFmpeg decode errors using the original `sourcePageUrl`, deferred HTTP 200 stream headers until FFmpeg produces bytes, and added an optional isolated-profile toggle.
 - **v0.1.44** — Added Watch Party custom iframe scraper (`!wscrape`), automatic Watch Browser Capture fallback (Chrome/Edge `--app` window + isolated window audio loopback, `!wbrowser`), fixed `did-fail-load` subframe abort in `iframeScraper.ts`, and added `VERSION.md` / auto-commit rules.

@@ -74,6 +74,7 @@ export {
 
 export {
   ScreenShareSlotGuard,
+  getSlotKey,
   type ScreenShareSlotClaim,
   type SlotClaimResult,
 } from './media/slotGuard.js';

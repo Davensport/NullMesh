@@ -23,6 +23,7 @@ export const LOOPBACK_CHUNK_FRAMES = 960; // 20ms @ 48 kHz (matches Opus 20ms fr
 export const LOOPBACK_CHUNK_BYTES = LOOPBACK_CHUNK_FRAMES * LOOPBACK_CHANNELS * 4; // 7680 bytes
 
 export interface LoopbackStartOptions {
+  streamKey?: string;
   sourceId?: string | null;
   sourceKind?: 'screen' | 'window';
   sourceName?: string | null;
@@ -49,6 +50,8 @@ export class NativeAudioLoopbackManager {
   private linuxNullSinkModuleId: string | null = null;
   private linuxNullSinkName: string | null = null;
   private linuxSyncTimer: NodeJS.Timeout | null = null;
+
+  constructor(private readonly streamKey?: string) {}
 
   isRunning(): boolean {
     return this.proc !== null;
@@ -314,7 +317,10 @@ export class NativeAudioLoopbackManager {
     getExcludedPids?: () => Set<number>,
     options?: LoopbackStartOptions
   ): Promise<LoopbackStartResult> {
-    const sinkName = `nullmesh_cap_${process.pid}`;
+    const safeKeySuffix = this.streamKey
+      ? `_${this.streamKey.replace(/[^a-zA-Z0-9_]/g, '_')}`
+      : '';
+    const sinkName = `nullmesh_cap_${process.pid}${safeKeySuffix}`;
     let moduleId: string | null = null;
     const unloadModule = async (id: string | null) => {
       if (!id) return;
@@ -533,7 +539,14 @@ export class NativeAudioLoopbackManager {
       // Copy out exact 7680B slice so IPC transfer never shares pooled Buffer slab
       const owned = new Uint8Array(LOOPBACK_CHUNK_BYTES);
       owned.set(frame);
-      webContents.send('nullmesh:loopback-pcm', owned);
+      if (this.streamKey) {
+        webContents.send('nullmesh:loopback-pcm-stream', {
+          streamKey: this.streamKey,
+          pcm: owned,
+        });
+      } else {
+        webContents.send('nullmesh:loopback-pcm', owned);
+      }
       offset += LOOPBACK_CHUNK_BYTES;
     }
 

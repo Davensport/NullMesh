@@ -97,6 +97,7 @@ export type RemoteAudioKind = 'voice' | 'stream' | 'music';
 interface RemoteAudioGraph {
   key: string;
   peerId: string;
+  streamKey?: string;
   trackId: string;
   kind: RemoteAudioKind;
   source: MediaStreamAudioSourceNode;
@@ -662,7 +663,8 @@ export class AudioPipeline {
     peerId: string,
     track: MediaStreamTrack,
     volumePct = 100,
-    kind: RemoteAudioKind = 'voice'
+    kind: RemoteAudioKind = 'voice',
+    streamKey?: string
   ): void {
     const key = `${peerId}:${track.id}`;
     this.detachGraphKey(key);
@@ -697,6 +699,7 @@ export class AudioPipeline {
     const graph: RemoteAudioGraph = {
       key,
       peerId,
+      streamKey,
       trackId: track.id,
       kind,
       source,
@@ -739,6 +742,31 @@ export class AudioPipeline {
     graph.kind = kind;
     graph.volumePct = volumePct;
     this.applyRemoteGraphRouting(graph);
+  }
+
+  setRemoteTrackStreamKey(
+    peerId: string,
+    trackId: string,
+    streamKey: string,
+    volumePct: number
+  ): void {
+    const graph = this.remotePeers.get(`${peerId}:${trackId}`);
+    if (!graph) return;
+    graph.streamKey = streamKey;
+    graph.volumePct = volumePct;
+    this.applyRemoteGraphRouting(graph);
+  }
+
+  setRemoteStreamVolume(streamKey: string, volumePct: number): void {
+    for (const graph of this.remotePeers.values()) {
+      if (
+        graph.kind === 'stream' &&
+        (graph.streamKey === streamKey || graph.peerId === streamKey)
+      ) {
+        graph.volumePct = volumePct;
+        this.applyRemoteGraphRouting(graph);
+      }
+    }
   }
 
   setRemotePeerVolume(

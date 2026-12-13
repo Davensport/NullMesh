@@ -120,6 +120,7 @@ registerProcessor('nullmesh-loopback-processor', NullMeshLoopbackProcessor);
 `;
 
 export interface LoopbackCaptureOptions {
+  streamKey?: string;
   sourceId?: string | null;
   sourceKind?: 'screen' | 'window';
   sourceName?: string | null;
@@ -143,6 +144,7 @@ export class NativeLoopbackAudioTrack {
   private destNode: MediaStreamAudioDestinationNode | null = null;
   private unsubscribePcm: (() => void) | null = null;
   private activeBackend: string | null = null;
+  private activeStreamKey: string | undefined = undefined;
   private chunksReceived = 0;
   private underruns = 0;
   private overflowDrops = 0;
@@ -234,18 +236,30 @@ export class NativeLoopbackAudioTrack {
       this.workletNode = node;
       this.destNode = dest;
       this.activeBackend = startRes.backend;
+      this.activeStreamKey = options?.streamKey;
       this.chunksReceived = 0;
       this.underruns = 0;
       this.overflowDrops = 0;
       this.queuedFrames = 0;
 
-      this.unsubscribePcm = window.nullmeshAPI.onLoopbackPcm((pcm) => {
-        if (!this.workletNode) return;
-        this.chunksReceived++;
-        const copy = new ArrayBuffer(pcm.byteLength);
-        new Uint8Array(copy).set(pcm);
-        this.workletNode.port.postMessage(copy, [copy]);
-      });
+      const targetKey = options?.streamKey;
+      if (targetKey && window.nullmeshAPI.onStreamLoopbackPcm) {
+        this.unsubscribePcm = window.nullmeshAPI.onStreamLoopbackPcm((payload) => {
+          if (!this.workletNode || payload.streamKey !== targetKey) return;
+          this.chunksReceived++;
+          const copy = new ArrayBuffer(payload.pcm.byteLength);
+          new Uint8Array(copy).set(payload.pcm);
+          this.workletNode.port.postMessage(copy, [copy]);
+        });
+      } else {
+        this.unsubscribePcm = window.nullmeshAPI.onLoopbackPcm((pcm) => {
+          if (!this.workletNode) return;
+          this.chunksReceived++;
+          const copy = new ArrayBuffer(pcm.byteLength);
+          new Uint8Array(copy).set(pcm);
+          this.workletNode.port.postMessage(copy, [copy]);
+        });
+      }
 
       const track = dest.stream.getAudioTracks()[0] ?? null;
       if (!track) {
@@ -288,13 +302,15 @@ export class NativeLoopbackAudioTrack {
       await this.ctx.close().catch(() => {});
       this.ctx = null;
     }
+    const stoppedKey = this.activeStreamKey;
     this.activeBackend = null;
+    this.activeStreamKey = undefined;
     this.chunksReceived = 0;
     this.underruns = 0;
     this.overflowDrops = 0;
     this.queuedFrames = 0;
     if (window.nullmeshAPI?.isElectron) {
-      await window.nullmeshAPI.stopNativeAudioLoopback().catch(() => {});
+      await window.nullmeshAPI.stopNativeAudioLoopback(stoppedKey).catch(() => {});
     }
   }
 }

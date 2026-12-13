@@ -98,16 +98,31 @@ let registeredDeafenAccelerator: string | null = null;
 let registeredDebugLogAccelerator: string | null = null;
 let pttReleaseTimer: NodeJS.Timeout | null = null;
 let scrubbedOnExit = false;
-const nativeLoopback = new NativeAudioLoopbackManager();
+const nativeLoopbacks = new Map<string, NativeAudioLoopbackManager>();
 const publicTunnel = new PublicTunnelManager();
 const musicBot = new MusicBotManager();
+
+function stopNativeLoopback(streamKey?: string): void {
+  if (streamKey !== undefined) {
+    const existing = nativeLoopbacks.get(streamKey);
+    if (existing) {
+      existing.stop();
+      nativeLoopbacks.delete(streamKey);
+    }
+    return;
+  }
+  for (const mgr of nativeLoopbacks.values()) {
+    mgr.stop();
+  }
+  nativeLoopbacks.clear();
+}
 
 function performFinalScrubSync(): { scrubbedFiles: number; scrubbedBytes: number } {
   if (scrubbedOnExit) {
     return { scrubbedFiles: 0, scrubbedBytes: 0 };
   }
   scrubbedOnExit = true;
-  nativeLoopback.stop();
+  stopNativeLoopback();
   musicBot.stop();
   publicTunnel.stop();
   globalShortcut.unregisterAll();
@@ -686,7 +701,11 @@ function registerIpcHandlers(): void {
       if (!mainWindow || mainWindow.isDestroyed()) {
         return { active: false, backend: 'none', error: 'No active window' };
       }
-      return nativeLoopback.start(
+      const key = options?.streamKey || '';
+      stopNativeLoopback(key);
+      const mgr = new NativeAudioLoopbackManager(options?.streamKey);
+      nativeLoopbacks.set(key, mgr);
+      return mgr.start(
         mainWindow.webContents,
         () => new Set([process.pid, ...app.getAppMetrics().map((m) => m.pid)]),
         options
@@ -695,13 +714,14 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle('nullmesh:list-audio-apps', async () => {
-    return nativeLoopback.listLinuxAudioApps(
+    const helper = new NativeAudioLoopbackManager();
+    return helper.listLinuxAudioApps(
       () => new Set([process.pid, ...app.getAppMetrics().map((m) => m.pid)])
     );
   });
 
-  ipcMain.handle('nullmesh:stop-native-audio-loopback', () => {
-    nativeLoopback.stop();
+  ipcMain.handle('nullmesh:stop-native-audio-loopback', (_event, streamKey?: string) => {
+    stopNativeLoopback(streamKey);
   });
 
   ipcMain.handle('nullmesh:flash-attention', () => {
@@ -867,7 +887,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('nullmesh:panic-wipe', async (_event, quitAfterWipe = false) => {
     closeVoiceHudWindow(false);
     lastHudState = null;
-    nativeLoopback.stop();
+    stopNativeLoopback();
     musicBot.stop(mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined);
     publicTunnel.stop();
     scrubAndDeleteRoomVault();
@@ -954,7 +974,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', async () => {
   closeVoiceHudWindow(false);
-  nativeLoopback.stop();
+  stopNativeLoopback();
   musicBot.stop();
   publicTunnel.stop();
   if (embeddedSignaling) {

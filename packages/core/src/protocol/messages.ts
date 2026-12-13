@@ -129,6 +129,7 @@ export type PeerDataChannelPayload =
   | {
       kind: 'slot-release';
       peerId: string;
+      streamId?: string;
     }
   | {
       kind: 'slot-limit';
@@ -136,6 +137,7 @@ export type PeerDataChannelPayload =
     }
   | {
       kind: 'viewer-quality';
+      streamId?: string;
       presetId: VideoPresetId | 'auto';
       maxWidth: number;
       maxHeight: number;

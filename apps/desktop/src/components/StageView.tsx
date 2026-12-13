@@ -84,6 +84,7 @@ const VideoSurface: React.FC<VideoTileProps> = ({
 
 interface StageStreamEntry {
   id: string;
+  streamId: string;
   peerId: string;
   isLocal: boolean;
   title: string;
@@ -101,10 +102,15 @@ interface StreamTileProps {
   streamMuted: boolean;
   overlays: StreamOverlayItem[];
   onToggleSpotlight: (id: string) => void;
-  onRequestViewerQuality: (peerId: string, preset: VideoPresetId | 'auto') => void;
-  onStreamVolumeChange: (peerId: string, volumePct: number) => void;
-  onStreamMuteToggle: (peerId: string, muted: boolean) => void;
-  onHideStream?: (peerId: string) => void;
+  onRequestViewerQuality: (
+    peerId: string,
+    preset: VideoPresetId | 'auto',
+    streamId?: string
+  ) => void;
+  onStreamVolumeChange: (streamKey: string, volumePct: number) => void;
+  onStreamMuteToggle: (streamKey: string, muted: boolean) => void;
+  onHideStream?: (streamId: string) => void;
+  onStopLocalStream?: (streamId: string) => void;
   onSendOverlay?: (
     broadcasterPeerId: string,
     overlayType: 'ping' | 'stroke',
@@ -127,6 +133,7 @@ const StreamTile: React.FC<StreamTileProps> = ({
   onStreamVolumeChange,
   onStreamMuteToggle,
   onHideStream,
+  onStopLocalStream,
   onSendOverlay,
 }) => {
   const tileRef = useRef<HTMLDivElement | null>(null);
@@ -232,7 +239,7 @@ const StreamTile: React.FC<StreamTileProps> = ({
       popoutWinRef.current.focus();
       return;
     }
-    const frameName = `nullmesh-popout-${entry.peerId}`;
+    const frameName = `nullmesh-popout-${entry.id}`;
     popoutFrameNameRef.current = frameName;
     const child = window.open('about:blank', frameName, 'width=960,height=540');
     if (!child) {
@@ -545,7 +552,7 @@ const StreamTile: React.FC<StreamTileProps> = ({
                     alignItems: 'center',
                   }}
                   title={streamMuted ? 'Unmute Stream Audio' : 'Mute Stream Audio'}
-                  onClick={() => onStreamMuteToggle(entry.peerId, !streamMuted)}
+                  onClick={() => onStreamMuteToggle(entry.streamId, !streamMuted)}
                 >
                   {streamMuted || streamVolume === 0 ? (
                     <VolumeX size={13} />
@@ -558,7 +565,7 @@ const StreamTile: React.FC<StreamTileProps> = ({
                   min={0}
                   max={200}
                   value={streamMuted ? 0 : streamVolume}
-                  onChange={(e) => onStreamVolumeChange(entry.peerId, Number(e.target.value))}
+                  onChange={(e) => onStreamVolumeChange(entry.streamId, Number(e.target.value))}
                 />
                 <span style={{ minWidth: 32, textAlign: 'right' }}>
                   {streamMuted ? 0 : streamVolume}%
@@ -573,7 +580,8 @@ const StreamTile: React.FC<StreamTileProps> = ({
                 onChange={(e) =>
                   onRequestViewerQuality(
                     entry.peerId,
-                    e.target.value as VideoPresetId | 'auto'
+                    e.target.value as VideoPresetId | 'auto',
+                    entry.streamId
                   )
                 }
               >
@@ -596,13 +604,24 @@ const StreamTile: React.FC<StreamTileProps> = ({
             <Maximize2 size={12} />
             {isSpotlight ? 'Grid' : 'Focus'}
           </button>
+          {entry.isLocal && onStopLocalStream && (
+            <button
+              type="button"
+              className="btn btn-danger"
+              style={{ padding: '4px 8px', fontSize: 11 }}
+              title="Stop this stream"
+              onClick={() => onStopLocalStream(entry.streamId)}
+            >
+              Stop
+            </button>
+          )}
           {!entry.isLocal && onHideStream && (
             <button
               type="button"
               className="btn btn-secondary"
               style={{ padding: '4px 8px', fontSize: 11 }}
               title="Stop watching this stream (stay in voice)"
-              onClick={() => onHideStream(entry.peerId)}
+              onClick={() => onHideStream(entry.streamId)}
             >
               <EyeOff size={12} />
               Hide
@@ -652,11 +671,17 @@ interface StageViewProps {
   voiceHudClickThrough?: boolean;
   onToggleVoiceHud?: () => void;
   onToggleVoiceHudClickThrough?: () => void;
-  onRequestViewerQuality: (peerId: string, preset: VideoPresetId | 'auto') => void;
-  onStreamVolumeChange: (peerId: string, volumePct: number) => void;
-  onStreamMuteToggle: (peerId: string, muted: boolean) => void;
-  onWatchingStreamsChange: (broadcasterPeerIds: string[], hiddenPeerIds: string[]) => void;
+  onRequestViewerQuality: (
+    peerId: string,
+    preset: VideoPresetId | 'auto',
+    streamId?: string
+  ) => void;
+  onStreamVolumeChange: (streamKey: string, volumePct: number) => void;
+  onStreamMuteToggle: (streamKey: string, muted: boolean) => void;
+  onWatchingStreamsChange: (broadcasterIds: string[], hiddenIds: string[]) => void;
   onStartScreenShare: () => void;
+  onAddScreenShare?: () => void;
+  onStopLocalStream?: (streamId: string) => void;
   onSwitchCodec?: (codec: VideoCodecPreference) => void;
   onReconnect?: () => void;
   onSendStreamOverlay?: (
@@ -679,6 +704,8 @@ export const StageView: React.FC<StageViewProps> = ({
   onStreamMuteToggle,
   onWatchingStreamsChange,
   onStartScreenShare,
+  onAddScreenShare,
+  onStopLocalStream,
   onSwitchCodec,
   onReconnect,
   onSendStreamOverlay,
@@ -686,40 +713,53 @@ export const StageView: React.FC<StageViewProps> = ({
   const [showHud, setShowHud] = useState(false);
   const [showSelfPreview, setShowSelfPreview] = useState(false);
   const [spotlightId, setSpotlightId] = useState<string | null>(null);
-  const [hiddenPeerIds, setHiddenPeerIds] = useState<string[]>([]);
+  const [hiddenStreamIds, setHiddenStreamIds] = useState<string[]>([]);
 
-  const activeRemoteLiveIds = state.peers
-    .filter((p) => Boolean(state.remoteStreams[p.peerId]?.screenStream))
-    .map((p) => p.peerId);
+  const activeRemoteLiveIds = state.remoteScreenStreams.map((s) => s.streamId);
 
   useEffect(() => {
-    setHiddenPeerIds((prev) => {
+    setHiddenStreamIds((prev) => {
       const next = prev.filter((id) => activeRemoteLiveIds.includes(id));
       return next.length === prev.length ? prev : next;
     });
   }, [activeRemoteLiveIds.join(',')]);
 
   const stageStreams: StageStreamEntry[] = [];
-  if (state.localScreenStream && showSelfPreview) {
-    stageStreams.push({
-      id: 'local-screen',
-      peerId: state.localPeerId,
-      isLocal: true,
-      title: `${state.displayName} (Your Screen)`,
-      stream: state.localScreenStream,
-    });
-  }
-  for (const peer of state.peers) {
-    const media = state.remoteStreams[peer.peerId];
-    if (media?.screenStream && !hiddenPeerIds.includes(peer.peerId)) {
+  if (showSelfPreview) {
+    for (const localEntry of state.localScreenStreams) {
       stageStreams.push({
-        id: `remote-${peer.peerId}`,
-        peerId: peer.peerId,
-        isLocal: false,
-        title: `${peer.displayName}'s Screen`,
-        stream: media.screenStream,
+        id: `local-${localEntry.streamId}`,
+        streamId: localEntry.streamId,
+        peerId: state.localPeerId,
+        isLocal: true,
+        title:
+          state.localScreenStreams.length > 1
+            ? `${state.displayName} · ${localEntry.label}`
+            : `${state.displayName} (Your Screen)`,
+        stream: localEntry.stream,
       });
     }
+  }
+  const remoteCountByPeer = new Map<string, number>();
+  for (const rs of state.remoteScreenStreams) {
+    remoteCountByPeer.set(rs.peerId, (remoteCountByPeer.get(rs.peerId) ?? 0) + 1);
+  }
+  for (const rs of state.remoteScreenStreams) {
+    if (hiddenStreamIds.includes(rs.streamId)) continue;
+    const peerName = state.peers.find((p) => p.peerId === rs.peerId)?.displayName ?? 'Peer';
+    const multiCount = remoteCountByPeer.get(rs.peerId) ?? 1;
+    const title =
+      multiCount > 1 || (rs.label && rs.label !== `${peerName}'s Screen`)
+        ? `${peerName} · ${rs.label}`
+        : `${peerName}'s Screen`;
+    stageStreams.push({
+      id: rs.streamId,
+      streamId: rs.streamId,
+      peerId: rs.peerId,
+      isLocal: false,
+      title,
+      stream: rs.stream,
+    });
   }
 
   const visibleStreams =
@@ -727,15 +767,15 @@ export const StageView: React.FC<StageViewProps> = ({
       ? stageStreams.filter((s) => s.id === spotlightId)
       : stageStreams.slice(0, 6);
 
-  const watchedRemoteIds = visibleStreams.filter((s) => !s.isLocal).map((s) => s.peerId);
-  const watchedKey = `${watchedRemoteIds.join(',')}|${hiddenPeerIds.join(',')}`;
+  const watchedRemoteIds = visibleStreams.filter((s) => !s.isLocal).map((s) => s.streamId);
+  const watchedKey = `${watchedRemoteIds.join(',')}|${hiddenStreamIds.join(',')}`;
 
   useEffect(() => {
-    onWatchingStreamsChange(watchedRemoteIds, hiddenPeerIds);
+    onWatchingStreamsChange(watchedRemoteIds, hiddenStreamIds);
   }, [watchedKey]);
 
-  const hiddenLivePeers = state.peers.filter(
-    (p) => Boolean(state.remoteStreams[p.peerId]?.screenStream) && hiddenPeerIds.includes(p.peerId)
+  const hiddenLiveStreams = state.remoteScreenStreams.filter((rs) =>
+    hiddenStreamIds.includes(rs.streamId)
   );
 
   const cameraTiles: Array<{ id: string; label: string; stream: MediaStream; muted: boolean }> =
@@ -810,20 +850,37 @@ export const StageView: React.FC<StageViewProps> = ({
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-          {hiddenLivePeers.map((hp) => (
-            <button
-              key={hp.peerId}
-              type="button"
-              className="btn btn-primary"
-              style={{ padding: '6px 10px', fontSize: 12 }}
-              onClick={() =>
-                setHiddenPeerIds((prev) => prev.filter((id) => id !== hp.peerId))
-              }
-            >
-              <Eye size={14} />
-              Watch {hp.displayName}
-            </button>
-          ))}
+          {hiddenLiveStreams.map((hs) => {
+            const pName = state.peers.find((p) => p.peerId === hs.peerId)?.displayName ?? 'Peer';
+            return (
+              <button
+                key={hs.streamId}
+                type="button"
+                className="btn btn-primary"
+                style={{ padding: '6px 10px', fontSize: 12 }}
+                onClick={() =>
+                  setHiddenStreamIds((prev) => prev.filter((id) => id !== hs.streamId))
+                }
+              >
+                <Eye size={14} />
+                Watch {pName} · {hs.label}
+              </button>
+            );
+          })}
+          {state.localScreenSharing &&
+            onAddScreenShare &&
+            state.activeScreenSlots.length < state.maxScreenSlots &&
+            state.localScreenStreams.length < 3 && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ padding: '6px 10px', fontSize: 12 }}
+                title="Add another simultaneous screen or application stream"
+                onClick={onAddScreenShare}
+              >
+                + Add Stream
+              </button>
+            )}
           {state.localScreenStream && (
             <button
               type="button"
@@ -932,20 +989,35 @@ export const StageView: React.FC<StageViewProps> = ({
                 key={entry.id}
                 entry={entry}
                 peerSnap={bw.peers.find((p) => p.peerId === entry.peerId)}
-                selectedPreset={state.viewerQualitySelections[entry.peerId] ?? 'auto'}
+                selectedPreset={
+                  state.viewerQualitySelections[entry.streamId] ??
+                  state.viewerQualitySelections[entry.peerId] ??
+                  'auto'
+                }
                 isSpotlight={spotlightId === entry.id}
-                viewers={state.streamViewers[entry.peerId] ?? []}
-                hasStreamAudio={Boolean(state.remoteHasStreamAudio[entry.peerId])}
-                streamVolume={state.remoteStreamVolumes[entry.peerId] ?? 100}
-                streamMuted={Boolean(state.remoteStreamMuted[entry.peerId])}
+                viewers={state.streamViewers[entry.streamId] ?? state.streamViewers[entry.peerId] ?? []}
+                hasStreamAudio={Boolean(
+                  state.remoteHasStreamAudio[entry.streamId] ??
+                    state.remoteHasStreamAudio[entry.peerId]
+                )}
+                streamVolume={
+                  state.remoteStreamVolumes[entry.streamId] ??
+                  state.remoteStreamVolumes[entry.peerId] ??
+                  100
+                }
+                streamMuted={Boolean(
+                  state.remoteStreamMuted[entry.streamId] ??
+                    state.remoteStreamMuted[entry.peerId]
+                )}
                 overlays={state.streamOverlays[entry.peerId] ?? []}
                 onToggleSpotlight={(id) => setSpotlightId((prev) => (prev === id ? null : id))}
                 onRequestViewerQuality={onRequestViewerQuality}
                 onStreamVolumeChange={onStreamVolumeChange}
                 onStreamMuteToggle={onStreamMuteToggle}
+                onStopLocalStream={onStopLocalStream}
                 onSendOverlay={onSendStreamOverlay}
-                onHideStream={(pid) =>
-                  setHiddenPeerIds((prev) => (prev.includes(pid) ? prev : [...prev, pid]))
+                onHideStream={(sid) =>
+                  setHiddenStreamIds((prev) => (prev.includes(sid) ? prev : [...prev, sid]))
                 }
               />
             ))}

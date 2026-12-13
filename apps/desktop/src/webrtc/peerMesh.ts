@@ -29,6 +29,7 @@ import {
   formatRoomInviteUri,
   fromBase64Url,
   generateRoomInvite,
+  getSlotKey,
   isGuestPassUri,
   isPolitePeer,
   isValidDataChannelPayload,
@@ -75,6 +76,23 @@ export interface PeerMediaStreams {
   screenStream: MediaStream | null;
 }
 
+export interface ActiveLocalStreamInfo {
+  streamId: string;
+  label: string;
+  presetId: VideoPresetId;
+  stream: MediaStream;
+  sourceName: string | null;
+}
+
+export interface RemoteScreenStreamInfo {
+  streamId: string;
+  mediaStreamId: string;
+  peerId: string;
+  label: string;
+  stream: MediaStream;
+  hasAudio: boolean;
+}
+
 export interface StreamOverlayItem {
   id: string;
   broadcasterPeerId: string;
@@ -119,8 +137,10 @@ export interface MeshUiState {
   localSpeaking: boolean;
   localMicDb: number;
   localScreenStream: MediaStream | null;
+  localScreenStreams: ActiveLocalStreamInfo[];
   localCameraStream: MediaStream | null;
   remoteStreams: Record<string, PeerMediaStreams>;
+  remoteScreenStreams: RemoteScreenStreamInfo[];
   remoteStreamVolumes: Record<string, number>;
   remoteStreamMuted: Record<string, boolean>;
   remoteHasStreamAudio: Record<string, boolean>;
@@ -248,6 +268,19 @@ export interface JoinRoomConfig {
   }>;
 }
 
+interface RemoteScreenSenderState {
+  streamId: string;
+  mediaStreamId: string;
+  videoSender: RTCRtpSender;
+  audioSender: RTCRtpSender | null;
+  lastAppliedEncoding: {
+    maxBitrate: number;
+    maxFramerate: number;
+    scaleResolutionDownBy: number;
+    active: boolean;
+  } | null;
+}
+
 interface PeerConnectionContext {
   peerId: string;
   pc: RTCPeerConnection;
@@ -279,20 +312,14 @@ interface PeerConnectionContext {
   pendingIceCandidates: RTCIceCandidateInit[];
   audioSender: RTCRtpSender | null;
   cameraSender: RTCRtpSender | null;
-  screenSender: RTCRtpSender | null;
-  screenAudioSender: RTCRtpSender | null;
+  screenSenders: Map<string, RemoteScreenSenderState>;
   musicSender: RTCRtpSender | null;
   remoteCameraStream: MediaStream;
-  remoteScreenStream: MediaStream;
+  remoteScreenStreams: Map<string, MediaStream>;
+  remoteScreenAudioByMediaStreamId: Map<string, Set<string>>;
   remoteAudioStream: MediaStream;
   remoteStreamAudioTrackIds: Set<string>;
   remoteMusicTrackIds: Set<string>;
-  lastAppliedEncoding: {
-    maxBitrate: number;
-    maxFramerate: number;
-    scaleResolutionDownBy: number;
-    active: boolean;
-  } | null;
   prevOutboundBytes: number;
   prevInboundBytes: number;
   prevStatsTimestampMs: number;
@@ -379,6 +406,7 @@ export class NullMeshClient {
   private readonly remoteWatching = new Map<string, Set<string>>();
   private readonly remoteWatchingUpdatedAt = new Map<string, number>();
   private localScreenStartedAtMs = 0;
+  private localStreamSeq = 0;
   private localWatchingIds = new Set<string>();
   private hiddenStreamPeers = new Set<string>();
   private readonly pendingImageChunks = new Map<
@@ -486,21 +514,55 @@ export class NullMeshClient {
 
   getSnapshot(): MeshUiState {
     const remoteStreams: Record<string, PeerMediaStreams> = {};
+    const remoteScreenStreams: RemoteScreenStreamInfo[] = [];
     const remoteStreamVolumes: Record<string, number> = {};
     const remoteStreamMuted: Record<string, boolean> = {};
     const remoteHasStreamAudio: Record<string, boolean> = {};
+    const streamViewers: Record<string, Array<{ peerId: string; displayName: string }>> = {};
+
     for (const [peerId, ctx] of this.peerCtx.entries()) {
+      const firstRemoteScreen = ctx.remoteScreenStreams.values().next().value ?? null;
       remoteStreams[peerId] = {
         peerId,
         cameraStream: ctx.remoteCameraStream.getVideoTracks().length > 0 ? ctx.remoteCameraStream : null,
-        screenStream: ctx.remoteScreenStream.getVideoTracks().length > 0 ? ctx.remoteScreenStream : null,
+        screenStream: firstRemoteScreen && firstRemoteScreen.getVideoTracks().length > 0 ? firstRemoteScreen : null,
       };
       remoteStreamVolumes[peerId] = this.streamVolumes.get(peerId) ?? 100;
       remoteStreamMuted[peerId] = Boolean(this.streamMuted.get(peerId));
       remoteHasStreamAudio[peerId] = ctx.remoteStreamAudioTrackIds.size > 0;
+
+      const peerSlots = this.slotGuard.getSlotsForPeer(peerId);
+      const peerDisplay = this.room?.getPeer(peerId)?.displayName ?? 'Peer';
+      for (const [mediaStreamId, rStream] of ctx.remoteScreenStreams.entries()) {
+        if (rStream.getVideoTracks().length === 0) continue;
+        const matchedClaim =
+          peerSlots.find((c) => c.mediaStreamId === mediaStreamId) ??
+          (peerSlots.length === 1 && ctx.remoteScreenStreams.size === 1
+            ? peerSlots[0]
+            : undefined);
+        const streamId = matchedClaim ? getSlotKey(matchedClaim) : `${peerId}:${mediaStreamId}`;
+        const label = matchedClaim?.label || `${peerDisplay}'s Screen`;
+        const audioTrackCount = ctx.remoteScreenAudioByMediaStreamId.get(mediaStreamId)?.size ?? 0;
+        const hasAudio =
+          audioTrackCount > 0 ||
+          (ctx.remoteScreenStreams.size === 1 && ctx.remoteStreamAudioTrackIds.size > 0);
+        remoteScreenStreams.push({
+          streamId,
+          mediaStreamId,
+          peerId,
+          label,
+          stream: rStream,
+          hasAudio,
+        });
+        remoteStreamVolumes[streamId] =
+          this.streamVolumes.get(streamId) ?? this.streamVolumes.get(peerId) ?? 100;
+        remoteStreamMuted[streamId] = Boolean(
+          this.streamMuted.get(streamId) ?? this.streamMuted.get(peerId)
+        );
+        remoteHasStreamAudio[streamId] = hasAudio;
+      }
     }
 
-    const streamViewers: Record<string, Array<{ peerId: string; displayName: string }>> = {};
     const allBroadcasterIds = new Set<string>([this.localPeerId, ...this.peerCtx.keys()]);
     for (const broadcasterId of allBroadcasterIds) {
       const viewers: Array<{ peerId: string; displayName: string }> = [];
@@ -515,6 +577,50 @@ export class NullMeshClient {
       }
       streamViewers[broadcasterId] = viewers;
     }
+
+    for (const rStream of remoteScreenStreams) {
+      const viewers: Array<{ peerId: string; displayName: string }> = [];
+      if (
+        this.localWatchingIds.has(rStream.streamId) ||
+        this.localWatchingIds.has(rStream.peerId)
+      ) {
+        viewers.push({ peerId: this.localPeerId, displayName: `${this.displayName} (You)` });
+      }
+      for (const [viewerId, watchedSet] of this.remoteWatching.entries()) {
+        if (
+          viewerId !== rStream.peerId &&
+          (watchedSet.has(rStream.streamId) || watchedSet.has(rStream.peerId))
+        ) {
+          const viewerName = this.room?.getPeer(viewerId)?.displayName ?? viewerId.slice(0, 8);
+          viewers.push({ peerId: viewerId, displayName: viewerName });
+        }
+      }
+      streamViewers[rStream.streamId] = viewers;
+    }
+
+    for (const localEntry of this.capture.getScreenStreams()) {
+      const viewers: Array<{ peerId: string; displayName: string }> = [];
+      for (const [viewerId, watchedSet] of this.remoteWatching.entries()) {
+        if (
+          viewerId !== this.localPeerId &&
+          (watchedSet.has(localEntry.streamId) || watchedSet.has(this.localPeerId))
+        ) {
+          const viewerName = this.room?.getPeer(viewerId)?.displayName ?? viewerId.slice(0, 8);
+          viewers.push({ peerId: viewerId, displayName: viewerName });
+        }
+      }
+      streamViewers[localEntry.streamId] = viewers;
+    }
+
+    const localScreenStreams: ActiveLocalStreamInfo[] = this.capture
+      .getScreenStreams()
+      .map((entry) => ({
+        streamId: entry.streamId,
+        label: entry.label,
+        presetId: entry.presetId,
+        stream: entry.stream,
+        sourceName: entry.options.sourceName ?? null,
+      }));
 
     const viewerSelections: Record<string, VideoPresetId | 'auto'> = {};
     for (const [pid, sel] of this.viewerQualitySelections.entries()) {
@@ -554,8 +660,10 @@ export class NullMeshClient {
       localSpeaking: this.audio.isSpeaking(),
       localMicDb: this.audio.getLocalLevelDb(),
       localScreenStream: this.capture.getScreenStream(),
+      localScreenStreams,
       localCameraStream: this.capture.getCameraStream(),
       remoteStreams,
+      remoteScreenStreams,
       remoteStreamVolumes,
       remoteStreamMuted,
       remoteHasStreamAudio,
@@ -2105,15 +2213,14 @@ export class NullMeshClient {
       pendingIceCandidates: [],
       audioSender: null,
       cameraSender: null,
-      screenSender: null,
-      screenAudioSender: null,
+      screenSenders: new Map<string, RemoteScreenSenderState>(),
       musicSender: null,
       remoteCameraStream: new MediaStream(),
-      remoteScreenStream: new MediaStream(),
+      remoteScreenStreams: new Map<string, MediaStream>(),
+      remoteScreenAudioByMediaStreamId: new Map<string, Set<string>>(),
       remoteAudioStream: new MediaStream(),
       remoteStreamAudioTrackIds: new Set<string>(),
       remoteMusicTrackIds: new Set<string>(),
-      lastAppliedEncoding: null,
       prevOutboundBytes: 0,
       prevInboundBytes: 0,
       prevStatsTimestampMs: 0,
@@ -2274,18 +2381,35 @@ export class NullMeshClient {
           : isStreamAudio
             ? 'stream'
             : 'voice';
+        const mediaStreamId = stream?.id || ev.track.id;
+        let streamKey: string | undefined;
         if (isStreamAudio) {
-          for (const oldTrackId of Array.from(ctx.remoteStreamAudioTrackIds)) {
-            if (oldTrackId === ev.track.id) continue;
-            ctx.remoteStreamAudioTrackIds.delete(oldTrackId);
-            const oldTrack = ctx.remoteAudioStream
-              .getAudioTracks()
-              .find((t) => t.id === oldTrackId);
-            if (oldTrack) {
-              ctx.remoteAudioStream.removeTrack(oldTrack);
+          const existingTrackIds = ctx.remoteScreenAudioByMediaStreamId.get(mediaStreamId);
+          if (existingTrackIds) {
+            for (const oldTrackId of Array.from(existingTrackIds)) {
+              if (oldTrackId === ev.track.id) continue;
+              existingTrackIds.delete(oldTrackId);
+              ctx.remoteStreamAudioTrackIds.delete(oldTrackId);
+              const oldTrack = ctx.remoteAudioStream
+                .getAudioTracks()
+                .find((t) => t.id === oldTrackId);
+              if (oldTrack) {
+                ctx.remoteAudioStream.removeTrack(oldTrack);
+              }
+              this.audio.detachRemotePeerTrack(remotePeerId, oldTrackId);
             }
-            this.audio.detachRemotePeerTrack(remotePeerId, oldTrackId);
           }
+          const trackSet = existingTrackIds ?? new Set<string>();
+          trackSet.add(ev.track.id);
+          ctx.remoteScreenAudioByMediaStreamId.set(mediaStreamId, trackSet);
+
+          const peerSlots = this.slotGuard.getSlotsForPeer(remotePeerId);
+          const matchingClaim =
+            peerSlots.find((c) => c.mediaStreamId === mediaStreamId) ??
+            (peerSlots.length === 1 ? peerSlots[0] : undefined);
+          streamKey = matchingClaim
+            ? getSlotKey(matchingClaim)
+            : `${remotePeerId}:${mediaStreamId}`;
         }
         ctx.remoteAudioStream.addTrack(ev.track);
         if (isMusicTrack) {
@@ -2296,20 +2420,32 @@ export class NullMeshClient {
         const vol = isMusicTrack
           ? this.getEffectiveMusicVolume()
           : isStreamAudio
-            ? this.getEffectiveStreamVolume(remotePeerId)
+            ? this.getEffectiveStreamVolume(streamKey ?? remotePeerId, remotePeerId)
             : (this.room?.getPeer(remotePeerId)?.localVolumePct ?? 100);
-        this.audio.attachRemotePeerTrack(remotePeerId, ev.track, vol, trackKind);
+        this.audio.attachRemotePeerTrack(remotePeerId, ev.track, vol, trackKind, streamKey);
         ev.track.onended = () => {
           ctx.remoteAudioStream.removeTrack(ev.track);
           ctx.remoteMusicTrackIds.delete(ev.track.id);
           ctx.remoteStreamAudioTrackIds.delete(ev.track.id);
+          const mSet = ctx.remoteScreenAudioByMediaStreamId.get(mediaStreamId);
+          if (mSet) {
+            mSet.delete(ev.track.id);
+            if (mSet.size === 0) {
+              ctx.remoteScreenAudioByMediaStreamId.delete(mediaStreamId);
+            }
+          }
           this.audio.detachRemotePeerTrack(remotePeerId, ev.track.id);
           this.emit();
         };
       } else {
         const peer = this.room?.getPeer(remotePeerId);
+        const mediaStreamId = stream?.id || ev.track.id;
         const labelLower = ev.track.label.toLowerCase();
+        const matchesSlotClaim = this.slotGuard
+          .getSlotsForPeer(remotePeerId)
+          .some((c) => c.mediaStreamId === mediaStreamId);
         const isScreenTrack =
+          matchesSlotClaim ||
           Boolean(peer?.screenSharing) ||
           !peer?.cameraActive ||
           labelLower.includes('screen') ||
@@ -2317,16 +2453,22 @@ export class NullMeshClient {
           (stream && stream.id !== ctx.remoteCameraStream.id && ctx.remoteCameraStream.getVideoTracks().length > 0);
 
         if (isScreenTrack) {
-          ctx.remoteScreenStream = new MediaStream([ev.track]);
+          ctx.remoteScreenStreams.set(mediaStreamId, new MediaStream([ev.track]));
         } else {
           ctx.remoteCameraStream = new MediaStream([ev.track]);
         }
 
         ev.track.onended = () => {
-          if (ctx.remoteScreenStream.getVideoTracks().some((t) => t.id === ev.track.id)) {
-            ctx.remoteScreenStream = new MediaStream(
-              ctx.remoteScreenStream.getVideoTracks().filter((t) => t.id !== ev.track.id && t.readyState === 'live')
-            );
+          const existingScreen = ctx.remoteScreenStreams.get(mediaStreamId);
+          if (existingScreen && existingScreen.getVideoTracks().some((t) => t.id === ev.track.id)) {
+            const remaining = existingScreen
+              .getVideoTracks()
+              .filter((t) => t.id !== ev.track.id && t.readyState === 'live');
+            if (remaining.length > 0) {
+              ctx.remoteScreenStreams.set(mediaStreamId, new MediaStream(remaining));
+            } else {
+              ctx.remoteScreenStreams.delete(mediaStreamId);
+            }
           }
           if (ctx.remoteCameraStream.getVideoTracks().some((t) => t.id === ev.track.id)) {
             ctx.remoteCameraStream = new MediaStream(
@@ -2451,23 +2593,33 @@ export class NullMeshClient {
       this.attachSFrameTransform(ctx.cameraSender, 'encrypt', 'video', ctx.peerId);
     }
 
-    const screenStream = this.capture.getScreenStream();
-    const screenTrack = screenStream?.getVideoTracks()[0];
-    if (screenTrack && screenStream && !ctx.screenSender) {
-      ctx.screenSender = ctx.pc.addTransceiver(screenTrack, {
+    for (const entry of this.capture.getScreenStreams()) {
+      const screenTrack = entry.stream.getVideoTracks()[0];
+      if (!screenTrack || ctx.screenSenders.has(entry.streamId)) continue;
+      const videoSender = ctx.pc.addTransceiver(screenTrack, {
         direction: 'sendonly',
-        streams: [screenStream],
+        streams: [entry.stream],
       }).sender;
-      this.applyCodecPreferences(ctx.screenSender);
-      this.attachSFrameTransform(ctx.screenSender, 'encrypt', 'video', ctx.peerId);
-      const sysAudio = screenStream.getAudioTracks()[0];
-      if (sysAudio && !ctx.screenAudioSender) {
-        ctx.screenAudioSender = ctx.pc.addTransceiver(sysAudio, {
+      this.applyCodecPreferences(videoSender);
+      this.attachSFrameTransform(videoSender, 'encrypt', 'video', ctx.peerId);
+
+      let audioSender: RTCRtpSender | null = null;
+      const sysAudio = entry.stream.getAudioTracks()[0];
+      if (sysAudio) {
+        audioSender = ctx.pc.addTransceiver(sysAudio, {
           direction: 'sendonly',
-          streams: [screenStream],
+          streams: [entry.stream],
         }).sender;
-        this.attachSFrameTransform(ctx.screenAudioSender, 'encrypt', 'audio', ctx.peerId);
+        this.attachSFrameTransform(audioSender, 'encrypt', 'audio', ctx.peerId);
       }
+
+      ctx.screenSenders.set(entry.streamId, {
+        streamId: entry.streamId,
+        mediaStreamId: entry.stream.id,
+        videoSender,
+        audioSender,
+        lastAppliedEncoding: null,
+      });
     }
 
     const musicTrack = this.musicAudio.getTrack();
@@ -2605,10 +2757,7 @@ export class NullMeshClient {
           epoch: this.room.currentEpoch,
         });
       }
-      const activeLocalClaim = this.slotGuard
-        .getActiveSlots()
-        .find((s) => s.peerId === this.localPeerId);
-      if (activeLocalClaim) {
+      for (const activeLocalClaim of this.slotGuard.getSlotsForPeer(this.localPeerId)) {
         void this.sendDataChannelMessage(ctx, {
           kind: 'slot-claim',
           claim: activeLocalClaim,
@@ -2759,12 +2908,27 @@ export class NullMeshClient {
         break;
       }
       case 'slot-claim': {
-        const wasHolding = this.slotGuard.isHoldingSlot(payload.claim.peerId);
+        const claimKey = getSlotKey(payload.claim);
+        const wasHolding = this.slotGuard.isHoldingSlot(payload.claim.peerId, payload.claim.streamId);
         const res = this.slotGuard.applyRemoteClaim(payload.claim);
         if (res.evictedPeerId === this.localPeerId) {
-          this.stopScreenShare();
+          void this.stopScreenShare(res.evictedStreamId ?? undefined);
         }
-        this.room?.updatePeer(fromPeerId, { screenSharing: res.accepted });
+        this.room?.updatePeer(fromPeerId, {
+          screenSharing: this.slotGuard.isHoldingSlot(fromPeerId),
+        });
+        if (payload.claim.mediaStreamId) {
+          const ctx = this.peerCtx.get(fromPeerId);
+          const audioTrackIds = ctx?.remoteScreenAudioByMediaStreamId.get(
+            payload.claim.mediaStreamId
+          );
+          if (audioTrackIds) {
+            const vol = this.getEffectiveStreamVolume(claimKey, fromPeerId);
+            for (const tid of audioTrackIds) {
+              this.audio.setRemoteTrackStreamKey(fromPeerId, tid, claimKey, vol);
+            }
+          }
+        }
         if (res.accepted && !wasHolding) {
           this.playSoundCue('stream-start');
         }
@@ -2772,20 +2936,47 @@ export class NullMeshClient {
         break;
       }
       case 'slot-release': {
-        this.slotGuard.releaseSlot(payload.peerId);
-        this.room?.updatePeer(fromPeerId, { screenSharing: false });
         const ctx = this.peerCtx.get(fromPeerId);
+        const releasedClaim = payload.streamId
+          ? this.slotGuard
+              .getSlotsForPeer(payload.peerId)
+              .find((c) => getSlotKey(c) === payload.streamId)
+          : undefined;
+        this.slotGuard.releaseSlot(payload.peerId, payload.streamId);
+        const stillSharing = this.slotGuard.isHoldingSlot(fromPeerId);
+        this.room?.updatePeer(fromPeerId, { screenSharing: stillSharing });
+
         if (ctx) {
-          ctx.remoteScreenStream = new MediaStream();
-          for (const oldTrackId of Array.from(ctx.remoteStreamAudioTrackIds)) {
-            ctx.remoteStreamAudioTrackIds.delete(oldTrackId);
-            const oldTrack = ctx.remoteAudioStream
-              .getAudioTracks()
-              .find((t) => t.id === oldTrackId);
-            if (oldTrack) {
-              ctx.remoteAudioStream.removeTrack(oldTrack);
+          if (payload.streamId) {
+            const targetMediaId = releasedClaim?.mediaStreamId;
+            if (targetMediaId) {
+              ctx.remoteScreenStreams.delete(targetMediaId);
+              const audioIds = ctx.remoteScreenAudioByMediaStreamId.get(targetMediaId);
+              if (audioIds) {
+                for (const tid of audioIds) {
+                  ctx.remoteStreamAudioTrackIds.delete(tid);
+                  const oldTrack = ctx.remoteAudioStream
+                    .getAudioTracks()
+                    .find((t) => t.id === tid);
+                  if (oldTrack) ctx.remoteAudioStream.removeTrack(oldTrack);
+                  this.audio.detachRemotePeerTrack(fromPeerId, tid);
+                }
+                ctx.remoteScreenAudioByMediaStreamId.delete(targetMediaId);
+              }
             }
-            this.audio.detachRemotePeerTrack(fromPeerId, oldTrackId);
+          } else {
+            ctx.remoteScreenStreams.clear();
+            ctx.remoteScreenAudioByMediaStreamId.clear();
+            for (const oldTrackId of Array.from(ctx.remoteStreamAudioTrackIds)) {
+              ctx.remoteStreamAudioTrackIds.delete(oldTrackId);
+              const oldTrack = ctx.remoteAudioStream
+                .getAudioTracks()
+                .find((t) => t.id === oldTrackId);
+              if (oldTrack) {
+                ctx.remoteAudioStream.removeTrack(oldTrack);
+              }
+              this.audio.detachRemotePeerTrack(fromPeerId, oldTrackId);
+            }
           }
         }
         this.emit();
@@ -2793,8 +2984,10 @@ export class NullMeshClient {
       }
       case 'slot-limit': {
         const evicted = this.slotGuard.setMaxSlots(payload.maxSlots);
-        if (evicted.some((c) => c.peerId === this.localPeerId)) {
-          await this.stopScreenShare();
+        for (const c of evicted) {
+          if (c.peerId === this.localPeerId) {
+            await this.stopScreenShare(c.streamId);
+          }
         }
         this.emit();
         break;
@@ -3146,7 +3339,9 @@ export class NullMeshClient {
       if (!caps || !caps.codecs) return;
       const ordered = orderVideoCodecs(caps.codecs, this.preferredCodec);
       const pc = Array.from(this.peerCtx.values()).find(
-        (c) => c.screenSender === sender || c.cameraSender === sender
+        (c) =>
+          c.cameraSender === sender ||
+          Array.from(c.screenSenders.values()).some((s) => s.videoSender === sender)
       )?.pc;
       const transceiver = pc?.getTransceivers().find((t) => t.sender === sender);
       if (transceiver && typeof transceiver.setCodecPreferences === 'function') {
@@ -3246,6 +3441,7 @@ export class NullMeshClient {
   }
 
   async startScreenShare(options: {
+    streamId?: string;
     presetId?: VideoPresetId;
     captureSystemAudio?: boolean;
     sourceId?: string | null;
@@ -3254,7 +3450,19 @@ export class NullMeshClient {
     appAudioName?: string | null;
     appAudioPid?: number | null;
   }): Promise<boolean> {
-    const claim = this.slotGuard.claimSlot(this.localPeerId, `${this.displayName}'s Screen`);
+    const existingLocalStreams = this.capture.getScreenStreams();
+    if (!options.streamId && existingLocalStreams.length >= 3) {
+      this.error = 'You can stream up to 3 concurrent screens or applications at once.';
+      this.emit();
+      return false;
+    }
+
+    const streamId =
+      options.streamId ?? `${this.localPeerId}#${++this.localStreamSeq}`;
+    const rawLabel = options.sourceName?.trim() || `${this.displayName}'s Screen`;
+    const label = rawLabel.length > 36 ? `${rawLabel.slice(0, 35)}…` : rawLabel;
+
+    const claim = this.slotGuard.claimSlot(this.localPeerId, label, streamId);
     if (!claim.granted) {
       this.error = `All ${this.slotGuard.limit} screen-share slots are currently in use.`;
       this.emit();
@@ -3268,6 +3476,8 @@ export class NullMeshClient {
     try {
       this.error = null;
       const { stream, audioFallbackReason, audioBackend } = await this.capture.startScreenShare({
+        streamId,
+        label,
         presetId,
         captureSystemAudio: options.captureSystemAudio ?? true,
         sourceId: options.sourceId,
@@ -3286,8 +3496,17 @@ export class NullMeshClient {
         appAudioPid: options.appAudioPid,
       };
 
+      const finalizedClaim = this.slotGuard.claimSlot(
+        this.localPeerId,
+        label,
+        streamId,
+        stream.id
+      );
+      const claimToBroadcast = finalizedClaim.granted ? finalizedClaim.claim : claim.claim;
+
       if (audioFallbackReason) {
-        this.diagLog.log('audio', 'Screen share started without system audio', {
+        this.diagLog.log('audio', `Screen share (${label}) started without system audio`, {
+          streamId,
           audioBackend,
           audioFallbackReason,
         });
@@ -3295,11 +3514,12 @@ export class NullMeshClient {
           id: randomId('sys'),
           senderId: 'system',
           senderName: 'NullMesh',
-          text: `Screen share started without system audio (${audioFallbackReason})`,
+          text: `Stream "${label}" started without system audio (${audioFallbackReason})`,
           system: true,
         });
       } else if (audioBackend) {
-        this.diagLog.log('audio', 'Screen share system audio active', {
+        this.diagLog.log('audio', `Screen share (${label}) system audio active`, {
+          streamId,
           audioBackend,
           audioFallbackReason: null,
         });
@@ -3307,7 +3527,7 @@ export class NullMeshClient {
           id: randomId('sys'),
           senderId: 'system',
           senderName: 'NullMesh',
-          text: `Screen share system audio active (${audioBackend}, 48 kHz stereo)`,
+          text: `Stream "${label}" audio active (${audioBackend}, 48 kHz stereo)`,
           system: true,
         });
       }
@@ -3315,82 +3535,149 @@ export class NullMeshClient {
       const videoTrack = stream.getVideoTracks()[0];
       if (videoTrack) {
         videoTrack.onended = () => {
-          if (this.capture.getScreenStream()?.getVideoTracks()[0] === videoTrack) {
-            void this.stopScreenShare();
+          if (this.capture.getScreenStream(streamId)?.getVideoTracks()[0] === videoTrack) {
+            void this.stopScreenShare(streamId);
           }
         };
       }
-      this.localScreenStartedAtMs = performance.now();
+      if (this.localScreenStartedAtMs === 0) {
+        this.localScreenStartedAtMs = performance.now();
+      }
 
       for (const ctx of this.peerCtx.values()) {
+        const existingSender = ctx.screenSenders.get(streamId);
+        let videoSender: RTCRtpSender | null = existingSender?.videoSender ?? null;
+        let audioSender: RTCRtpSender | null = existingSender?.audioSender ?? null;
+
         if (videoTrack) {
-          ctx.lastAppliedEncoding = null;
-          if (ctx.screenSender) {
-            await ctx.screenSender.replaceTrack(videoTrack);
+          if (videoSender) {
+            await videoSender.replaceTrack(videoTrack);
           } else {
-            ctx.screenSender = ctx.pc.addTransceiver(videoTrack, { direction: 'sendonly', streams: [stream] }).sender;
-            this.applyCodecPreferences(ctx.screenSender);
-            this.attachSFrameTransform(ctx.screenSender, 'encrypt', 'video', ctx.peerId);
+            videoSender = ctx.pc.addTransceiver(videoTrack, {
+              direction: 'sendonly',
+              streams: [stream],
+            }).sender;
+            this.applyCodecPreferences(videoSender);
+            this.attachSFrameTransform(videoSender, 'encrypt', 'video', ctx.peerId);
           }
         }
+
         const sysAudio = stream.getAudioTracks()[0];
         if (sysAudio) {
-          if (ctx.screenAudioSender) {
-            await ctx.screenAudioSender.replaceTrack(sysAudio);
+          if (audioSender) {
+            await audioSender.replaceTrack(sysAudio);
           } else {
-            ctx.screenAudioSender = ctx.pc.addTransceiver(sysAudio, { direction: 'sendonly', streams: [stream] }).sender;
-            this.attachSFrameTransform(ctx.screenAudioSender, 'encrypt', 'audio', ctx.peerId);
+            audioSender = ctx.pc.addTransceiver(sysAudio, {
+              direction: 'sendonly',
+              streams: [stream],
+            }).sender;
+            this.attachSFrameTransform(audioSender, 'encrypt', 'audio', ctx.peerId);
           }
-        } else if (ctx.screenAudioSender) {
+        } else if (audioSender) {
           try {
-            ctx.pc.removeTrack(ctx.screenAudioSender);
+            ctx.pc.removeTrack(audioSender);
           } catch {
             // ignore
           }
-          ctx.screenAudioSender = null;
+          audioSender = null;
         }
-        if (videoTrack) {
+
+        if (videoSender) {
+          ctx.screenSenders.set(streamId, {
+            streamId,
+            mediaStreamId: stream.id,
+            videoSender,
+            audioSender,
+            lastAppliedEncoding: null,
+          });
           await this.applySenderBitrateForPeer(ctx.peerId);
         }
       }
 
-      await this.broadcastDataChannel({ kind: 'slot-claim', claim: claim.claim });
+      await this.broadcastDataChannel({ kind: 'slot-claim', claim: claimToBroadcast });
       await this.broadcastPresence();
       this.emit();
       return true;
     } catch (err) {
-      this.slotGuard.releaseSlot(this.localPeerId);
-      await this.capture.stopScreenShare();
+      this.slotGuard.releaseSlot(this.localPeerId, streamId);
+      await this.capture.stopScreenShare(streamId);
       this.error = err instanceof Error ? err.message : 'Screen capture cancelled';
       this.emit();
       return false;
     }
   }
 
-  async stopScreenShare(): Promise<void> {
+  async stopScreenShare(streamId?: string): Promise<void> {
+    if (streamId) {
+      await this.capture.stopScreenShare(streamId);
+      this.slotGuard.releaseSlot(this.localPeerId, streamId);
+
+      for (const ctx of this.peerCtx.values()) {
+        const senderState = ctx.screenSenders.get(streamId);
+        if (!senderState) continue;
+        try {
+          ctx.pc.removeTrack(senderState.videoSender);
+        } catch {
+          // ignore
+        }
+        if (senderState.audioSender) {
+          try {
+            ctx.pc.removeTrack(senderState.audioSender);
+          } catch {
+            // ignore
+          }
+        }
+        ctx.screenSenders.delete(streamId);
+      }
+
+      const remaining = this.capture.getScreenStreams();
+      if (remaining.length === 0) {
+        this.localScreenStartedAtMs = 0;
+        this.activeScreenShareOptions = null;
+      } else {
+        const first = remaining[0]!;
+        this.activeScreenShareOptions = {
+          presetId: first.presetId,
+          captureSystemAudio: first.options.captureSystemAudio,
+          sourceId: first.options.sourceId,
+          sourceKind: first.options.sourceKind,
+          sourceName: first.options.sourceName,
+          appAudioName: first.options.appAudioName,
+          appAudioPid: first.options.appAudioPid,
+        };
+      }
+
+      await this.broadcastDataChannel({
+        kind: 'slot-release',
+        peerId: this.localPeerId,
+        streamId,
+      });
+      await this.broadcastPresence();
+      this.emit();
+      return;
+    }
+
     this.localScreenStartedAtMs = 0;
     this.activeScreenShareOptions = null;
     await this.capture.stopScreenShare();
     this.slotGuard.releaseSlot(this.localPeerId);
 
     for (const ctx of this.peerCtx.values()) {
-      if (ctx.screenSender) {
+      for (const senderState of ctx.screenSenders.values()) {
         try {
-          ctx.pc.removeTrack(ctx.screenSender);
+          ctx.pc.removeTrack(senderState.videoSender);
         } catch {
           // ignore
         }
-        ctx.screenSender = null;
-        ctx.lastAppliedEncoding = null;
-      }
-      if (ctx.screenAudioSender) {
-        try {
-          ctx.pc.removeTrack(ctx.screenAudioSender);
-        } catch {
-          // ignore
+        if (senderState.audioSender) {
+          try {
+            ctx.pc.removeTrack(senderState.audioSender);
+          } catch {
+            // ignore
+          }
         }
-        ctx.screenAudioSender = null;
       }
+      ctx.screenSenders.clear();
     }
 
     await this.broadcastDataChannel({ kind: 'slot-release', peerId: this.localPeerId });
@@ -3432,8 +3719,11 @@ export class NullMeshClient {
    */
   async requestRemoteStreamQuality(
     broadcasterPeerId: string,
-    presetId: VideoPresetId | 'auto'
+    presetId: VideoPresetId | 'auto',
+    streamId?: string
   ): Promise<void> {
+    const key = streamId ?? broadcasterPeerId;
+    this.viewerQualitySelections.set(key, presetId);
     this.viewerQualitySelections.set(broadcasterPeerId, presetId);
     const ctx = this.peerCtx.get(broadcasterPeerId);
     if (!ctx) return;
@@ -3457,6 +3747,7 @@ export class NullMeshClient {
 
     await this.sendDataChannelMessage(ctx, {
       kind: 'viewer-quality',
+      streamId,
       ...spec,
     });
     this.emit();
@@ -3464,49 +3755,58 @@ export class NullMeshClient {
 
   private async applySenderBitrateForPeer(peerId: string): Promise<void> {
     const ctx = this.peerCtx.get(peerId);
-    if (!ctx?.screenSender) return;
-    try {
-      const target = this.bandwidth.computePeerEncodingParams(
-        peerId,
-        Math.max(1, this.peerCtx.size)
-      );
-      const watchedSet = this.remoteWatching.get(peerId);
-      const watchedUpdatedAt = this.remoteWatchingUpdatedAt.get(peerId) ?? 0;
-      const shouldSendVideo = !(
-        this.slotGuard.isHoldingSlot(this.localPeerId) &&
-        watchedSet !== undefined &&
-        watchedUpdatedAt > this.localScreenStartedAtMs + 2500 &&
-        !watchedSet.has(this.localPeerId)
-      );
+    if (!ctx || ctx.screenSenders.size === 0) return;
+    const streamDivisor = Math.max(1, ctx.screenSenders.size);
+    const target = this.bandwidth.computePeerEncodingParams(
+      peerId,
+      Math.max(1, this.peerCtx.size)
+    );
+    const watchedSet = this.remoteWatching.get(peerId);
+    const watchedUpdatedAt = this.remoteWatchingUpdatedAt.get(peerId) ?? 0;
 
-      const prev = ctx.lastAppliedEncoding;
-      if (
-        prev &&
-        prev.active === shouldSendVideo &&
-        prev.maxFramerate === target.maxFramerate &&
-        prev.scaleResolutionDownBy === target.scaleResolutionDownBy &&
-        Math.abs(prev.maxBitrate - target.maxBitrateBps) < prev.maxBitrate * 0.05
-      ) {
-        return;
-      }
+    for (const senderState of ctx.screenSenders.values()) {
+      try {
+        const shouldSendVideo = !(
+          this.slotGuard.isHoldingSlot(this.localPeerId, senderState.streamId) &&
+          watchedSet !== undefined &&
+          watchedUpdatedAt > this.localScreenStartedAtMs + 2500 &&
+          !watchedSet.has(senderState.streamId) &&
+          !watchedSet.has(this.localPeerId)
+        );
+        const perStreamBitrate = Math.max(
+          250_000,
+          Math.round(target.maxBitrateBps / streamDivisor)
+        );
 
-      const params = ctx.screenSender.getParameters();
-      if (!params.encodings || params.encodings.length === 0) {
-        params.encodings = [{}];
+        const prev = senderState.lastAppliedEncoding;
+        if (
+          prev &&
+          prev.active === shouldSendVideo &&
+          prev.maxFramerate === target.maxFramerate &&
+          prev.scaleResolutionDownBy === target.scaleResolutionDownBy &&
+          Math.abs(prev.maxBitrate - perStreamBitrate) < prev.maxBitrate * 0.05
+        ) {
+          continue;
+        }
+
+        const params = senderState.videoSender.getParameters();
+        if (!params.encodings || params.encodings.length === 0) {
+          params.encodings = [{}];
+        }
+        params.encodings[0]!.active = shouldSendVideo;
+        params.encodings[0]!.maxBitrate = perStreamBitrate;
+        params.encodings[0]!.maxFramerate = target.maxFramerate;
+        params.encodings[0]!.scaleResolutionDownBy = target.scaleResolutionDownBy;
+        await senderState.videoSender.setParameters(params);
+        senderState.lastAppliedEncoding = {
+          maxBitrate: perStreamBitrate,
+          maxFramerate: target.maxFramerate,
+          scaleResolutionDownBy: target.scaleResolutionDownBy,
+          active: shouldSendVideo,
+        };
+      } catch {
+        // Ignore browser parameter constraints if track is closing
       }
-      params.encodings[0]!.active = shouldSendVideo;
-      params.encodings[0]!.maxBitrate = target.maxBitrateBps;
-      params.encodings[0]!.maxFramerate = target.maxFramerate;
-      params.encodings[0]!.scaleResolutionDownBy = target.scaleResolutionDownBy;
-      await ctx.screenSender.setParameters(params);
-      ctx.lastAppliedEncoding = {
-        maxBitrate: target.maxBitrateBps,
-        maxFramerate: target.maxFramerate,
-        scaleResolutionDownBy: target.scaleResolutionDownBy,
-        active: shouldSendVideo,
-      };
-    } catch {
-      // Ignore browser parameter constraints if track is closing
     }
   }
 
@@ -3931,11 +4231,20 @@ export class NullMeshClient {
     }
   }
 
-  private getEffectiveStreamVolume(peerId: string): number {
-    if (this.streamMuted.get(peerId) || this.hiddenStreamPeers.has(peerId)) {
+  private getEffectiveStreamVolume(streamKey: string, fallbackPeerId?: string): number {
+    if (
+      this.streamMuted.get(streamKey) ||
+      this.hiddenStreamPeers.has(streamKey) ||
+      (fallbackPeerId &&
+        (this.streamMuted.get(fallbackPeerId) || this.hiddenStreamPeers.has(fallbackPeerId)))
+    ) {
       return 0;
     }
-    return this.streamVolumes.get(peerId) ?? 100;
+    return (
+      this.streamVolumes.get(streamKey) ??
+      (fallbackPeerId ? this.streamVolumes.get(fallbackPeerId) : undefined) ??
+      100
+    );
   }
 
   setPeerVolume(peerId: string, volumePct: number): void {
@@ -3944,25 +4253,25 @@ export class NullMeshClient {
     this.emit();
   }
 
-  setPeerStreamVolume(peerId: string, volumePct: number): void {
+  setPeerStreamVolume(streamKey: string, volumePct: number): void {
     const clamped = Math.max(0, Math.min(200, Math.round(volumePct)));
-    this.streamVolumes.set(peerId, clamped);
+    this.streamVolumes.set(streamKey, clamped);
     if (clamped > 0) {
-      this.streamMuted.set(peerId, false);
+      this.streamMuted.set(streamKey, false);
     }
-    this.audio.setRemotePeerVolume(peerId, this.getEffectiveStreamVolume(peerId), 'stream');
+    this.audio.setRemoteStreamVolume(streamKey, this.getEffectiveStreamVolume(streamKey));
     this.emit();
   }
 
-  setPeerStreamMuted(peerId: string, muted: boolean): void {
-    this.streamMuted.set(peerId, muted);
-    this.audio.setRemotePeerVolume(peerId, this.getEffectiveStreamVolume(peerId), 'stream');
+  setPeerStreamMuted(streamKey: string, muted: boolean): void {
+    this.streamMuted.set(streamKey, muted);
+    this.audio.setRemoteStreamVolume(streamKey, this.getEffectiveStreamVolume(streamKey));
     this.emit();
   }
 
-  setWatchingStreams(broadcasterPeerIds: string[], hiddenPeerIds: string[] = []): void {
-    const nextWatching = new Set(broadcasterPeerIds);
-    const nextHidden = new Set(hiddenPeerIds);
+  setWatchingStreams(broadcasterIds: string[], hiddenIds: string[] = []): void {
+    const nextWatching = new Set(broadcasterIds);
+    const nextHidden = new Set(hiddenIds);
 
     const prevKey = Array.from(this.localWatchingIds).sort().join(',');
     const nextKey = Array.from(nextWatching).sort().join(',');
@@ -3976,7 +4285,11 @@ export class NullMeshClient {
 
     if (hiddenChanged) {
       for (const peerId of this.peerCtx.keys()) {
-        this.audio.setRemotePeerVolume(peerId, this.getEffectiveStreamVolume(peerId), 'stream');
+        this.audio.setRemoteStreamVolume(peerId, this.getEffectiveStreamVolume(peerId));
+        for (const claim of this.slotGuard.getSlotsForPeer(peerId)) {
+          const sk = getSlotKey(claim);
+          this.audio.setRemoteStreamVolume(sk, this.getEffectiveStreamVolume(sk, peerId));
+        }
       }
     }
 
@@ -4029,13 +4342,13 @@ export class NullMeshClient {
     if (opts.preferredCodec) this.preferredCodec = opts.preferredCodec;
     if (codecChanged) {
       for (const ctx of this.peerCtx.values()) {
-        if (ctx.screenSender) {
-          this.applyCodecPreferences(ctx.screenSender);
+        for (const s of ctx.screenSenders.values()) {
+          this.applyCodecPreferences(s.videoSender);
         }
         if (ctx.cameraSender) {
           this.applyCodecPreferences(ctx.cameraSender);
         }
-        if ((ctx.screenSender || ctx.cameraSender) && ctx.readyToNegotiate) {
+        if ((ctx.screenSenders.size > 0 || ctx.cameraSender) && ctx.readyToNegotiate) {
           void this.runNegotiation(ctx, true);
         }
       }
@@ -4048,7 +4361,9 @@ export class NullMeshClient {
       this.bandwidth.setSourcePreset(opts.screenPresetId);
       await this.capture.applyScreenPreset(opts.screenPresetId);
       for (const ctx of this.peerCtx.values()) {
-        ctx.lastAppliedEncoding = null;
+        for (const s of ctx.screenSenders.values()) {
+          s.lastAppliedEncoding = null;
+        }
       }
       for (const peerId of this.peerCtx.keys()) {
         await this.applySenderBitrateForPeer(peerId);
@@ -4063,8 +4378,10 @@ export class NullMeshClient {
     }
     if (opts.maxScreenSlots !== undefined) {
       const evicted = this.slotGuard.setMaxSlots(opts.maxScreenSlots);
-      if (evicted.some((c) => c.peerId === this.localPeerId)) {
-        await this.stopScreenShare();
+      for (const c of evicted) {
+        if (c.peerId === this.localPeerId) {
+          await this.stopScreenShare(c.streamId);
+        }
       }
       await this.broadcastDataChannel({
         kind: 'slot-limit',
@@ -4135,6 +4452,14 @@ export class NullMeshClient {
       this.peerCtx.delete(peerId);
     }
     this.audio.detachRemotePeerAudio(peerId);
+    for (const c of this.slotGuard.getSlotsForPeer(peerId)) {
+      const sk = getSlotKey(c);
+      this.viewerQualitySelections.delete(sk);
+      this.streamVolumes.delete(sk);
+      this.streamMuted.delete(sk);
+      this.hiddenStreamPeers.delete(sk);
+      this.localWatchingIds.delete(sk);
+    }
     this.slotGuard.releaseSlot(peerId);
     this.bandwidth.removePeer(peerId);
     this.viewerQualitySelections.delete(peerId);
@@ -4269,10 +4594,12 @@ export class NullMeshClient {
           }
         });
 
+        const firstOutSender = ctx.screenSenders.values().next().value;
+        const firstInStream = ctx.remoteScreenStreams.values().next().value;
         const activeOutVideoTrackId =
-          ctx.screenSender?.track?.id ?? ctx.cameraSender?.track?.id ?? null;
+          firstOutSender?.videoSender.track?.id ?? ctx.cameraSender?.track?.id ?? null;
         const activeInVideoTrackId =
-          ctx.remoteScreenStream.getVideoTracks().find((t) => t.readyState === 'live')?.id ??
+          firstInStream?.getVideoTracks().find((t) => t.readyState === 'live')?.id ??
           ctx.remoteCameraStream.getVideoTracks().find((t) => t.readyState === 'live')?.id ??
           null;
 
@@ -4497,7 +4824,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.46',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.47',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,

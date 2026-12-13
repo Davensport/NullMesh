@@ -36,7 +36,8 @@ export const App: React.FC = () => {
   const [modalState, setModalState] = useState<{
     open: boolean;
     mode: 'settings' | 'share-picker';
-  }>({ open: false, mode: 'settings' });
+    replaceStreamId?: string | null;
+  }>({ open: false, mode: 'settings', replaceStreamId: null });
   const [pttAccelerator, setPttAccelerator] = useState('CommandOrControl+Shift+Space');
   const [muteAccelerator, setMuteAccelerator] = useState('');
   const [deafenAccelerator, setDeafenAccelerator] = useState('');
@@ -1013,8 +1014,14 @@ export const App: React.FC = () => {
         transmissionMode={audioConfig.transmissionMode}
         onToggleMute={() => void client.setMuted(!state.localMuted)}
         onToggleDeafen={() => void client.setDeafened(!state.localDeafened)}
-        onOpenSharePicker={() => setModalState({ open: true, mode: 'share-picker' })}
-        onStopScreenShare={() => void client.stopScreenShare()}
+        onOpenSharePicker={(replaceStreamId) =>
+          setModalState({
+            open: true,
+            mode: 'share-picker',
+            replaceStreamId: replaceStreamId ?? null,
+          })
+        }
+        onStopScreenShare={(streamId) => void client.stopScreenShare(streamId)}
         onChangeStreamQuality={(presetId) => {
           void client.updateMediaPreferences({ screenPresetId: presetId });
           persistPrefsIfEnabled({ screenPresetId: presetId });
@@ -1100,15 +1107,21 @@ export const App: React.FC = () => {
             ? () => void handleToggleVoiceHudClickThrough()
             : undefined
         }
-        onRequestViewerQuality={(pid, preset) =>
-          void client.requestRemoteStreamQuality(pid, preset)
+        onRequestViewerQuality={(pid, preset, streamId) =>
+          void client.requestRemoteStreamQuality(pid, preset, streamId)
         }
-        onStreamVolumeChange={(pid, vol) => client.setPeerStreamVolume(pid, vol)}
-        onStreamMuteToggle={(pid, muted) => client.setPeerStreamMuted(pid, muted)}
+        onStreamVolumeChange={(streamKey, vol) => client.setPeerStreamVolume(streamKey, vol)}
+        onStreamMuteToggle={(streamKey, muted) => client.setPeerStreamMuted(streamKey, muted)}
         onWatchingStreamsChange={(watchingIds, hiddenIds) =>
           client.setWatchingStreams(watchingIds, hiddenIds)
         }
-        onStartScreenShare={() => setModalState({ open: true, mode: 'share-picker' })}
+        onStartScreenShare={() =>
+          setModalState({ open: true, mode: 'share-picker', replaceStreamId: null })
+        }
+        onAddScreenShare={() =>
+          setModalState({ open: true, mode: 'share-picker', replaceStreamId: null })
+        }
+        onStopLocalStream={(streamId) => void client.stopScreenShare(streamId)}
         onSwitchCodec={(codec) => {
           void client.updateMediaPreferences({ preferredCodec: codec });
           persistPrefsIfEnabled({ preferredCodec: codec });
@@ -1141,6 +1154,7 @@ export const App: React.FC = () => {
       <MediaSettingsModal
         open={modalState.open}
         mode={modalState.mode}
+        replaceStreamId={modalState.replaceStreamId ?? null}
         state={state}
         platformInfo={platformInfo}
         audioConfig={audioConfig}
@@ -1176,8 +1190,12 @@ export const App: React.FC = () => {
         onUpdateDebugLogHotkey={(accel) => bindGlobalHotkey('debug-log', accel)}
         onExportDebugLog={() => void handleExportDebugLog()}
         onStartShareWithSource={async (opts) => {
-          setModalState((s) => ({ ...s, open: false }));
-          await client.startScreenShare(opts);
+          const replaceId = modalState.replaceStreamId ?? undefined;
+          setModalState((s) => ({ ...s, open: false, replaceStreamId: null }));
+          await client.startScreenShare({
+            ...opts,
+            ...(replaceId ? { streamId: replaceId } : {}),
+          });
         }}
       />
       {debugToastBanner}

@@ -88,6 +88,37 @@ describe('RoomController, ScreenShareSlotGuard, Codec & Bandwidth Controller', (
     expect(guardA.getActiveSlots().length).toBe(6);
   });
 
+  it('supports multiple simultaneous streams from a single peer with per-stream release', () => {
+    const guardA = new ScreenShareSlotGuard(4);
+    const guardB = new ScreenShareSlotGuard(4);
+
+    const browser = guardA.claimSlot('peer-a', 'Chrome', 'peer-a#1', 'ms-browser');
+    const game = guardA.claimSlot('peer-a', 'Game', 'peer-a#2', 'ms-game');
+    expect(browser.granted).toBe(true);
+    expect(game.granted).toBe(true);
+    expect(guardA.isHoldingSlot('peer-a')).toBe(true);
+    expect(guardA.isHoldingSlot('peer-a', 'peer-a#1')).toBe(true);
+    expect(guardA.isHoldingSlot('peer-a', 'peer-a#2')).toBe(true);
+    expect(guardA.getSlotsForPeer('peer-a').length).toBe(2);
+
+    if (browser.granted && game.granted) {
+      guardB.applyRemoteClaim(game.claim);
+      guardB.applyRemoteClaim(browser.claim);
+    }
+    expect(guardB.getActiveSlots().map((s) => s.streamId)).toEqual(['peer-a#1', 'peer-a#2']);
+
+    // Release only stream #1 -> stream #2 stays active
+    expect(guardA.releaseSlot('peer-a', 'peer-a#1')).toBe(true);
+    expect(guardA.isHoldingSlot('peer-a')).toBe(true);
+    expect(guardA.isHoldingSlot('peer-a', 'peer-a#1')).toBe(false);
+    expect(guardA.isHoldingSlot('peer-a', 'peer-a#2')).toBe(true);
+
+    // Release all slots for peer-a (disconnect)
+    expect(guardB.releaseSlot('peer-a')).toBe(true);
+    expect(guardB.isHoldingSlot('peer-a')).toBe(false);
+    expect(guardB.getActiveSlots().length).toBe(0);
+  });
+
   it('steps down a single slow viewer without forcing broadcaster or other peers down', () => {
     const bw = new MeshBandwidthController({ uplinkCapKbps: 40000 });
     bw.setSourcePreset('1440p60-high'); // 2560x1440 @ 60fps, 16000 kbps

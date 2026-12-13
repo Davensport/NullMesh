@@ -14,6 +14,7 @@ import type { MeshUiState } from '../webrtc/peerMesh.js';
 interface MediaSettingsModalProps {
   open: boolean;
   mode: 'settings' | 'share-picker';
+  replaceStreamId?: string | null;
   state: MeshUiState;
   platformInfo: PlatformCaptureInfo | null;
   audioConfig: AudioPipelineConfig;
@@ -66,6 +67,7 @@ const STREAM_QUALITY_TIERS: Array<{
 export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
   open,
   mode,
+  replaceStreamId = null,
   state,
   platformInfo,
   audioConfig,
@@ -285,9 +287,11 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
         >
           <h2 style={{ margin: 0, fontSize: 18 }}>
             {mode === 'share-picker'
-              ? state.localScreenSharing
+              ? replaceStreamId
                 ? 'Switch Screen or Application'
-                : 'Share Screen or Application'
+                : state.localScreenSharing
+                  ? 'Add Another Stream'
+                  : 'Share Screen or Application'
               : 'Settings'}
           </h2>
           <button type="button" className="btn btn-secondary" onClick={onClose}>

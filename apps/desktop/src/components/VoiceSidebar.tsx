@@ -54,8 +54,8 @@ interface VoiceSidebarProps {
   transmissionMode: 'vad' | 'ptt';
   onToggleMute: () => void;
   onToggleDeafen: () => void;
-  onOpenSharePicker: () => void;
-  onStopScreenShare: () => void;
+  onOpenSharePicker: (replaceStreamId?: string) => void;
+  onStopScreenShare: (streamId?: string) => void;
   onChangeStreamQuality: (presetId: VideoPresetId) => void;
   onToggleCamera: () => void;
   onOpenSettings: () => void;
@@ -932,18 +932,90 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                style={{ width: '100%', padding: '7px 10px', fontSize: 12, justifyContent: 'flex-start' }}
-                onClick={() => {
-                  setStreamMenuOpen(false);
-                  onOpenSharePicker();
-                }}
-              >
-                <AppWindow size={14} />
-                Change Screen / App
-              </button>
+              {state.localScreenStreams.map((s) => (
+                <div
+                  key={s.streamId}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    padding: '4px 6px',
+                    borderRadius: 6,
+                    background: 'rgba(255,255,255,0.04)',
+                    border: '1px solid rgba(255,255,255,0.08)',
+                  }}
+                >
+                  <span
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      fontSize: 11,
+                      color: 'var(--text-primary)',
+                    }}
+                    title={s.label}
+                  >
+                    {s.label}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ padding: '2px 6px', fontSize: 10.5 }}
+                    title="Switch screen/app for this stream"
+                    onClick={() => {
+                      setStreamMenuOpen(false);
+                      onOpenSharePicker(s.streamId);
+                    }}
+                  >
+                    Swap
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    style={{ padding: '2px 6px', fontSize: 10.5 }}
+                    title="Stop only this stream"
+                    onClick={() => {
+                      if (state.localScreenStreams.length <= 1) {
+                        setStreamMenuOpen(false);
+                      }
+                      onStopScreenShare(s.streamId);
+                    }}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+              {state.activeScreenSlots.length < state.maxScreenSlots &&
+                state.localScreenStreams.length < 3 && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ width: '100%', padding: '7px 10px', fontSize: 12, justifyContent: 'flex-start' }}
+                    onClick={() => {
+                      setStreamMenuOpen(false);
+                      onOpenSharePicker();
+                    }}
+                  >
+                    <Plus size={14} />
+                    Add Another Stream
+                  </button>
+                )}
+              {state.localScreenStreams.length === 0 && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ width: '100%', padding: '7px 10px', fontSize: 12, justifyContent: 'flex-start' }}
+                  onClick={() => {
+                    setStreamMenuOpen(false);
+                    onOpenSharePicker();
+                  }}
+                >
+                  <AppWindow size={14} />
+                  Change Screen / App
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-danger"
@@ -954,7 +1026,7 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
                 }}
               >
                 <MonitorOff size={14} />
-                Stop Streaming
+                {state.localScreenStreams.length > 1 ? 'Stop All Streams' : 'Stop Streaming'}
               </button>
             </div>
           </div>
@@ -1027,7 +1099,11 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
           >
             <MonitorUp size={16} />
             <span style={{ fontSize: state.localScreenSharing ? 10.5 : undefined, whiteSpace: 'nowrap' }}>
-              {state.localScreenSharing ? 'Streaming' : 'Share'}
+              {state.localScreenStreams.length > 1
+                ? `${state.localScreenStreams.length} Streams`
+                : state.localScreenSharing
+                  ? 'Streaming'
+                  : 'Share'}
             </span>
           </button>
         </div>

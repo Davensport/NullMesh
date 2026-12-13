@@ -57,7 +57,7 @@ export interface NullMeshDesktopAPI {
   startEmbeddedSignaling(host?: string, port?: number): Promise<EmbeddedSignalingStatus>;
   stopEmbeddedSignaling(): Promise<void>;
   startNativeAudioLoopback(options?: LoopbackStartOptions): Promise<LoopbackStartResult>;
-  stopNativeAudioLoopback(): Promise<void>;
+  stopNativeAudioLoopback(streamKey?: string): Promise<void>;
   listAudioApplications(): Promise<PipeWireAudioApp[]>;
   startPublicTunnel(port?: number): Promise<PublicTunnelResult>;
   stopPublicTunnel(): Promise<void>;
@@ -84,6 +84,9 @@ export interface NullMeshDesktopAPI {
   writeClipboardText(text: string): Promise<boolean>;
   onDeepLink(listener: (inviteUri: string) => void): () => void;
   onLoopbackPcm(listener: (pcm: Uint8Array) => void): () => void;
+  onStreamLoopbackPcm(
+    listener: (payload: { streamKey: string; pcm: Uint8Array }) => void
+  ): () => void;
   checkMusicBotDeps(): Promise<MusicBotDepsStatus>;
   installMusicBotDeps(): Promise<MusicBotDepsStatus>;
   resolveMusicTrack(query: string, requestedBy: string): Promise<MusicTrackInfo>;
@@ -159,7 +162,8 @@ const api: NullMeshDesktopAPI = {
   stopEmbeddedSignaling: () => ipcRenderer.invoke('nullmesh:stop-embedded-signaling'),
   startNativeAudioLoopback: (options?: LoopbackStartOptions) =>
     ipcRenderer.invoke('nullmesh:start-native-audio-loopback', options),
-  stopNativeAudioLoopback: () => ipcRenderer.invoke('nullmesh:stop-native-audio-loopback'),
+  stopNativeAudioLoopback: (streamKey?: string) =>
+    ipcRenderer.invoke('nullmesh:stop-native-audio-loopback', streamKey),
   listAudioApplications: () => ipcRenderer.invoke('nullmesh:list-audio-apps'),
   startPublicTunnel: (port) => ipcRenderer.invoke('nullmesh:start-public-tunnel', port),
   stopPublicTunnel: () => ipcRenderer.invoke('nullmesh:stop-public-tunnel'),
@@ -203,6 +207,14 @@ const api: NullMeshDesktopAPI = {
     const handler = (_event: Electron.IpcRendererEvent, pcm: Uint8Array) => listener(pcm);
     ipcRenderer.on('nullmesh:loopback-pcm', handler);
     return () => ipcRenderer.removeListener('nullmesh:loopback-pcm', handler);
+  },
+  onStreamLoopbackPcm: (listener) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      payload: { streamKey: string; pcm: Uint8Array }
+    ) => listener(payload);
+    ipcRenderer.on('nullmesh:loopback-pcm-stream', handler);
+    return () => ipcRenderer.removeListener('nullmesh:loopback-pcm-stream', handler);
   },
   checkMusicBotDeps: () => ipcRenderer.invoke('nullmesh:music-check-deps'),
   installMusicBotDeps: () => ipcRenderer.invoke('nullmesh:music-install-deps'),
