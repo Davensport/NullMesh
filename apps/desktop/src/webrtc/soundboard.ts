@@ -15,6 +15,31 @@ export const BUILTIN_SOUNDBOARD_CLIPS: readonly SoundboardClip[] = [
 ];
 
 /**
+ * Decodes a `data:audio/...;base64,...` URI strictly in memory without `fetch()`,
+ * avoiding Chromium CSP `connect-src` restrictions on `data:` URLs.
+ */
+export function decodeDataUrlToArrayBuffer(dataUrl: string): ArrayBuffer {
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx === -1) {
+    throw new Error('Malformed audio data URL (missing comma separator)');
+  }
+  const header = dataUrl.slice(0, commaIdx).toLowerCase();
+  if (!header.startsWith('data:audio/') || !header.includes(';base64')) {
+    throw new Error('Unsupported audio data URL (must be base64 data:audio/*)');
+  }
+  const b64 = dataUrl.slice(commaIdx + 1).replace(/\s+/g, '');
+  if (!b64) {
+    throw new Error('Audio data URL payload is empty');
+  }
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+/**
  * Squad Soundboard audio engine:
  *  - Plays 6 zero-disk Web Audio starter clips with no external files
  *  - Decodes & caches custom uploaded clips strictly in RAM
@@ -28,19 +53,36 @@ export class SoundboardPlayer {
   private volumePct = 80;
   private muted = false;
   private deafened = false;
+  private outputDeviceId = '';
 
-  private ensureCtx(): AudioContext | null {
+  private async ensureCtx(): Promise<AudioContext | null> {
     if (typeof AudioContext === 'undefined') return null;
     if (!this.ctx || this.ctx.state === 'closed') {
-      this.ctx = new AudioContext();
-      this.masterGain = this.ctx.createGain();
+      const ctx = new AudioContext();
+      this.ctx = ctx;
+      this.masterGain = ctx.createGain();
       this.applyGain();
-      this.masterGain.connect(this.ctx.destination);
+      this.masterGain.connect(ctx.destination);
+      if (this.outputDeviceId) {
+        await this.applySinkToContext(ctx, this.outputDeviceId);
+      }
     }
     if (this.ctx.state === 'suspended') {
-      void this.ctx.resume().catch(() => {});
+      await this.ctx.resume().catch(() => {});
     }
     return this.ctx;
+  }
+
+  private async applySinkToContext(ctx: AudioContext, deviceId: string): Promise<void> {
+    if ('setSinkId' in ctx && typeof ctx.setSinkId === 'function') {
+      try {
+        await (ctx as AudioContext & { setSinkId: (id: string) => Promise<void> }).setSinkId(
+          deviceId
+        );
+      } catch {
+        // Ignore unsupported sinkId platforms
+      }
+    }
   }
 
   private applyGain(): void {
@@ -57,33 +99,31 @@ export class SoundboardPlayer {
   }
 
   async setOutputDevice(deviceId: string): Promise<void> {
-    if (this.ctx && 'setSinkId' in this.ctx && typeof this.ctx.setSinkId === 'function') {
-      try {
-        await (this.ctx as AudioContext & { setSinkId: (id: string) => Promise<void> }).setSinkId(
-          deviceId
-        );
-      } catch {
-        // Ignore unsupported sinkId platforms
-      }
+    this.outputDeviceId = deviceId;
+    if (this.ctx && this.ctx.state !== 'closed') {
+      await this.applySinkToContext(this.ctx, deviceId);
     }
   }
 
-  async play(clipId: string, dataUrl?: string): Promise<void> {
-    if (this.muted || this.deafened) return;
-    const ctx = this.ensureCtx();
-    if (!ctx || !this.masterGain) return;
+  async play(clipId: string, dataUrl?: string): Promise<{ ok: boolean; error?: string }> {
+    if (this.muted || this.deafened) return { ok: true };
+    const ctx = await this.ensureCtx();
+    if (!ctx || !this.masterGain) {
+      return { ok: false, error: 'AudioContext unavailable' };
+    }
 
     if (clipId.startsWith('builtin:')) {
       this.playBuiltin(ctx, this.masterGain, clipId);
-      return;
+      return { ok: true };
     }
 
-    if (!dataUrl || !dataUrl.startsWith('data:audio/')) return;
+    if (!dataUrl || !dataUrl.startsWith('data:audio/')) {
+      return { ok: false, error: 'Missing or invalid audio clip payload' };
+    }
     try {
       let decoded = this.bufferCache.get(clipId);
       if (!decoded) {
-        const res = await fetch(dataUrl);
-        const arrBuf = await res.arrayBuffer();
+        const arrBuf = decodeDataUrlToArrayBuffer(dataUrl);
         decoded = await ctx.decodeAudioData(arrBuf);
         if (this.bufferCache.size >= 32) {
           const oldest = this.bufferCache.keys().next().value;
@@ -99,8 +139,12 @@ export class SoundboardPlayer {
         this.activeSources.delete(src);
       };
       src.start();
-    } catch {
-      // Ignore corrupt or unsupported audio clips
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to decode custom soundboard clip',
+      };
     }
   }
 

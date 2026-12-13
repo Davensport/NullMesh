@@ -346,7 +346,7 @@ export class NullMeshClient {
   private lastSoundboardNotice: { clipName: string; senderName: string; timestampMs: number } | null =
     null;
   private readonly remoteSoundboardCache = new Map<string, string>();
-  private readonly sentSoundboardIds = new Set<string>();
+  private readonly sentSoundboardByPeer = new Map<string, Set<string>>();
   private readonly pendingSoundboardChunks = new Map<
     string,
     {
@@ -558,7 +558,13 @@ export class NullMeshClient {
   async playSoundboardClip(clip: { id: string; name: string; dataUrl?: string }): Promise<void> {
     this.soundboard.setVolume(this.soundboardVolumePct, this.soundboardMuted, this.audio.isDeafened());
     const dataUrl = clip.dataUrl ?? this.remoteSoundboardCache.get(clip.id);
-    void this.soundboard.play(clip.id, dataUrl);
+    const playRes = await this.soundboard.play(clip.id, dataUrl);
+    if (!playRes.ok) {
+      this.diagLog.log('audio', `Soundboard clip failed: ${clip.name}`, {
+        clipId: clip.id,
+        error: playRes.error ?? 'Unknown error',
+      });
+    }
     if (!this.connected) return;
 
     const timestampMs = Date.now();
@@ -569,7 +575,7 @@ export class NullMeshClient {
     };
     this.emit();
 
-    if (clip.id.startsWith('builtin:') || !dataUrl || this.sentSoundboardIds.has(clip.id)) {
+    if (clip.id.startsWith('builtin:') || !dataUrl) {
       await this.broadcastDataChannel({
         kind: 'soundboard-play',
         clipId: clip.id,
@@ -579,19 +585,36 @@ export class NullMeshClient {
       return;
     }
 
-    this.sentSoundboardIds.add(clip.id);
     const chunkSize = 32_000;
     const totalChunks = Math.max(1, Math.ceil(dataUrl.length / chunkSize));
-    for (let i = 0; i < totalChunks; i++) {
-      await this.broadcastDataChannel({
-        kind: 'soundboard-chunk',
-        clipId: clip.id,
-        name: clip.name,
-        chunkIndex: i,
-        totalChunks,
-        data: dataUrl.slice(i * chunkSize, (i + 1) * chunkSize),
-        timestampMs,
-      });
+    for (const ctx of this.peerCtx.values()) {
+      if (!ctx.dc || ctx.dc.readyState !== 'open' || !ctx.pairwiseKey) continue;
+      let sentSet = this.sentSoundboardByPeer.get(ctx.peerId);
+      if (!sentSet) {
+        sentSet = new Set<string>();
+        this.sentSoundboardByPeer.set(ctx.peerId, sentSet);
+      }
+      if (sentSet.has(clip.id)) {
+        await this.sendDataChannelMessage(ctx, {
+          kind: 'soundboard-play',
+          clipId: clip.id,
+          name: clip.name,
+          timestampMs,
+        });
+        continue;
+      }
+      sentSet.add(clip.id);
+      for (let i = 0; i < totalChunks; i++) {
+        await this.sendDataChannelMessage(ctx, {
+          kind: 'soundboard-chunk',
+          clipId: clip.id,
+          name: clip.name,
+          chunkIndex: i,
+          totalChunks,
+          data: dataUrl.slice(i * chunkSize, (i + 1) * chunkSize),
+          timestampMs,
+        });
+      }
     }
   }
 
@@ -717,6 +740,10 @@ export class NullMeshClient {
           vadThresholdDb: config.vadThresholdDb ?? currentAudioCfg.vadThresholdDb,
         });
         this.diagLog.log('audio', 'Local microphone initialized', this.audio.getDiagnostics());
+        if (config.outputDeviceId) {
+          void this.soundboard.setOutputDevice(config.outputDeviceId);
+          void this.musicAudio.setOutputDevice(config.outputDeviceId);
+        }
       } catch (micErr) {
         this.audio.setMuted(true);
         micNotice =
@@ -2406,7 +2433,16 @@ export class NullMeshClient {
           this.soundboardMuted,
           this.audio.isDeafened()
         );
-        void this.soundboard.play(payload.clipId, this.remoteSoundboardCache.get(payload.clipId));
+        void this.soundboard
+          .play(payload.clipId, this.remoteSoundboardCache.get(payload.clipId))
+          .then((res) => {
+            if (!res.ok) {
+              this.diagLog.log('audio', `Remote soundboard play failed: ${payload.name}`, {
+                fromPeerId,
+                error: res.error ?? 'Unknown error',
+              });
+            }
+          });
         this.lastSoundboardNotice = {
           clipName: payload.name,
           senderName,
@@ -2458,7 +2494,14 @@ export class NullMeshClient {
               this.soundboardMuted,
               this.audio.isDeafened()
             );
-            void this.soundboard.play(payload.clipId, fullUrl);
+            void this.soundboard.play(payload.clipId, fullUrl).then((res) => {
+              if (!res.ok) {
+                this.diagLog.log('audio', `Remote soundboard chunk play failed: ${entry.name}`, {
+                  fromPeerId,
+                  error: res.error ?? 'Unknown error',
+                });
+              }
+            });
             this.lastSoundboardNotice = {
               clipName: entry.name,
               senderName: entry.senderName,
@@ -3602,6 +3645,7 @@ export class NullMeshClient {
       this.peerConnectTimeoutTimers.delete(peerId);
     }
     this.peerClientInstanceIds.delete(peerId);
+    this.sentSoundboardByPeer.delete(peerId);
     const ctx = this.peerCtx.get(peerId);
     if (ctx) {
       if (ctx.negotiationBackoffTimer !== null) {
@@ -3991,7 +4035,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.32',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.33',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,
@@ -4157,7 +4201,7 @@ export class NullMeshClient {
     this.pendingImageChunks.clear();
     this.pendingSoundboardChunks.clear();
     this.remoteSoundboardCache.clear();
-    this.sentSoundboardIds.clear();
+    this.sentSoundboardByPeer.clear();
     this.lastSoundboardNotice = null;
     this.soundboard.stopAll();
     for (const timer of this.overlayExpiryTimers) {
