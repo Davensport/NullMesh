@@ -168,6 +168,11 @@ async function createMainWindow(): Promise<void> {
 
   // Explicitly ensure zero capture-blocking / DRM blackout
   mainWindow.setContentProtection(false);
+  mainWindow.on('focus', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.flashFrame(false);
+    }
+  });
 
   mainWindow.webContents.setWindowOpenHandler(({ frameName }) => {
     if (frameName.startsWith('nullmesh-popout-')) {
@@ -540,6 +545,14 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('nullmesh:stop-native-audio-loopback', () => {
     nativeLoopback.stop();
+  });
+
+  ipcMain.handle('nullmesh:flash-attention', () => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isFocused()) {
+      mainWindow.flashFrame(true);
+      return true;
+    }
+    return false;
   });
 
   ipcMain.handle('nullmesh:music-check-deps', () => {

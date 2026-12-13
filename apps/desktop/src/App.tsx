@@ -864,6 +864,9 @@ export const App: React.FC = () => {
         <EphemeralChatDrawer
           messages={state.messages}
           capacity={state.chatCapacity}
+          peers={state.peers}
+          localPeerId={state.localPeerId}
+          localDisplayName={state.displayName}
           musicBotActive={state.musicBot.active}
           musicBotPaused={state.musicBot.paused}
           onStartMusicBot={() => void handleStartMusicBot()}

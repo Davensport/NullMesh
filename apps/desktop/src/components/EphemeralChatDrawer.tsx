@@ -9,11 +9,19 @@ import {
   MessageSquare,
   Music,
 } from 'lucide-react';
-import type { EphemeralChatView } from '@nullmesh/core';
+import type { EphemeralChatView, PeerState } from '@nullmesh/core';
+import {
+  doesMessageMentionUser,
+  extractMentionQuery,
+  tokenizeMentions,
+} from '../webrtc/chatMentions.js';
 
 interface EphemeralChatDrawerProps {
   messages: EphemeralChatView[];
   capacity: number;
+  peers?: PeerState[];
+  localPeerId?: string;
+  localDisplayName?: string;
   musicBotActive?: boolean;
   musicBotPaused?: boolean;
   onStartMusicBot?: () => void;
@@ -65,6 +73,9 @@ async function compressImageFileToDataUrl(file: File): Promise<string> {
 export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
   messages,
   capacity,
+  peers = [],
+  localPeerId = '',
+  localDisplayName = '',
   musicBotActive = false,
   musicBotPaused = false,
   onStartMusicBot,
@@ -75,12 +86,16 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<'chat' | 'music'>('chat');
   const [draft, setDraft] = useState('');
+  const [caretIndex, setCaretIndex] = useState(0);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
   const [pendingImage, setPendingImage] = useState<string | null>(null);
   const [imageError, setImageError] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
 
   const chatMessages = useMemo(
     () => messages.filter((m) => (m.channel ?? 'chat') !== 'music'),
@@ -118,6 +133,80 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
   const musicUnread =
     activeTab === 'music' ? 0 : Math.max(0, musicMessages.length - lastSeenMusicCount);
   const visibleMessages = activeTab === 'music' ? musicMessages : chatMessages;
+
+  const knownMentionNames = useMemo(
+    () =>
+      Array.from(
+        new Set([
+          ...peers.map((p) => p.displayName).filter(Boolean),
+          ...messages.filter((m) => !m.system && m.senderName).map((m) => m.senderName),
+        ])
+      ),
+    [peers, messages]
+  );
+
+  const mentionMatch = useMemo(() => {
+    if (activeTab !== 'chat') return null;
+    const match = extractMentionQuery(draft, caretIndex);
+    if (!match || mentionDismissedAt === match.start) return null;
+    return match;
+  }, [activeTab, draft, caretIndex, mentionDismissedAt]);
+
+  const mentionCandidates = useMemo(() => {
+    if (!mentionMatch) return [];
+    const q = mentionMatch.query.toLowerCase();
+    const list: Array<{ id: string; label: string; hint: string }> = [
+      ...peers
+        .slice()
+        .sort((a, b) => a.displayName.localeCompare(b.displayName))
+        .map((p) => ({
+          id: p.peerId,
+          label: p.displayName,
+          hint: 'Peer in room',
+        })),
+      { id: 'everyone', label: 'everyone', hint: 'Ping all peers in room' },
+      { id: 'here', label: 'here', hint: 'Ping active peers' },
+    ];
+    return list.filter((item) => item.label.toLowerCase().includes(q));
+  }, [mentionMatch, peers]);
+
+  useEffect(() => {
+    setMentionIndex(0);
+  }, [mentionMatch?.query, mentionCandidates.length]);
+
+  const applyMentionCandidate = (label: string) => {
+    if (!mentionMatch) return;
+    const before = draft.slice(0, mentionMatch.start);
+    const after = draft.slice(mentionMatch.end);
+    const inserted = `@${label} `;
+    const nextDraft = `${before}${inserted}${after}`;
+    const nextCaret = before.length + inserted.length;
+    setDraft(nextDraft);
+    setCaretIndex(nextCaret);
+    setMentionDismissedAt(null);
+    window.requestAnimationFrame(() => {
+      if (inputRef.current) {
+        inputRef.current.focus();
+        inputRef.current.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  };
+
+  const quickMentionSender = (senderName: string) => {
+    if (!senderName) return;
+    const prefix = draft && !/\s$/.test(draft) ? `${draft} ` : draft;
+    const nextDraft = `${prefix}@${senderName} `;
+    const nextCaret = nextDraft.length;
+    setDraft(nextDraft);
+    setCaretIndex(nextCaret);
+    setMentionDismissedAt(null);
+    window.requestAnimationFrame(() => {
+      if (inputRef.current) {
+        inputRef.current.focus();
+        inputRef.current.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  };
 
   useEffect(() => {
     if (listRef.current) {
@@ -284,24 +373,57 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
             )}
           </div>
         ) : (
-          visibleMessages.map((msg) => (
-            <div key={msg.id} className={`chat-msg ${msg.system ? 'system' : ''}`}>
-              <div className="chat-msg-meta">
-                <strong>{msg.senderName}</strong>
-                <span>{new Date(msg.timestampMs).toLocaleTimeString()}</span>
+          visibleMessages.map((msg) => {
+            const mentionedMe =
+              !msg.system &&
+              msg.senderId !== localPeerId &&
+              doesMessageMentionUser(msg.text, localDisplayName);
+            const canQuickMention = !msg.system && Boolean(msg.senderId) && msg.senderId !== localPeerId;
+            return (
+              <div
+                key={msg.id}
+                className={`chat-msg ${msg.system ? 'system' : ''} ${mentionedMe ? 'mention-me' : ''}`}
+              >
+                <div className="chat-msg-meta">
+                  <strong
+                    style={canQuickMention ? { cursor: 'pointer' } : undefined}
+                    title={canQuickMention ? `Click to @${msg.senderName}` : undefined}
+                    onClick={
+                      canQuickMention ? () => quickMentionSender(msg.senderName) : undefined
+                    }
+                  >
+                    {msg.senderName}
+                  </strong>
+                  <span>{new Date(msg.timestampMs).toLocaleTimeString()}</span>
+                </div>
+                {msg.text && (
+                  <div>
+                    {tokenizeMentions(msg.text, knownMentionNames, localDisplayName).map((tok, idx) =>
+                      tok.isMention ? (
+                        <span
+                          key={idx}
+                          className={`mention-pill ${tok.isSelf ? 'self' : ''}`}
+                        >
+                          {tok.text}
+                        </span>
+                      ) : (
+                        <React.Fragment key={idx}>{tok.text}</React.Fragment>
+                      )
+                    )}
+                  </div>
+                )}
+                {msg.imageDataUrl && (
+                  <img
+                    src={msg.imageDataUrl}
+                    alt={msg.text || 'Shared image'}
+                    className="chat-image-thumb"
+                    onClick={() => setLightboxUrl(msg.imageDataUrl ?? null)}
+                    title="Click to zoom (RAM-only)"
+                  />
+                )}
               </div>
-              {msg.text && <div>{msg.text}</div>}
-              {msg.imageDataUrl && (
-                <img
-                  src={msg.imageDataUrl}
-                  alt={msg.text || 'Shared image'}
-                  className="chat-image-thumb"
-                  onClick={() => setLightboxUrl(msg.imageDataUrl ?? null)}
-                  title="Click to zoom (RAM-only)"
-                />
-              )}
-            </div>
-          ))
+            );
+          })
         )}
       </div>
 
@@ -369,7 +491,27 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
             if (file) void attachImageFile(file);
           }}
         />
-        <div className="input-row">
+        <div className="input-row" style={{ position: 'relative' }}>
+          {mentionMatch && mentionCandidates.length > 0 && (
+            <div className="mention-popover" role="listbox" aria-label="Mention peer">
+              {mentionCandidates.map((cand, idx) => (
+                <button
+                  key={cand.id}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === mentionIndex}
+                  className={`mention-option ${idx === mentionIndex ? 'active' : ''}`}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applyMentionCandidate(cand.label);
+                  }}
+                >
+                  <span style={{ fontWeight: 700 }}>@{cand.label}</span>
+                  <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>{cand.hint}</span>
+                </button>
+              ))}
+            </div>
+          )}
           {activeTab === 'chat' && (
             <button
               type="button"
@@ -382,15 +524,45 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
             </button>
           )}
           <input
+            ref={inputRef}
             className="text-input"
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              setCaretIndex(e.target.selectionStart ?? e.target.value.length);
+              setMentionDismissedAt(null);
+            }}
+            onClick={(e) => {
+              setCaretIndex((e.target as HTMLInputElement).selectionStart ?? draft.length);
+            }}
+            onKeyUp={(e) => {
+              setCaretIndex((e.target as HTMLInputElement).selectionStart ?? draft.length);
+            }}
+            onKeyDown={(e) => {
+              if (!mentionMatch || mentionCandidates.length === 0) return;
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setMentionIndex((i) => (i + 1) % mentionCandidates.length);
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setMentionIndex(
+                  (i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length
+                );
+              } else if (e.key === 'Tab' || e.key === 'Enter') {
+                e.preventDefault();
+                const chosen = mentionCandidates[mentionIndex] ?? mentionCandidates[0];
+                if (chosen) applyMentionCandidate(chosen.label);
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                setMentionDismissedAt(mentionMatch.start);
+              }
+            }}
             placeholder={
               activeTab === 'music'
                 ? 'Type song name, YouTube URL, or !command...'
                 : pendingImage
-                  ? 'Optional caption...'
-                  : 'Message peers or Ctrl+V image...'
+                  ? 'Optional caption (@ to ping)...'
+                  : 'Message peers (@ to ping) or Ctrl+V image...'
             }
             maxLength={2000}
           />

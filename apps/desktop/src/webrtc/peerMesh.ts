@@ -65,6 +65,7 @@ import { MusicBotAudioTrack } from './musicBotAudio.js';
 import { SoundCuePlayer, type SoundCueType } from './soundCues.js';
 import { SoundboardPlayer } from './soundboard.js';
 import { NostrSignalingTransport } from './nostrSignaling.js';
+import { doesMessageMentionUser } from './chatMentions.js';
 import SFrameWorker from './sframeWorker.ts?worker&inline';
 import type { SFrameWorkerCommand } from './sframeWorker.js';
 
@@ -2557,7 +2558,10 @@ export class NullMeshClient {
           timestampMs: payload.timestampMs,
           channel: parsedCmd ? 'music' : 'chat',
         });
-        if (!parsedCmd && !payload.text.trim().startsWith('!')) {
+        if (!parsedCmd && doesMessageMentionUser(payload.text, this.displayName)) {
+          this.playSoundCue('mention');
+          void window.nullmeshAPI?.flashAttention().catch(() => {});
+        } else if (!parsedCmd && !payload.text.trim().startsWith('!')) {
           this.playSoundCue('chat');
         }
         this.emit();
@@ -2608,7 +2612,12 @@ export class NullMeshClient {
               timestampMs: entry.timestampMs,
               imageDataUrl: fullUrl,
             });
-            this.playSoundCue('chat');
+            if (entry.caption && doesMessageMentionUser(entry.caption, this.displayName)) {
+              this.playSoundCue('mention');
+              void window.nullmeshAPI?.flashAttention().catch(() => {});
+            } else {
+              this.playSoundCue('chat');
+            }
             this.emit();
           }
         }
@@ -4351,7 +4360,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.38',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.39',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,

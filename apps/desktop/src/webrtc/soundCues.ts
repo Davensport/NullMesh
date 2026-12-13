@@ -6,7 +6,8 @@ export type SoundCueType =
   | 'deafen'
   | 'undeafen'
   | 'stream-start'
-  | 'chat';
+  | 'chat'
+  | 'mention';
 
 interface CueNote {
   freq: number;
@@ -47,6 +48,11 @@ const CUE_PATTERN: Record<SoundCueType, CueNote[]> = {
   ],
   chat: [
     { freq: 880, delaySec: 0, durationSec: 0.07, gain: 0.055, type: 'sine' },
+  ],
+  mention: [
+    { freq: 880, delaySec: 0, durationSec: 0.11, gain: 0.12, type: 'sine' },
+    { freq: 1108.73, delaySec: 0.065, durationSec: 0.11, gain: 0.12, type: 'sine' },
+    { freq: 1318.51, delaySec: 0.13, durationSec: 0.14, gain: 0.12, type: 'sine' },
   ],
 };
 
