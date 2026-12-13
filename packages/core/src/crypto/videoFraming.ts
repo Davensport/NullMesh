@@ -18,17 +18,19 @@ export function decodeLeb128(
   buf: Uint8Array,
   offset: number
 ): { val: number; next: number } | null {
-  let val = 0;
-  let shift = 0;
+  let val = 0n;
+  let shift = 0n;
   let i = offset;
-  while (i < buf.byteLength) {
+  let bytesRead = 0;
+  while (i < buf.byteLength && bytesRead < 8) {
     const b = buf[i++]!;
-    val |= (b & 0x7f) << shift;
+    bytesRead++;
+    val |= BigInt(b & 0x7f) << shift;
     if ((b & 0x80) === 0) {
-      return { val: val >>> 0, next: i };
+      if (val > 0xffffffffn) return null;
+      return { val: Number(val), next: i };
     }
-    shift += 7;
-    if (shift >= 35) return null;
+    shift += 7n;
   }
   return null;
 }
@@ -141,9 +143,12 @@ export function removeEmulationPrevention(data: Uint8Array): Uint8Array {
 }
 
 /**
- * Walks leading `OBU_TEMPORAL_DELIMITER` (type=2) and `OBU_SEQUENCE_HEADER` (type=1).
- * Strips temporal delimiters (which RtpPacketizerAv1 strips on the wire) so sender
- * and receiver authenticate the exact same `unencSeq` bytes in AES-GCM AAD.
+ * Walks leading `OBU_TEMPORAL_DELIMITER` (type=2), `OBU_PADDING` (type=15), and
+ * `OBU_SEQUENCE_HEADER` (type=1).
+ * Strips temporal delimiters and padding (which RtpPacketizerAv1 strips on the wire)
+ * and re-serializes sequence headers using minimal canonical LEB128 lengths so sender
+ * and receiver authenticate the exact same `unencSeq` bytes in AES-GCM AAD even when
+ * hardware encoders emit non-minimal padded LEB128 sizes.
  */
 function splitAv1LeadingPrefix(buf: Uint8Array): {
   unencSeq: Uint8Array;
@@ -165,16 +170,26 @@ function splitAv1LeadingPrefix(buf: Uint8Array): {
     if (!leb || leb.next + leb.val > buf.byteLength) break;
     const obuEnd = leb.next + leb.val;
 
-    if (obuType === 2) {
-      // TEMPORAL_DELIMITER: advance past it without emitting to wire/AAD
+    if (obuType === 2 || obuType === 15) {
+      // TEMPORAL_DELIMITER / PADDING: advance past without emitting to wire/AAD
       offset = obuEnd;
       continue;
     }
     if (obuType === 1) {
-      const slice = buf.subarray(offset, obuEnd);
-      if (seqLen + slice.byteLength <= MAX_UNENCRYPTED_HEADER_BYTES) {
-        seqChunks.push(slice);
-        seqLen += slice.byteLength;
+      const payload = buf.subarray(leb.next, obuEnd);
+      const minLeb = encodeLeb128(payload.byteLength);
+      const extLen = hasExt ? 1 : 0;
+      const canonicalLen = 1 + extLen + minLeb.length + payload.byteLength;
+      if (seqLen + canonicalLen <= MAX_UNENCRYPTED_HEADER_BYTES) {
+        const canonical = new Uint8Array(canonicalLen);
+        canonical[0] = (hdr | 0x02) & 0x7e;
+        if (hasExt) {
+          canonical[1] = buf[offset + 1]!;
+        }
+        canonical.set(minLeb, 1 + extLen);
+        canonical.set(payload, 1 + extLen + minLeb.length);
+        seqChunks.push(canonical);
+        seqLen += canonicalLen;
         offset = obuEnd;
         continue;
       }

@@ -51,6 +51,8 @@ export {
 } from './crypto/sframe.js';
 
 export {
+  decodeLeb128,
+  encodeLeb128,
   encryptVideoFrame,
   decryptVideoFrame,
   isAv1Bitstream,

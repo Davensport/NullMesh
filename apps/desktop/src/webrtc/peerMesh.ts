@@ -1865,6 +1865,19 @@ export class NullMeshClient {
           : isStreamAudio
             ? 'stream'
             : 'voice';
+        if (isStreamAudio) {
+          for (const oldTrackId of Array.from(ctx.remoteStreamAudioTrackIds)) {
+            if (oldTrackId === ev.track.id) continue;
+            ctx.remoteStreamAudioTrackIds.delete(oldTrackId);
+            const oldTrack = ctx.remoteAudioStream
+              .getAudioTracks()
+              .find((t) => t.id === oldTrackId);
+            if (oldTrack) {
+              ctx.remoteAudioStream.removeTrack(oldTrack);
+            }
+            this.audio.detachRemotePeerTrack(remotePeerId, oldTrackId);
+          }
+        }
         ctx.remoteAudioStream.addTrack(ev.track);
         if (isMusicTrack) {
           ctx.remoteMusicTrackIds.add(ev.track.id);
@@ -2342,6 +2355,16 @@ export class NullMeshClient {
         const ctx = this.peerCtx.get(fromPeerId);
         if (ctx) {
           ctx.remoteScreenStream = new MediaStream();
+          for (const oldTrackId of Array.from(ctx.remoteStreamAudioTrackIds)) {
+            ctx.remoteStreamAudioTrackIds.delete(oldTrackId);
+            const oldTrack = ctx.remoteAudioStream
+              .getAudioTracks()
+              .find((t) => t.id === oldTrackId);
+            if (oldTrack) {
+              ctx.remoteAudioStream.removeTrack(oldTrack);
+            }
+            this.audio.detachRemotePeerTrack(fromPeerId, oldTrackId);
+          }
         }
         this.emit();
         break;
@@ -4035,7 +4058,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.34',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.35',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,

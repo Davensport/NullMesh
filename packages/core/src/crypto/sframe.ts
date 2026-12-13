@@ -224,7 +224,9 @@ export class SFrameCryptoEngine {
     const sframeHeader = encryptedFrameBytes.subarray(hdrLen, hdrLen + SFRAME_HEADER_BYTES);
     const tagByte = sframeHeader[0]!;
     if ((tagByte & 0x80) === 0 || (tagByte & 0x3f) !== hdrLen) {
-      throw new Error('Invalid SFrame framing marker or header length mismatch');
+      throw new Error(
+        `Invalid SFrame framing marker or header length mismatch (tag=0x${tagByte.toString(16).padStart(2, '0')}, expectedHdrLen=${hdrLen}, encodedHdrLen=${tagByte & 0x3f}, len=${encryptedFrameBytes.byteLength})`
+      );
     }
 
     const epoch = sframeHeader[1]!;

@@ -3,6 +3,7 @@ import {
   EphemeralIdentity,
   ReplayGuard,
   SFrameCryptoEngine,
+  decodeLeb128,
   decryptEnvelope,
   decryptVideoFrame,
   deriveRendezvousToken,
@@ -256,6 +257,65 @@ describe('E2EE Room Secrets, ECDH P-256 Pairwise Keys, ReplayGuard, and SFrame',
 
     sender.destroy();
     receiver.destroy();
+    epoch1.keyBytes.zeroize();
+    epoch1.baseSalt.zeroize();
+    invite.secret.zeroize();
+  });
+
+  it('canonicalizes non-minimal padded LEB128 AV1 hardware sequence headers across WebRTC packetization', async () => {
+    const invite = await generateRoomInvite();
+    const epoch1 = await deriveRoomMediaKeyMaterial(invite.secret, 1);
+    const sender = new SFrameCryptoEngine();
+    const receiver = new SFrameCryptoEngine();
+
+    await sender.setEpochKey(1, epoch1.keyBytes.view(), epoch1.baseSalt.view(), true);
+    await receiver.setEpochKey(1, epoch1.keyBytes.view(), epoch1.baseSalt.view(), true);
+
+    // Hardware AV1 encoder (e.g. MediaFoundation / AMD AMF) emitting 4-byte padded LEB128 lengths
+    const tdPadded = [0x12, 0x80, 0x80, 0x80, 0x00]; // OBU_TEMPORAL_DELIMITER, 4-byte LEB128 len=0
+    const paddingObu = [0x7a, 0x02, 0x00, 0x00]; // OBU_PADDING (type=15, len=2)
+    const seqPayload = [0x11, 0x22, 0x33, 0x44];
+    const seqPadded = [0x0a, 0x84, 0x80, 0x80, 0x00, ...seqPayload]; // OBU_SEQUENCE_HEADER, 4-byte LEB128 len=4
+    const frameObu = [0x32, 0x05, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+
+    const hwKeyFrame = new Uint8Array([...tdPadded, ...paddingObu, ...seqPadded, ...frameObu]);
+    const encWire = await encryptVideoFrame(sender, hwKeyFrame, 'peer-1:video');
+
+    // Canonical wire output begins with minimal 1-byte LEB128 OBU_SEQUENCE_HEADER followed by OBU_FRAME (0x32)
+    expect(encWire.subarray(0, 6)).toEqual(new Uint8Array([0x0a, 0x04, ...seqPayload]));
+    expect(encWire[6]).toBe(0x32);
+
+    // Simulate Chromium VideoRtpDepacketizerAv1 re-assembling the frame:
+    // Case A: trailing OBU_FRAME keeps obu_has_size_field=1 (minimal LEB128)
+    const decMinimal = await decryptVideoFrame(receiver, encWire, 'peer-1:video');
+    expect(decMinimal).toEqual(new Uint8Array([0x0a, 0x04, ...seqPayload, ...frameObu]));
+
+    // Case B: trailing OBU_FRAME has obu_has_size_field=0 (0x30) and implicit size to end of packet
+    const sframeCipherLen = encWire.byteLength - (6 + 1 + 1); // minus seqHdr(6) + 0x32(1) + 1-byte len
+    const wireWithoutSize = new Uint8Array(6 + 1 + sframeCipherLen);
+    wireWithoutSize.set(encWire.subarray(0, 6), 0);
+    wireWithoutSize[6] = 0x30; // OBU_FRAME without obu_has_size_field
+    wireWithoutSize.set(encWire.subarray(encWire.byteLength - sframeCipherLen), 7);
+
+    // Replay window rejects duplicate counter=0 on same sender, so verify with fresh receiver engine
+    const receiver2 = new SFrameCryptoEngine();
+    await receiver2.setEpochKey(1, epoch1.keyBytes.view(), epoch1.baseSalt.view(), true);
+    const decImplicit = await decryptVideoFrame(receiver2, wireWithoutSize, 'peer-1:video');
+    expect(decImplicit).toEqual(new Uint8Array([0x0a, 0x04, ...seqPayload, ...frameObu]));
+
+    // Verify decodeLeb128 handles 1-byte, 4-byte padded, 8-byte padded, and rejects >8 bytes
+    expect(decodeLeb128(new Uint8Array([0x04]), 0)).toEqual({ val: 4, next: 1 });
+    expect(decodeLeb128(new Uint8Array([0x84, 0x80, 0x80, 0x00]), 0)).toEqual({ val: 4, next: 4 });
+    expect(
+      decodeLeb128(new Uint8Array([0x84, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00]), 0)
+    ).toEqual({ val: 4, next: 8 });
+    expect(
+      decodeLeb128(new Uint8Array([0x84, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00]), 0)
+    ).toBeNull();
+
+    sender.destroy();
+    receiver.destroy();
+    receiver2.destroy();
     epoch1.keyBytes.zeroize();
     epoch1.baseSalt.zeroize();
     invite.secret.zeroize();
