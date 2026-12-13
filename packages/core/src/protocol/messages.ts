@@ -154,6 +154,29 @@ export type PeerDataChannelPayload =
       totalChunks: number;
       data: string;
       timestampMs: number;
+    }
+  | {
+      kind: 'stream-overlay';
+      broadcasterPeerId: string;
+      overlayType: 'ping' | 'stroke';
+      color: string;
+      points: Array<{ x: number; y: number }>;
+      timestampMs: number;
+    }
+  | {
+      kind: 'soundboard-play';
+      clipId: string;
+      name: string;
+      timestampMs: number;
+    }
+  | {
+      kind: 'soundboard-chunk';
+      clipId: string;
+      name: string;
+      chunkIndex: number;
+      totalChunks: number;
+      data: string;
+      timestampMs: number;
     };
 
 export function isValidRoomToken(token: unknown): token is string {
@@ -227,6 +250,56 @@ export function isValidDataChannelPayload(msg: unknown): msg is PeerDataChannelP
         Number.isInteger(candidate.totalChunks) &&
         Number(candidate.totalChunks) >= 1 &&
         Number(candidate.totalChunks) <= 40 &&
+        Number(candidate.chunkIndex) < Number(candidate.totalChunks) &&
+        typeof candidate.data === 'string' &&
+        candidate.data.length <= 48_000 &&
+        typeof candidate.timestampMs === 'number'
+      );
+    case 'stream-overlay':
+      return (
+        typeof candidate.broadcasterPeerId === 'string' &&
+        (candidate.overlayType === 'ping' || candidate.overlayType === 'stroke') &&
+        typeof candidate.color === 'string' &&
+        candidate.color.length <= 32 &&
+        Array.isArray(candidate.points) &&
+        candidate.points.length >= 1 &&
+        candidate.points.length <= 160 &&
+        candidate.points.every(
+          (pt) =>
+            Boolean(pt) &&
+            typeof pt === 'object' &&
+            typeof (pt as { x?: unknown }).x === 'number' &&
+            typeof (pt as { y?: unknown }).y === 'number' &&
+            Number.isFinite((pt as { x: number }).x) &&
+            Number.isFinite((pt as { y: number }).y) &&
+            (pt as { x: number }).x >= 0 &&
+            (pt as { x: number }).x <= 1 &&
+            (pt as { y: number }).y >= 0 &&
+            (pt as { y: number }).y <= 1
+        ) &&
+        typeof candidate.timestampMs === 'number'
+      );
+    case 'soundboard-play':
+      return (
+        typeof candidate.clipId === 'string' &&
+        candidate.clipId.length >= 1 &&
+        candidate.clipId.length <= 80 &&
+        typeof candidate.name === 'string' &&
+        candidate.name.length <= 64 &&
+        typeof candidate.timestampMs === 'number'
+      );
+    case 'soundboard-chunk':
+      return (
+        typeof candidate.clipId === 'string' &&
+        candidate.clipId.length >= 1 &&
+        candidate.clipId.length <= 80 &&
+        typeof candidate.name === 'string' &&
+        candidate.name.length <= 64 &&
+        Number.isInteger(candidate.chunkIndex) &&
+        Number(candidate.chunkIndex) >= 0 &&
+        Number.isInteger(candidate.totalChunks) &&
+        Number(candidate.totalChunks) >= 1 &&
+        Number(candidate.totalChunks) <= 36 &&
         Number(candidate.chunkIndex) < Number(candidate.totalChunks) &&
         typeof candidate.data === 'string' &&
         candidate.data.length <= 48_000 &&

@@ -4,10 +4,14 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   loadLocalPreferences,
+  loadSoundboardClips,
   resolvePreferencesPath,
+  resolveSoundboardPath,
   sanitizeLocalPreferences,
   saveLocalPreferences,
+  saveSoundboardClips,
   scrubAndDeleteLocalPreferences,
+  scrubAndDeleteSoundboardClips,
 } from '../electron/localPreferences.js';
 
 describe('Opt-In Local Preferences (Zero-Trace Safe)', () => {
@@ -41,6 +45,7 @@ describe('Opt-In Local Preferences (Zero-Trace Safe)', () => {
       muteAccelerator: 'CommandOrControl+Shift+M',
       deafenAccelerator: 'CommandOrControl+Shift+D',
       soundCuesEnabled: false,
+      voiceCompressorEnabled: true,
       // Sensitive / session fields must never survive sanitization
       roomSecret: 'secret-token',
       inviteUri: 'nullmesh://join?s=abc#def',
@@ -66,6 +71,7 @@ describe('Opt-In Local Preferences (Zero-Trace Safe)', () => {
       muteAccelerator: 'CommandOrControl+Shift+M',
       deafenAccelerator: 'CommandOrControl+Shift+D',
       soundCuesEnabled: false,
+      voiceCompressorEnabled: true,
     });
 
     expect((cleaned as Record<string, unknown>).roomSecret).toBeUndefined();
@@ -119,5 +125,27 @@ describe('Opt-In Local Preferences (Zero-Trace Safe)', () => {
 
     const linuxPath = resolvePreferencesPath('linux', { XDG_CONFIG_HOME: '/home/test/.config' });
     expect(linuxPath).toBe(path.join('/home/test/.config', 'nullmesh', 'preferences.json'));
+  });
+
+  it('saves, loads, and scrubs custom soundboard clips opt-in', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nullmesh-sb-roundtrip-'));
+    const sbPath = path.join(tmpRoot, 'NullMesh', 'soundboard.json');
+    expect(resolveSoundboardPath('linux', { XDG_CONFIG_HOME: tmpRoot })).toBe(
+      path.join(tmpRoot, 'nullmesh', 'soundboard.json')
+    );
+
+    const saved = saveSoundboardClips(
+      [
+        { id: 'c1', name: 'Vine Boom', dataUrl: 'data:audio/mpeg;base64,SUQz' },
+        { id: 'bad', name: 'XSS', dataUrl: 'data:text/html;base64,abc' },
+      ],
+      sbPath
+    );
+    expect(saved).toEqual([{ id: 'c1', name: 'Vine Boom', dataUrl: 'data:audio/mpeg;base64,SUQz' }]);
+    expect(loadSoundboardClips(sbPath)).toEqual(saved);
+
+    expect(scrubAndDeleteSoundboardClips(sbPath)).toEqual({ scrubbed: true });
+    expect(fs.existsSync(sbPath)).toBe(false);
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
 });

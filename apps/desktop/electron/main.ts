@@ -33,9 +33,13 @@ import { PublicTunnelManager } from './publicTunnel.js';
 import { MusicBotManager } from './musicBot.js';
 import {
   loadLocalPreferences,
+  loadSoundboardClips,
   saveLocalPreferences,
+  saveSoundboardClips,
   scrubAndDeleteLocalPreferences,
+  scrubAndDeleteSoundboardClips,
   type LocalPreferences,
+  type SavedSoundboardClip,
 } from './localPreferences.js';
 
 // 1. Configure zero-trace ephemeral paths & Chromium switches BEFORE app.whenReady()
@@ -55,6 +59,7 @@ for (const sw of getZeroTraceChromiumSwitches(process.platform, process.env)) {
 }
 
 let mainWindow: BrowserWindow | null = null;
+const popoutWindows = new Map<string, BrowserWindow>();
 let ephemeralSession: Electron.Session | null = null;
 let pendingDisplaySourceId: string | null = null;
 let embeddedSignaling: NullMeshSignalingServer | null = null;
@@ -131,6 +136,48 @@ async function createMainWindow(): Promise<void> {
   // Explicitly ensure zero capture-blocking / DRM blackout
   mainWindow.setContentProtection(false);
 
+  mainWindow.webContents.setWindowOpenHandler(({ frameName }) => {
+    if (frameName.startsWith('nullmesh-popout-')) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 960,
+          height: 540,
+          minWidth: 360,
+          minHeight: 220,
+          alwaysOnTop: true,
+          autoHideMenuBar: true,
+          backgroundColor: '#0b0d12',
+          fullscreenable: true,
+          title: 'NullMesh Stream Pop-Out',
+          webPreferences: {
+            session: ephemeralSession ?? undefined,
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+            webSecurity: true,
+          },
+        },
+      };
+    }
+    return { action: 'deny' };
+  });
+
+  mainWindow.webContents.on('did-create-window', (childWin, details) => {
+    childWin.setContentProtection(false);
+    const key = details.frameName || `popout-${Date.now()}`;
+    const existing = popoutWindows.get(key);
+    if (existing && !existing.isDestroyed()) {
+      existing.destroy();
+    }
+    popoutWindows.set(key, childWin);
+    childWin.on('closed', () => {
+      if (popoutWindows.get(key) === childWin) {
+        popoutWindows.delete(key);
+      }
+    });
+  });
+
   const devUrl = process.env.NULLMESH_DEV_URL;
   if (devUrl) {
     await mainWindow.loadURL(devUrl);
@@ -140,6 +187,10 @@ async function createMainWindow(): Promise<void> {
   }
 
   mainWindow.on('closed', () => {
+    for (const child of popoutWindows.values()) {
+      if (!child.isDestroyed()) child.destroy();
+    }
+    popoutWindows.clear();
     mainWindow = null;
   });
 }
@@ -389,6 +440,13 @@ function registerIpcHandlers(): void {
     publicTunnel.stop();
   });
 
+  ipcMain.handle('nullmesh:set-popout-pin', (_event, frameName: string, alwaysOnTop: boolean) => {
+    const child = popoutWindows.get(frameName);
+    if (!child || child.isDestroyed()) return false;
+    child.setAlwaysOnTop(Boolean(alwaysOnTop));
+    return true;
+  });
+
   ipcMain.handle('nullmesh:load-local-prefs', () => {
     return loadLocalPreferences();
   });
@@ -399,6 +457,18 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('nullmesh:clear-local-prefs', () => {
     return scrubAndDeleteLocalPreferences();
+  });
+
+  ipcMain.handle('nullmesh:load-soundboard', () => {
+    return loadSoundboardClips();
+  });
+
+  ipcMain.handle('nullmesh:save-soundboard', (_event, clips: SavedSoundboardClip[]) => {
+    return saveSoundboardClips(clips);
+  });
+
+  ipcMain.handle('nullmesh:clear-soundboard', () => {
+    return scrubAndDeleteSoundboardClips();
   });
 
   ipcMain.handle(
@@ -432,6 +502,10 @@ function registerIpcHandlers(): void {
     nativeLoopback.stop();
     musicBot.stop(mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined);
     publicTunnel.stop();
+    for (const child of popoutWindows.values()) {
+      if (!child.isDestroyed()) child.destroy();
+    }
+    popoutWindows.clear();
     if (pttReleaseTimer) {
       clearTimeout(pttReleaseTimer);
       pttReleaseTimer = null;

@@ -11,6 +11,7 @@ import type { MusicBotDepsStatus, MusicBotRuntimeEvent } from './musicBot.js';
 import type {
   LocalPreferences,
   LocalPreferencesLoadResult,
+  SavedSoundboardClip,
 } from './localPreferences.js';
 
 export interface EmbeddedSignalingStatus {
@@ -46,6 +47,10 @@ export interface NullMeshDesktopAPI {
   loadLocalPrefs(): Promise<LocalPreferencesLoadResult>;
   saveLocalPrefs(prefs: LocalPreferences): Promise<LocalPreferences>;
   clearLocalPrefs(): Promise<{ scrubbed: boolean }>;
+  loadSoundboardClips(): Promise<SavedSoundboardClip[]>;
+  saveSoundboardClips(clips: SavedSoundboardClip[]): Promise<SavedSoundboardClip[]>;
+  clearSoundboardClips(): Promise<{ scrubbed: boolean }>;
+  setPopoutPin(frameName: string, alwaysOnTop: boolean): Promise<boolean>;
   readClipboardText(): Promise<string>;
   writeClipboardText(text: string): Promise<boolean>;
   onDeepLink(listener: (inviteUri: string) => void): () => void;
@@ -125,6 +130,11 @@ const api: NullMeshDesktopAPI = {
   loadLocalPrefs: () => ipcRenderer.invoke('nullmesh:load-local-prefs'),
   saveLocalPrefs: (prefs) => ipcRenderer.invoke('nullmesh:save-local-prefs', prefs),
   clearLocalPrefs: () => ipcRenderer.invoke('nullmesh:clear-local-prefs'),
+  loadSoundboardClips: () => ipcRenderer.invoke('nullmesh:load-soundboard'),
+  saveSoundboardClips: (clips) => ipcRenderer.invoke('nullmesh:save-soundboard', clips),
+  clearSoundboardClips: () => ipcRenderer.invoke('nullmesh:clear-soundboard'),
+  setPopoutPin: (frameName, alwaysOnTop) =>
+    ipcRenderer.invoke('nullmesh:set-popout-pin', frameName, alwaysOnTop),
   readClipboardText: () => ipcRenderer.invoke('nullmesh:read-clipboard'),
   writeClipboardText: (text) => ipcRenderer.invoke('nullmesh:write-clipboard', text),
   onDeepLink: (listener) => {

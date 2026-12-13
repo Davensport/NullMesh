@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PlatformCaptureInfo } from '@nullmesh/core';
-import type { LocalPreferences } from '../electron/localPreferences.js';
+import type { LocalPreferences, SavedSoundboardClip } from '../electron/localPreferences.js';
 import { NullMeshClient, type MeshUiState } from './webrtc/peerMesh.js';
 import type { AudioPipelineConfig } from './webrtc/audioPipeline.js';
 import { RoomGate } from './components/RoomGate.js';
@@ -40,8 +40,10 @@ export const App: React.FC = () => {
   );
   const [rememberSettings, setRememberSettings] = useState(false);
   const [savedPrefs, setSavedPrefs] = useState<LocalPreferences>({});
+  const [customSoundClips, setCustomSoundClips] = useState<SavedSoundboardClip[]>([]);
   const rememberRef = useRef(false);
   const savedPrefsRef = useRef<LocalPreferences>({});
+  const customClipsRef = useRef<SavedSoundboardClip[]>([]);
 
   const persistPrefsIfEnabled = useCallback(
     (patch: LocalPreferences, forceEnabled?: boolean) => {
@@ -102,6 +104,7 @@ export const App: React.FC = () => {
           noiseSuppression: cfg.noiseSuppression,
           echoCancellation: cfg.echoCancellation,
           autoGainControl: cfg.autoGainControl,
+          voiceCompressorEnabled: cfg.voiceCompressorEnabled,
           pttAccelerator,
           muteAccelerator,
           deafenAccelerator,
@@ -115,8 +118,12 @@ export const App: React.FC = () => {
         savedPrefsRef.current = merged;
         setSavedPrefs(merged);
         await window.nullmeshAPI.saveLocalPrefs(merged);
+        if (customClipsRef.current.length > 0) {
+          await window.nullmeshAPI.saveSoundboardClips(customClipsRef.current);
+        }
       } else {
         await window.nullmeshAPI.clearLocalPrefs();
+        await window.nullmeshAPI.clearSoundboardClips();
       }
     },
     [client, pttAccelerator, muteAccelerator, deafenAccelerator, resolveDeviceLabels]
@@ -150,6 +157,9 @@ export const App: React.FC = () => {
       if (res.prefs.autoGainControl !== undefined) {
         audioPatch.autoGainControl = res.prefs.autoGainControl;
       }
+      if (res.prefs.voiceCompressorEnabled !== undefined) {
+        audioPatch.voiceCompressorEnabled = res.prefs.voiceCompressorEnabled;
+      }
       if (res.prefs.transmissionMode) audioPatch.transmissionMode = res.prefs.transmissionMode;
       if (res.prefs.vadThresholdDb !== undefined) {
         audioPatch.vadThresholdDb = res.prefs.vadThresholdDb;
@@ -181,6 +191,10 @@ export const App: React.FC = () => {
       if (res.prefs.soundCuesEnabled !== undefined) {
         client.setSoundCuesEnabled(res.prefs.soundCuesEnabled);
       }
+      void window.nullmeshAPI?.loadSoundboardClips().then((clips) => {
+        customClipsRef.current = clips;
+        setCustomSoundClips(clips);
+      });
     });
   }, [client]);
 
@@ -332,6 +346,7 @@ export const App: React.FC = () => {
       noiseSuppression: updated.noiseSuppression,
       echoCancellation: updated.echoCancellation,
       autoGainControl: updated.autoGainControl,
+      voiceCompressorEnabled: updated.voiceCompressorEnabled,
       transmissionMode: updated.transmissionMode,
       vadThresholdDb: updated.vadThresholdDb,
     });
@@ -463,6 +478,27 @@ export const App: React.FC = () => {
           persistPrefsIfEnabled({ displayName: name.trim().slice(0, 32) });
         }}
         updateInfo={updateInfo}
+        customSoundClips={customSoundClips}
+        rememberSettings={rememberSettings}
+        onPlaySoundClip={(clip) => void client.playSoundboardClip(clip)}
+        onAddSoundClip={(clip) => {
+          const next = [...customClipsRef.current, clip].slice(0, 24);
+          customClipsRef.current = next;
+          setCustomSoundClips(next);
+          if (rememberRef.current && window.nullmeshAPI?.isElectron) {
+            void window.nullmeshAPI.saveSoundboardClips(next);
+          }
+        }}
+        onDeleteSoundClip={(clipId) => {
+          const next = customClipsRef.current.filter((c) => c.id !== clipId);
+          customClipsRef.current = next;
+          setCustomSoundClips(next);
+          if (rememberRef.current && window.nullmeshAPI?.isElectron) {
+            void window.nullmeshAPI.saveSoundboardClips(next);
+          }
+        }}
+        onSoundboardVolumeChange={(vol) => client.setSoundboardVolume(vol)}
+        onSoundboardMuteToggle={(muted) => client.setSoundboardMuted(muted)}
       />
 
       <StageView
@@ -483,6 +519,9 @@ export const App: React.FC = () => {
           persistPrefsIfEnabled({ preferredCodec: codec });
         }}
         onReconnect={() => void client.reconnectNow()}
+        onSendStreamOverlay={(broadcasterId, type, points) =>
+          void client.sendStreamOverlay(broadcasterId, type, points)
+        }
       />
 
       {chatOpen && (

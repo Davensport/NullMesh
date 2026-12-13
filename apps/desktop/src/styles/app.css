@@ -1052,3 +1052,66 @@ textarea {
   color: #fff;
   box-shadow: 0 0 0 2px rgba(242, 85, 90, 0.45);
 }
+
+.telestrator-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 6;
+}
+
+@keyframes telestratorPulse {
+  0% {
+    opacity: 1;
+    stroke-width: 1;
+  }
+  100% {
+    opacity: 0.25;
+    stroke-width: 0.35;
+  }
+}
+
+.telestrator-ping {
+  animation: telestratorPulse 1.1s ease-out infinite alternate;
+}
+
+.popout-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: #0d1018;
+  color: var(--text-primary);
+}
+
+.soundboard-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.soundboard-btn {
+  background: var(--bg-deep);
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  padding: 6px 8px;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  text-align: left;
+}
+
+.soundboard-btn:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+}

@@ -32,7 +32,17 @@ export interface LocalPreferences {
   muteAccelerator?: string;
   deafenAccelerator?: string;
   soundCuesEnabled?: boolean;
+  voiceCompressorEnabled?: boolean;
 }
+
+export interface SavedSoundboardClip {
+  id: string;
+  name: string;
+  dataUrl: string;
+}
+
+const MAX_SOUNDBOARD_CLIPS = 24;
+const MAX_SOUNDBOARD_DATAURL_CHARS = 1_050_000;
 
 export interface LocalPreferencesLoadResult {
   enabled: boolean;
@@ -142,8 +152,68 @@ export function sanitizeLocalPreferences(raw: unknown): LocalPreferences {
   if (deafenAccelerator !== undefined) out.deafenAccelerator = deafenAccelerator;
 
   if (typeof src.soundCuesEnabled === 'boolean') out.soundCuesEnabled = src.soundCuesEnabled;
+  if (typeof src.voiceCompressorEnabled === 'boolean') {
+    out.voiceCompressorEnabled = src.voiceCompressorEnabled;
+  }
 
   return out;
+}
+
+export function resolveSoundboardPath(
+  platform: NodeJS.Platform = process.platform,
+  env: Record<string, string | undefined> = process.env
+): string {
+  return path.join(path.dirname(resolvePreferencesPath(platform, env)), 'soundboard.json');
+}
+
+export function sanitizeSoundboardClips(raw: unknown): SavedSoundboardClip[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SavedSoundboardClip[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const id = sanitizeString(rec.id, 80);
+    const name = sanitizeString(rec.name, 48);
+    const dataUrl = typeof rec.dataUrl === 'string' ? rec.dataUrl.trim() : '';
+    if (!id || !name || !dataUrl.startsWith('data:audio/') || dataUrl.length > MAX_SOUNDBOARD_DATAURL_CHARS) {
+      continue;
+    }
+    out.push({ id, name, dataUrl });
+    if (out.length >= MAX_SOUNDBOARD_CLIPS) break;
+  }
+  return out;
+}
+
+export function loadSoundboardClips(
+  filePath: string = resolveSoundboardPath()
+): SavedSoundboardClip[] {
+  if (!fs.existsSync(filePath)) return [];
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    return sanitizeSoundboardClips(JSON.parse(raw) as unknown);
+  } catch {
+    return [];
+  }
+}
+
+export function saveSoundboardClips(
+  clips: SavedSoundboardClip[],
+  filePath: string = resolveSoundboardPath()
+): SavedSoundboardClip[] {
+  const clean = sanitizeSoundboardClips(clips);
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(filePath, JSON.stringify(clean, null, 2) + '\n', {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  return clean;
+}
+
+export function scrubAndDeleteSoundboardClips(
+  filePath: string = resolveSoundboardPath()
+): { scrubbed: boolean } {
+  return scrubAndDeleteLocalPreferences(filePath);
 }
 
 export function loadLocalPreferences(

@@ -9,6 +9,7 @@ export interface AudioPipelineConfig {
   autoGainControl: boolean;
   transmissionMode: 'vad' | 'ptt';
   vadThresholdDb: number; // -65 .. -15 dB (-65 = open mic)
+  voiceCompressorEnabled: boolean;
 }
 
 export type RemoteAudioKind = 'voice' | 'stream' | 'music';
@@ -25,6 +26,7 @@ interface RemoteAudioGraph {
   audioEl: HTMLAudioElement;
   volumePct: number;
   boostConnected: boolean;
+  webAudioMode: 'none' | 'direct' | 'compressed';
 }
 
 const VAD_HANGOVER_MS = 350;
@@ -45,6 +47,7 @@ export class AudioPipeline {
   private micSource: MediaStreamAudioSourceNode | null = null;
   private micAnalyser: AnalyserNode | null = null;
   private masterOutputGain: GainNode | null = null;
+  private voiceCompressor: DynamicsCompressorNode | null = null;
   private micMonitorGain: GainNode | null = null;
   private micTestEnabled = false;
 
@@ -58,6 +61,7 @@ export class AudioPipeline {
     autoGainControl: AUDIO_PROFILES['voice-clean'].defaultAutoGainControl,
     transmissionMode: 'vad',
     vadThresholdDb: -65,
+    voiceCompressorEnabled: true,
   };
 
   private localMuted = false;
@@ -76,6 +80,14 @@ export class AudioPipeline {
       this.masterOutputGain = this.ctx.createGain();
       this.masterOutputGain.gain.value = this.localDeafened ? 0 : 1;
       this.masterOutputGain.connect(this.ctx.destination);
+
+      this.voiceCompressor = this.ctx.createDynamicsCompressor();
+      this.voiceCompressor.threshold.setValueAtTime(-22, this.ctx.currentTime);
+      this.voiceCompressor.knee.setValueAtTime(12, this.ctx.currentTime);
+      this.voiceCompressor.ratio.setValueAtTime(12, this.ctx.currentTime);
+      this.voiceCompressor.attack.setValueAtTime(0.003, this.ctx.currentTime);
+      this.voiceCompressor.release.setValueAtTime(0.18, this.ctx.currentTime);
+      this.voiceCompressor.connect(this.masterOutputGain);
     }
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume();
@@ -244,6 +256,13 @@ export class AudioPipeline {
 
     if (patch.outputDeviceId !== undefined) {
       await this.applyOutputDevice(patch.outputDeviceId);
+    }
+    if (patch.voiceCompressorEnabled !== undefined) {
+      for (const graph of this.remotePeers.values()) {
+        if (graph.kind === 'voice') {
+          this.applyRemoteGraphRouting(graph);
+        }
+      }
     }
 
     if (needsMicRestart && this.rawMicStream) {
@@ -416,8 +435,13 @@ export class AudioPipeline {
 
   private applyRemoteGraphRouting(graph: RemoteAudioGraph): void {
     const clampedPct = Math.max(0, Math.min(200, graph.volumePct));
-    if (clampedPct <= 100) {
-      if (graph.boostConnected) {
+    const useCompressedVoice =
+      graph.kind === 'voice' && this.config.voiceCompressorEnabled && Boolean(this.voiceCompressor);
+    const targetMode: 'none' | 'direct' | 'compressed' =
+      useCompressedVoice ? 'compressed' : clampedPct > 100 ? 'direct' : 'none';
+
+    if (targetMode === 'none') {
+      if (graph.webAudioMode !== 'none') {
         try {
           graph.analyser.disconnect(graph.gain);
           graph.gain.disconnect();
@@ -425,23 +449,33 @@ export class AudioPipeline {
           // ignore
         }
         graph.boostConnected = false;
+        graph.webAudioMode = 'none';
       }
       graph.audioEl.volume = clampedPct / 100;
       graph.audioEl.muted = this.localDeafened;
-    } else {
-      graph.audioEl.muted = true;
-      if (!graph.boostConnected && this.masterOutputGain) {
-        try {
-          graph.analyser.connect(graph.gain);
-          graph.gain.connect(this.masterOutputGain);
-          graph.boostConnected = true;
-        } catch {
-          // ignore
-        }
+      return;
+    }
+
+    graph.audioEl.muted = true;
+    const dest = targetMode === 'compressed' ? this.voiceCompressor : this.masterOutputGain;
+    if (graph.webAudioMode !== targetMode && dest) {
+      try {
+        graph.analyser.disconnect(graph.gain);
+        graph.gain.disconnect();
+      } catch {
+        // ignore
       }
-      if (this.ctx) {
-        graph.gain.gain.setTargetAtTime(clampedPct / 100, this.ctx.currentTime, 0.015);
+      try {
+        graph.analyser.connect(graph.gain);
+        graph.gain.connect(dest);
+        graph.boostConnected = true;
+        graph.webAudioMode = targetMode;
+      } catch {
+        // ignore
       }
+    }
+    if (this.ctx) {
+      graph.gain.gain.setTargetAtTime(clampedPct / 100, this.ctx.currentTime, 0.015);
     }
   }
 
@@ -493,6 +527,7 @@ export class AudioPipeline {
       audioEl,
       volumePct,
       boostConnected: false,
+      webAudioMode: 'none',
     };
     this.applyRemoteGraphRouting(graph);
     void audioEl.play().catch(() => {
@@ -598,6 +633,7 @@ export class AudioPipeline {
       this.ctx = null;
     }
     this.micAnalyser = null;
+    this.voiceCompressor = null;
     this.masterOutputGain = null;
   }
 }

@@ -573,6 +573,19 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                     />
                     Sound Effects (Join / Leave / Mute / Chat)
                   </label>
+                  <label
+                    style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+                    title="Caps sudden loud mic yells while keeping normal speech clear"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={audioConfig.voiceCompressorEnabled}
+                      onChange={(e) =>
+                        void onUpdateAudioConfig({ voiceCompressorEnabled: e.target.checked })
+                      }
+                    />
+                    Smart Voice Limiter (Anti-Ear-Rape)
+                  </label>
                 </div>
 
                 <div

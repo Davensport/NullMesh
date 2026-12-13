@@ -25,9 +25,12 @@ import {
   Pencil,
   ListMusic,
   X,
+  Plus,
 } from 'lucide-react';
 import { VIDEO_PRESETS, formatDurationSec, type VideoPresetId } from '@nullmesh/core';
+import type { SavedSoundboardClip } from '../../electron/localPreferences.js';
 import type { MeshUiState } from '../webrtc/peerMesh.js';
+import { BUILTIN_SOUNDBOARD_CLIPS, type SoundboardClip } from '../webrtc/soundboard.js';
 
 export interface MusicBotDepsNotice {
   missing: Array<'yt-dlp' | 'ffmpeg'>;
@@ -63,6 +66,13 @@ interface VoiceSidebarProps {
     currentVersion: string;
     latestVersion: string | null;
   } | null;
+  customSoundClips?: SavedSoundboardClip[];
+  rememberSettings?: boolean;
+  onPlaySoundClip?: (clip: { id: string; name: string; dataUrl?: string }) => void;
+  onAddSoundClip?: (clip: SavedSoundboardClip) => void;
+  onDeleteSoundClip?: (clipId: string) => void;
+  onSoundboardVolumeChange?: (volumePct: number) => void;
+  onSoundboardMuteToggle?: (muted: boolean) => void;
 }
 
 export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
@@ -88,15 +98,25 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
   onReconnect,
   onRenameDisplayName,
   updateInfo,
+  customSoundClips = [],
+  rememberSettings = false,
+  onPlaySoundClip,
+  onAddSoundClip,
+  onDeleteSoundClip,
+  onSoundboardVolumeChange,
+  onSoundboardMuteToggle,
 }) => {
   const [copied, setCopied] = useState(false);
   const [streamMenuOpen, setStreamMenuOpen] = useState(false);
+  const [soundboardOpen, setSoundboardOpen] = useState(false);
+  const [soundError, setSoundError] = useState<string | null>(null);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState(state.displayName);
   const [queueExpanded, setQueueExpanded] = useState(false);
   const [panicArmed, setPanicArmed] = useState(false);
   const [musicNowMs, setMusicNowMs] = useState(() => Date.now());
   const streamMenuRef = useRef<HTMLDivElement | null>(null);
+  const soundFileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!editingName) {
@@ -125,15 +145,17 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
   }, [state.localScreenSharing]);
 
   useEffect(() => {
-    if (!streamMenuOpen) return;
+    if (!streamMenuOpen && !soundboardOpen) return;
     const onPointerDown = (ev: MouseEvent) => {
       if (streamMenuRef.current && !streamMenuRef.current.contains(ev.target as Node)) {
         setStreamMenuOpen(false);
+        setSoundboardOpen(false);
       }
     };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
         setStreamMenuOpen(false);
+        setSoundboardOpen(false);
       }
     };
     window.addEventListener('mousedown', onPointerDown);
@@ -142,7 +164,7 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
       window.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [streamMenuOpen]);
+  }, [streamMenuOpen, soundboardOpen]);
 
   const copyInvite = async () => {
     try {
@@ -788,6 +810,7 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
             disabled={slotsFull}
             onClick={() => {
               if (state.localScreenSharing) {
+                setSoundboardOpen(false);
                 setStreamMenuOpen((v) => !v);
               } else {
                 onOpenSharePicker();
@@ -846,27 +869,199 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
           </div>
         )}
 
-        <button
-          type="button"
-          className={`btn ${state.musicBot.active && state.musicBot.hostPeerId === state.localPeerId ? 'btn-primary' : 'btn-secondary'}`}
-          style={{ width: '100%', padding: '7px 10px', fontSize: 12 }}
-          disabled={state.musicBot.active && state.musicBot.hostPeerId !== state.localPeerId}
-          onClick={() => {
-            if (state.musicBot.active && state.musicBot.hostPeerId === state.localPeerId) {
-              onStopMusicBot();
-            } else {
-              onStartMusicBot();
-            }
-          }}
-          title="Host an encrypted RAM-only YouTube Music Bot in this room"
-        >
-          <Music size={14} />
-          {state.musicBot.active
-            ? state.musicBot.hostPeerId === state.localPeerId
-              ? 'Dismiss Music Bot'
-              : `Music Bot (${state.musicBot.hostDisplayName ?? 'Active'})`
-            : 'Add Music Bot'}
-        </button>
+        {soundboardOpen && (
+          <div className="stream-popover" role="dialog" aria-label="Squad Soundboard">
+            <div className="stream-popover-header">
+              <strong style={{ fontSize: 12 }}>Squad Soundboard</strong>
+              <span className="pill" style={{ fontSize: 10 }}>
+                {rememberSettings ? 'Saved Locally' : 'RAM-Only'}
+              </span>
+            </div>
+
+            {state.lastSoundboardNotice && (
+              <div style={{ fontSize: 10.5, color: 'var(--cyan)' }}>
+                Played {state.lastSoundboardNotice.clipName} · by{' '}
+                {state.lastSoundboardNotice.senderName}
+              </div>
+            )}
+            {soundError && <div style={{ fontSize: 10.5, color: '#ff8e92' }}>{soundError}</div>}
+
+            <div className="soundboard-grid">
+              {[
+                ...BUILTIN_SOUNDBOARD_CLIPS,
+                ...customSoundClips.map(
+                  (c): SoundboardClip => ({
+                    id: c.id,
+                    name: c.name,
+                    builtin: false,
+                    dataUrl: c.dataUrl,
+                  })
+                ),
+              ].map((clip) => (
+                <div key={clip.id} style={{ position: 'relative' }}>
+                  <button
+                    type="button"
+                    className="soundboard-btn"
+                    style={{ width: '100%', paddingRight: clip.builtin ? 8 : 22 }}
+                    onClick={() => onPlaySoundClip?.(clip)}
+                    title={`Play ${clip.name} to everyone in room`}
+                  >
+                    <span
+                      style={{
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {clip.name}
+                    </span>
+                  </button>
+                  {!clip.builtin && onDeleteSoundClip && (
+                    <button
+                      type="button"
+                      title="Delete custom sound"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteSoundClip(clip.id);
+                      }}
+                      style={{
+                        position: 'absolute',
+                        top: 3,
+                        right: 3,
+                        background: 'none',
+                        border: 'none',
+                        color: 'var(--text-muted)',
+                        cursor: 'pointer',
+                        padding: 2,
+                        display: 'inline-flex',
+                      }}
+                    >
+                      <X size={10} />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            {onSoundboardVolumeChange && onSoundboardMuteToggle && (
+              <div className="volume-row" title="Soundboard Playback Volume">
+                <button
+                  type="button"
+                  onClick={() => onSoundboardMuteToggle(!state.soundboardMuted)}
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    color:
+                      state.soundboardMuted || state.soundboardVolumePct === 0
+                        ? '#ff8e92'
+                        : 'var(--text-secondary)',
+                    cursor: 'pointer',
+                    padding: 0,
+                    display: 'inline-flex',
+                  }}
+                  title={state.soundboardMuted ? 'Unmute Soundboard' : 'Mute Soundboard'}
+                >
+                  {state.soundboardMuted || state.soundboardVolumePct === 0 ? (
+                    <VolumeX size={12} />
+                  ) : (
+                    <Volume2 size={12} />
+                  )}
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={200}
+                  value={state.soundboardMuted ? 0 : state.soundboardVolumePct}
+                  onChange={(e) => onSoundboardVolumeChange(Number(e.target.value))}
+                />
+                <span style={{ width: 34, textAlign: 'right' }}>
+                  {state.soundboardMuted ? 0 : state.soundboardVolumePct}%
+                </span>
+              </div>
+            )}
+
+            <input
+              ref={soundFileInputRef}
+              type="file"
+              accept="audio/*"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (!file || !onAddSoundClip) return;
+                setSoundError(null);
+                if (file.size > 750_000) {
+                  setSoundError('Keep custom clips under 750 KB (~5-10s MP3/OGG).');
+                  return;
+                }
+                const reader = new FileReader();
+                reader.onload = () => {
+                  const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+                  if (!dataUrl.startsWith('data:audio/')) {
+                    setSoundError('Unsupported audio file.');
+                    return;
+                  }
+                  const baseName = file.name.replace(/\.[^.]+$/, '').slice(0, 28) || 'Custom Clip';
+                  onAddSoundClip({
+                    id: `custom-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+                    name: baseName,
+                    dataUrl,
+                  });
+                };
+                reader.readAsDataURL(file);
+              }}
+            />
+            {onAddSoundClip && (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ width: '100%', padding: '6px 8px', fontSize: 11.5 }}
+                onClick={() => soundFileInputRef.current?.click()}
+              >
+                <Plus size={12} />
+                Add Clip (.mp3 / .wav / .ogg)
+              </button>
+            )}
+          </div>
+        )}
+
+        <div style={{ display: 'flex', gap: 6 }}>
+          <button
+            type="button"
+            className={`btn ${state.musicBot.active && state.musicBot.hostPeerId === state.localPeerId ? 'btn-primary' : 'btn-secondary'}`}
+            style={{ flex: 1, padding: '7px 8px', fontSize: 11.5 }}
+            disabled={state.musicBot.active && state.musicBot.hostPeerId !== state.localPeerId}
+            onClick={() => {
+              if (state.musicBot.active && state.musicBot.hostPeerId === state.localPeerId) {
+                onStopMusicBot();
+              } else {
+                onStartMusicBot();
+              }
+            }}
+            title="Host an encrypted RAM-only YouTube Music Bot in this room"
+          >
+            <Music size={13} />
+            {state.musicBot.active
+              ? state.musicBot.hostPeerId === state.localPeerId
+                ? 'Dismiss Bot'
+                : 'Bot Active'
+              : 'Music Bot'}
+          </button>
+
+          <button
+            type="button"
+            className={`btn ${soundboardOpen ? 'btn-primary' : 'btn-secondary'}`}
+            style={{ flex: 1, padding: '7px 8px', fontSize: 11.5 }}
+            onClick={() => {
+              setStreamMenuOpen(false);
+              setSoundboardOpen((v) => !v);
+            }}
+            title="Play sound clips to everyone in the room"
+          >
+            <Volume2 size={13} />
+            Soundboard
+          </button>
+        </div>
 
         <div style={{ display: 'flex', gap: 6 }}>
           <button

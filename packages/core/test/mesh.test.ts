@@ -276,6 +276,46 @@ describe('RoomController, ScreenShareSlotGuard, Codec & Bandwidth Controller', (
         timestampMs: Date.now(),
       })
     ).toBe(false);
+
+    expect(
+      isValidDataChannelPayload({
+        kind: 'stream-overlay',
+        broadcasterPeerId: 'nm-peer1',
+        overlayType: 'ping',
+        color: '#22d3ee',
+        points: [{ x: 0.42, y: 0.71 }],
+        timestampMs: Date.now(),
+      })
+    ).toBe(true);
+    expect(
+      isValidDataChannelPayload({
+        kind: 'stream-overlay',
+        broadcasterPeerId: 'nm-peer1',
+        overlayType: 'stroke',
+        color: '#22d3ee',
+        points: [{ x: 1.4, y: 0.5 }],
+        timestampMs: Date.now(),
+      })
+    ).toBe(false);
+    expect(
+      isValidDataChannelPayload({
+        kind: 'soundboard-play',
+        clipId: 'builtin:airhorn',
+        name: 'Airhorn',
+        timestampMs: Date.now(),
+      })
+    ).toBe(true);
+    expect(
+      isValidDataChannelPayload({
+        kind: 'soundboard-chunk',
+        clipId: 'clip-1',
+        name: 'Bruh',
+        chunkIndex: 0,
+        totalChunks: 3,
+        data: 'data:audio/mpeg;base64,abc',
+        timestampMs: Date.now(),
+      })
+    ).toBe(true);
   });
 
   it('ranks H.264 packetization-mode=1 and Constrained Baseline/Main ahead of mode=0 and AV1', () => {

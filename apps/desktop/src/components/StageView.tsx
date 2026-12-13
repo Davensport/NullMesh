@@ -12,9 +12,11 @@ import {
   Volume2,
   VolumeX,
   RefreshCw,
+  ExternalLink,
+  Crosshair,
 } from 'lucide-react';
 import type { VideoCodecPreference, VideoPresetId } from '@nullmesh/core';
-import type { MeshUiState } from '../webrtc/peerMesh.js';
+import type { MeshUiState, StreamOverlayItem } from '../webrtc/peerMesh.js';
 
 interface VideoTileProps {
   stream: MediaStream;
@@ -95,11 +97,17 @@ interface StreamTileProps {
   hasStreamAudio: boolean;
   streamVolume: number;
   streamMuted: boolean;
+  overlays: StreamOverlayItem[];
   onToggleSpotlight: (id: string) => void;
   onRequestViewerQuality: (peerId: string, preset: VideoPresetId | 'auto') => void;
   onStreamVolumeChange: (peerId: string, volumePct: number) => void;
   onStreamMuteToggle: (peerId: string, muted: boolean) => void;
   onHideStream?: (peerId: string) => void;
+  onSendOverlay?: (
+    broadcasterPeerId: string,
+    overlayType: 'ping' | 'stroke',
+    points: Array<{ x: number; y: number }>
+  ) => void;
 }
 
 const StreamTile: React.FC<StreamTileProps> = ({
@@ -111,16 +119,27 @@ const StreamTile: React.FC<StreamTileProps> = ({
   hasStreamAudio,
   streamVolume,
   streamMuted,
+  overlays,
   onToggleSpotlight,
   onRequestViewerQuality,
   onStreamVolumeChange,
   onStreamMuteToggle,
   onHideStream,
+  onSendOverlay,
 }) => {
   const tileRef = useRef<HTMLDivElement | null>(null);
+  const surfaceRef = useRef<HTMLDivElement | null>(null);
   const hideTimerRef = useRef<number | null>(null);
+  const popoutWinRef = useRef<Window | null>(null);
+  const popoutVideoRef = useRef<HTMLVideoElement | null>(null);
+  const popoutFrameNameRef = useRef<string>(`nullmesh-popout-${entry.peerId}`);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [controlsHidden, setControlsHidden] = useState(false);
+  const [isPoppedOut, setIsPoppedOut] = useState(false);
+  const [drawMode, setDrawMode] = useState(false);
+  const [draftStroke, setDraftStroke] = useState<Array<{ x: number; y: number }> | null>(null);
+  const draftStrokeRef = useRef<Array<{ x: number; y: number }> | null>(null);
+  const lastSampleMsRef = useRef(0);
 
   const scheduleHideControls = () => {
     if (hideTimerRef.current !== null) {
@@ -178,6 +197,143 @@ const StreamTile: React.FC<StreamTileProps> = ({
     }
   };
 
+  useEffect(() => {
+    const win = popoutWinRef.current;
+    const vid = popoutVideoRef.current;
+    if (isPoppedOut && win && !win.closed && vid) {
+      vid.srcObject = entry.stream;
+      void vid.play().catch(() => {});
+    }
+  }, [entry.stream, isPoppedOut]);
+
+  useEffect(() => {
+    return () => {
+      if (popoutWinRef.current && !popoutWinRef.current.closed) {
+        popoutWinRef.current.close();
+      }
+      popoutWinRef.current = null;
+      popoutVideoRef.current = null;
+    };
+  }, []);
+
+  const dockPopout = () => {
+    if (popoutWinRef.current && !popoutWinRef.current.closed) {
+      popoutWinRef.current.close();
+    }
+    popoutWinRef.current = null;
+    popoutVideoRef.current = null;
+    setIsPoppedOut(false);
+  };
+
+  const openPopout = () => {
+    if (isPoppedOut && popoutWinRef.current && !popoutWinRef.current.closed) {
+      popoutWinRef.current.focus();
+      return;
+    }
+    const frameName = `nullmesh-popout-${entry.peerId}`;
+    popoutFrameNameRef.current = frameName;
+    const child = window.open('about:blank', frameName, 'width=960,height=540');
+    if (!child) {
+      const videoEl = tileRef.current?.querySelector('video') as
+        | (HTMLVideoElement & { requestPictureInPicture?: () => Promise<unknown> })
+        | null;
+      if (videoEl && typeof videoEl.requestPictureInPicture === 'function') {
+        void videoEl.requestPictureInPicture().catch(() => {});
+      }
+      return;
+    }
+
+    popoutWinRef.current = child;
+    const doc = child.document;
+    doc.title = `${entry.title} — NullMesh Pop-Out`;
+    doc.body.style.cssText =
+      'margin:0;background:#0b0d12;color:#eef2f9;font-family:Inter,Segoe UI,sans-serif;overflow:hidden;height:100vh;width:100vw;position:relative;';
+
+    const video = doc.createElement('video');
+    video.autoplay = true;
+    video.playsInline = true;
+    video.muted = true;
+    video.style.cssText = 'width:100%;height:100%;object-fit:contain;background:#000;display:block;';
+    video.srcObject = entry.stream;
+    void video.play().catch(() => {});
+    popoutVideoRef.current = video;
+
+    const bar = doc.createElement('div');
+    bar.style.cssText =
+      'position:absolute;top:10px;left:10px;right:10px;display:flex;justify-content:space-between;align-items:center;padding:6px 10px;border-radius:8px;background:rgba(11,13,18,0.78);backdrop-filter:blur(8px);border:1px solid rgba(255,255,255,0.14);opacity:0;transition:opacity 0.15s;font-size:12px;';
+    const titleSpan = doc.createElement('strong');
+    titleSpan.textContent = entry.title;
+
+    const actions = doc.createElement('div');
+    actions.style.cssText = 'display:flex;gap:6px;';
+
+    let pinned = true;
+    const mkBtn = (label: string, onClick: () => void) => {
+      const b = doc.createElement('button');
+      b.type = 'button';
+      b.textContent = label;
+      b.style.cssText =
+        'background:#1e2331;color:#eef2f9;border:1px solid rgba(255,255,255,0.18);border-radius:6px;padding:4px 9px;font-size:11px;font-weight:600;cursor:pointer;';
+      b.onclick = onClick;
+      return b;
+    };
+
+    const pinBtn = mkBtn('Pinned: ON', () => {
+      pinned = !pinned;
+      pinBtn.textContent = pinned ? 'Pinned: ON' : 'Pinned: OFF';
+      void window.nullmeshAPI?.setPopoutPin(frameName, pinned);
+    });
+    const fsBtn = mkBtn('Fullscreen', () => {
+      if (doc.fullscreenElement) {
+        void doc.exitFullscreen().catch(() => {});
+      } else {
+        void doc.documentElement.requestFullscreen?.().catch(() => {});
+      }
+    });
+    const dockBtn = mkBtn('Dock Back', () => {
+      child.close();
+    });
+
+    video.ondblclick = () => fsBtn.click();
+    actions.append(pinBtn, fsBtn, dockBtn);
+    bar.append(titleSpan, actions);
+    doc.body.append(video, bar);
+
+    doc.body.onmouseenter = () => {
+      bar.style.opacity = '1';
+    };
+    doc.body.onmouseleave = () => {
+      bar.style.opacity = '0';
+    };
+
+    const closedPoll = window.setInterval(() => {
+      if (child.closed) {
+        window.clearInterval(closedPoll);
+        popoutWinRef.current = null;
+        popoutVideoRef.current = null;
+        setIsPoppedOut(false);
+      }
+    }, 400);
+
+    child.addEventListener('beforeunload', () => {
+      window.clearInterval(closedPoll);
+      popoutWinRef.current = null;
+      popoutVideoRef.current = null;
+      setIsPoppedOut(false);
+    });
+
+    setIsPoppedOut(true);
+  };
+
+  const toNormalizedPoint = (ev: React.PointerEvent): { x: number; y: number } | null => {
+    const rect = surfaceRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+    return {
+      x: Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)),
+      y: Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height)),
+    };
+  };
+
   const localSettings = entry.isLocal
     ? entry.stream.getVideoTracks()[0]?.getSettings()
     : undefined;
@@ -205,12 +361,138 @@ const StreamTile: React.FC<StreamTileProps> = ({
         }
       }}
     >
-      <VideoSurface
-        stream={entry.stream}
-        muted
-        className="stream-video"
-        onDoubleClick={toggleFullscreen}
-      />
+      <div
+        ref={surfaceRef}
+        style={{
+          position: 'relative',
+          width: '100%',
+          height: '100%',
+          cursor: drawMode ? 'crosshair' : undefined,
+        }}
+        onPointerDown={(ev) => {
+          if (!drawMode || ev.button !== 0 || isPoppedOut) return;
+          const pt = toNormalizedPoint(ev);
+          if (!pt) return;
+          ev.currentTarget.setPointerCapture(ev.pointerId);
+          lastSampleMsRef.current = performance.now();
+          draftStrokeRef.current = [pt];
+          setDraftStroke([pt]);
+        }}
+        onPointerMove={(ev) => {
+          if (!drawMode || !draftStrokeRef.current) return;
+          const now = performance.now();
+          if (now - lastSampleMsRef.current < 16) return;
+          const pt = toNormalizedPoint(ev);
+          if (!pt) return;
+          lastSampleMsRef.current = now;
+          const next = [...draftStrokeRef.current.slice(-120), pt];
+          draftStrokeRef.current = next;
+          setDraftStroke(next);
+        }}
+        onPointerUp={(ev) => {
+          if (!drawMode || !draftStrokeRef.current) return;
+          const pts = draftStrokeRef.current;
+          draftStrokeRef.current = null;
+          setDraftStroke(null);
+          try {
+            ev.currentTarget.releasePointerCapture(ev.pointerId);
+          } catch {
+            // ignore
+          }
+          if (!onSendOverlay || pts.length === 0) return;
+          const first = pts[0]!;
+          const maxDist = pts.reduce(
+            (acc, p) => Math.max(acc, Math.hypot(p.x - first.x, p.y - first.y)),
+            0
+          );
+          if (pts.length < 3 || maxDist < 0.015) {
+            onSendOverlay(entry.peerId, 'ping', [first]);
+          } else {
+            onSendOverlay(entry.peerId, 'stroke', pts);
+          }
+        }}
+      >
+        {isPoppedOut ? (
+          <div className="popout-placeholder">
+            <ExternalLink size={28} color="#22d3ee" />
+            <div style={{ fontWeight: 700, fontSize: 14 }}>{entry.title} is popped out</div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button type="button" className="btn btn-secondary" onClick={openPopout}>
+                Focus Window
+              </button>
+              <button type="button" className="btn btn-primary" onClick={dockPopout}>
+                Dock Back Here
+              </button>
+            </div>
+          </div>
+        ) : (
+          <VideoSurface
+            stream={entry.stream}
+            muted
+            className="stream-video"
+            onDoubleClick={drawMode ? undefined : toggleFullscreen}
+          />
+        )}
+
+        {!isPoppedOut && (overlays.length > 0 || (draftStroke && draftStroke.length > 1)) && (
+          <svg
+            className="telestrator-layer"
+            viewBox="0 0 100 100"
+            preserveAspectRatio="none"
+          >
+            {overlays.map((ov) =>
+              ov.overlayType === 'ping' && ov.points[0] ? (
+                <g key={ov.id}>
+                  <circle
+                    cx={ov.points[0].x * 100}
+                    cy={ov.points[0].y * 100}
+                    r="2.4"
+                    fill="none"
+                    stroke={ov.color}
+                    strokeWidth="0.6"
+                    className="telestrator-ping"
+                  />
+                  <circle
+                    cx={ov.points[0].x * 100}
+                    cy={ov.points[0].y * 100}
+                    r="0.7"
+                    fill={ov.color}
+                  />
+                  <text
+                    x={Math.min(92, ov.points[0].x * 100 + 2.2)}
+                    y={Math.max(4, ov.points[0].y * 100 - 1.5)}
+                    fill={ov.color}
+                    fontSize="2.8"
+                    fontWeight="700"
+                  >
+                    {ov.senderName}
+                  </text>
+                </g>
+              ) : (
+                <polyline
+                  key={ov.id}
+                  fill="none"
+                  stroke={ov.color}
+                  strokeWidth="0.65"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  points={ov.points.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
+                />
+              )
+            )}
+            {draftStroke && draftStroke.length > 1 && (
+              <polyline
+                fill="none"
+                stroke="#22d3ee"
+                strokeWidth="0.65"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                points={draftStroke.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
+              />
+            )}
+          </svg>
+        )}
+      </div>
       <div
         className="stream-overlay-bar"
         onClick={(e) => e.stopPropagation()}
@@ -326,6 +608,26 @@ const StreamTile: React.FC<StreamTileProps> = ({
           )}
           <button
             type="button"
+            className={`btn ${drawMode ? 'btn-primary' : 'btn-secondary'}`}
+            style={{ padding: '4px 8px', fontSize: 11 }}
+            title="Click to ping or drag to draw live on this stream (fades after 3s)"
+            onClick={() => setDrawMode((v) => !v)}
+          >
+            <Crosshair size={12} />
+            {drawMode ? 'Drawing' : 'Ping/Draw'}
+          </button>
+          <button
+            type="button"
+            className={`btn ${isPoppedOut ? 'btn-primary' : 'btn-secondary'}`}
+            style={{ padding: '4px 8px', fontSize: 11 }}
+            title="Pop out into a floating Always-on-Top window"
+            onClick={isPoppedOut ? dockPopout : openPopout}
+          >
+            <ExternalLink size={12} />
+            {isPoppedOut ? 'Dock' : 'Pop Out'}
+          </button>
+          <button
+            type="button"
             className="btn btn-secondary"
             style={{ padding: '4px 8px', fontSize: 11 }}
             title="Toggle fullscreen (or double-click video)"
@@ -351,6 +653,11 @@ interface StageViewProps {
   onStartScreenShare: () => void;
   onSwitchCodec?: (codec: VideoCodecPreference) => void;
   onReconnect?: () => void;
+  onSendStreamOverlay?: (
+    broadcasterPeerId: string,
+    overlayType: 'ping' | 'stroke',
+    points: Array<{ x: number; y: number }>
+  ) => void;
 }
 
 export const StageView: React.FC<StageViewProps> = ({
@@ -364,6 +671,7 @@ export const StageView: React.FC<StageViewProps> = ({
   onStartScreenShare,
   onSwitchCodec,
   onReconnect,
+  onSendStreamOverlay,
 }) => {
   const [showHud, setShowHud] = useState(false);
   const [showSelfPreview, setShowSelfPreview] = useState(false);
@@ -588,10 +896,12 @@ export const StageView: React.FC<StageViewProps> = ({
                 hasStreamAudio={Boolean(state.remoteHasStreamAudio[entry.peerId])}
                 streamVolume={state.remoteStreamVolumes[entry.peerId] ?? 100}
                 streamMuted={Boolean(state.remoteStreamMuted[entry.peerId])}
+                overlays={state.streamOverlays[entry.peerId] ?? []}
                 onToggleSpotlight={(id) => setSpotlightId((prev) => (prev === id ? null : id))}
                 onRequestViewerQuality={onRequestViewerQuality}
                 onStreamVolumeChange={onStreamVolumeChange}
                 onStreamMuteToggle={onStreamMuteToggle}
+                onSendOverlay={onSendStreamOverlay}
                 onHideStream={(pid) =>
                   setHiddenPeerIds((prev) => (prev.includes(pid) ? prev : [...prev, pid]))
                 }

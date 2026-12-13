@@ -350,6 +350,7 @@ export const RoomGate: React.FC<RoomGateProps> = ({
       noiseSuppression: savedPrefs?.noiseSuppression,
       echoCancellation: savedPrefs?.echoCancellation,
       autoGainControl: savedPrefs?.autoGainControl,
+      voiceCompressorEnabled: savedPrefs?.voiceCompressorEnabled,
       transmissionMode: savedPrefs?.transmissionMode,
       vadThresholdDb: savedPrefs?.vadThresholdDb,
     });

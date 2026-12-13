@@ -53,6 +53,7 @@ import { AudioPipeline, type AudioPipelineConfig, type RemoteAudioKind } from '.
 import { MediaCaptureManager } from './mediaCapture.js';
 import { MusicBotAudioTrack } from './musicBotAudio.js';
 import { SoundCuePlayer, type SoundCueType } from './soundCues.js';
+import { SoundboardPlayer } from './soundboard.js';
 import SFrameWorker from './sframeWorker.ts?worker&inline';
 import type { SFrameWorkerCommand } from './sframeWorker.js';
 
@@ -60,6 +61,17 @@ export interface PeerMediaStreams {
   peerId: string;
   cameraStream: MediaStream | null;
   screenStream: MediaStream | null;
+}
+
+export interface StreamOverlayItem {
+  id: string;
+  broadcasterPeerId: string;
+  senderId: string;
+  senderName: string;
+  overlayType: 'ping' | 'stroke';
+  color: string;
+  points: Array<{ x: number; y: number }>;
+  timestampMs: number;
 }
 
 export interface MeshUiState {
@@ -105,6 +117,10 @@ export interface MeshUiState {
   musicBotMuted: boolean;
   musicBotBusy: boolean;
   soundCuesEnabled: boolean;
+  soundboardVolumePct: number;
+  soundboardMuted: boolean;
+  lastSoundboardNotice: { clipName: string; senderName: string; timestampMs: number } | null;
+  streamOverlays: Record<string, StreamOverlayItem[]>;
 }
 
 export interface JoinRoomConfig {
@@ -123,6 +139,7 @@ export interface JoinRoomConfig {
   noiseSuppression?: boolean;
   echoCancellation?: boolean;
   autoGainControl?: boolean;
+  voiceCompressorEnabled?: boolean;
   transmissionMode?: 'vad' | 'ptt';
   vadThresholdDb?: number;
 }
@@ -179,11 +196,21 @@ function randomId(prefix: string): string {
   return `${prefix}-${hex}`;
 }
 
+function peerOverlayColor(peerId: string): string {
+  const palette = ['#22d3ee', '#f472b6', '#a3e635', '#fbbf24', '#c084fc', '#fb7185'];
+  let hash = 0;
+  for (let i = 0; i < peerId.length; i++) {
+    hash = (hash * 31 + peerId.charCodeAt(i)) >>> 0;
+  }
+  return palette[hash % palette.length]!;
+}
+
 export class NullMeshClient {
   readonly audio = new AudioPipeline();
   readonly capture = new MediaCaptureManager();
   readonly diagLog = new DiagnosticLogStore(2000);
   readonly soundCues = new SoundCuePlayer();
+  readonly soundboard = new SoundboardPlayer();
   private readonly musicAudio = new MusicBotAudioTrack();
 
   private readonly listeners = new Set<(state: MeshUiState) => void>();
@@ -280,6 +307,29 @@ export class NullMeshClient {
 
   private statsTimer: number | null = null;
   private meterTimer: number | null = null;
+
+  private soundboardVolumePct = 80;
+  private soundboardMuted = false;
+  private lastSoundboardNotice: { clipName: string; senderName: string; timestampMs: number } | null =
+    null;
+  private readonly remoteSoundboardCache = new Map<string, string>();
+  private readonly sentSoundboardIds = new Set<string>();
+  private readonly pendingSoundboardChunks = new Map<
+    string,
+    {
+      senderId: string;
+      senderName: string;
+      clipId: string;
+      name: string;
+      totalChunks: number;
+      timestampMs: number;
+      received: number;
+      chunks: Array<string | undefined>;
+      createdAtMs: number;
+    }
+  >();
+  private readonly streamOverlayMap = new Map<string, StreamOverlayItem[]>();
+  private readonly overlayExpiryTimers = new Set<number>();
 
   private musicBotState: MusicBotRoomState = createInitialMusicBotState();
   private musicBotVolumePct = 65;
@@ -391,7 +441,119 @@ export class NullMeshClient {
       musicBotMuted: this.musicBotMuted,
       musicBotBusy: this.musicBotBusy,
       soundCuesEnabled: this.soundCues.isEnabled(),
+      soundboardVolumePct: this.soundboardVolumePct,
+      soundboardMuted: this.soundboardMuted,
+      lastSoundboardNotice: this.lastSoundboardNotice,
+      streamOverlays: Object.fromEntries(
+        Array.from(this.streamOverlayMap.entries()).map(([k, list]) => [k, [...list]])
+      ),
     };
+  }
+
+  setSoundboardVolume(volumePct: number): void {
+    const clamped = Math.max(0, Math.min(200, Math.round(volumePct)));
+    this.soundboardVolumePct = clamped;
+    if (clamped > 0) this.soundboardMuted = false;
+    this.soundboard.setVolume(this.soundboardVolumePct, this.soundboardMuted, this.audio.isDeafened());
+    this.emit();
+  }
+
+  setSoundboardMuted(muted: boolean): void {
+    this.soundboardMuted = muted;
+    this.soundboard.setVolume(this.soundboardVolumePct, this.soundboardMuted, this.audio.isDeafened());
+    this.emit();
+  }
+
+  private pushStreamOverlayItem(item: StreamOverlayItem): void {
+    const existing = this.streamOverlayMap.get(item.broadcasterPeerId) ?? [];
+    const next = [...existing.slice(-24), item];
+    this.streamOverlayMap.set(item.broadcasterPeerId, next);
+    const timer = window.setTimeout(() => {
+      this.overlayExpiryTimers.delete(timer);
+      const cur = this.streamOverlayMap.get(item.broadcasterPeerId);
+      if (!cur) return;
+      const filtered = cur.filter((x) => x.id !== item.id);
+      if (filtered.length === 0) {
+        this.streamOverlayMap.delete(item.broadcasterPeerId);
+      } else {
+        this.streamOverlayMap.set(item.broadcasterPeerId, filtered);
+      }
+      this.emit();
+    }, 3200);
+    this.overlayExpiryTimers.add(timer);
+    this.emit();
+  }
+
+  async sendStreamOverlay(
+    broadcasterPeerId: string,
+    overlayType: 'ping' | 'stroke',
+    points: Array<{ x: number; y: number }>
+  ): Promise<void> {
+    if (!this.connected || points.length === 0) return;
+    const clamped = points.slice(0, 140).map((pt) => ({
+      x: Math.max(0, Math.min(1, Number(pt.x.toFixed(4)))),
+      y: Math.max(0, Math.min(1, Number(pt.y.toFixed(4)))),
+    }));
+    const color = peerOverlayColor(this.localPeerId);
+    const timestampMs = Date.now();
+    this.pushStreamOverlayItem({
+      id: randomId('ov'),
+      broadcasterPeerId,
+      senderId: this.localPeerId,
+      senderName: this.displayName,
+      overlayType,
+      color,
+      points: clamped,
+      timestampMs,
+    });
+    await this.broadcastDataChannel({
+      kind: 'stream-overlay',
+      broadcasterPeerId,
+      overlayType,
+      color,
+      points: clamped,
+      timestampMs,
+    });
+  }
+
+  async playSoundboardClip(clip: { id: string; name: string; dataUrl?: string }): Promise<void> {
+    this.soundboard.setVolume(this.soundboardVolumePct, this.soundboardMuted, this.audio.isDeafened());
+    const dataUrl = clip.dataUrl ?? this.remoteSoundboardCache.get(clip.id);
+    void this.soundboard.play(clip.id, dataUrl);
+    if (!this.connected) return;
+
+    const timestampMs = Date.now();
+    this.lastSoundboardNotice = {
+      clipName: clip.name,
+      senderName: this.displayName,
+      timestampMs,
+    };
+    this.emit();
+
+    if (clip.id.startsWith('builtin:') || !dataUrl || this.sentSoundboardIds.has(clip.id)) {
+      await this.broadcastDataChannel({
+        kind: 'soundboard-play',
+        clipId: clip.id,
+        name: clip.name,
+        timestampMs,
+      });
+      return;
+    }
+
+    this.sentSoundboardIds.add(clip.id);
+    const chunkSize = 32_000;
+    const totalChunks = Math.max(1, Math.ceil(dataUrl.length / chunkSize));
+    for (let i = 0; i < totalChunks; i++) {
+      await this.broadcastDataChannel({
+        kind: 'soundboard-chunk',
+        clipId: clip.id,
+        name: clip.name,
+        chunkIndex: i,
+        totalChunks,
+        data: dataUrl.slice(i * chunkSize, (i + 1) * chunkSize),
+        timestampMs,
+      });
+    }
   }
 
   private playSoundCue(cue: SoundCueType, alwaysPlay = false): void {
@@ -486,6 +648,8 @@ export class NullMeshClient {
             config.echoCancellation ?? AUDIO_PROFILES[this.audioProfileId].defaultEchoCancellation,
           autoGainControl:
             config.autoGainControl ?? AUDIO_PROFILES[this.audioProfileId].defaultAutoGainControl,
+          voiceCompressorEnabled:
+            config.voiceCompressorEnabled ?? currentAudioCfg.voiceCompressorEnabled,
           transmissionMode: config.transmissionMode ?? currentAudioCfg.transmissionMode,
           vadThresholdDb: config.vadThresholdDb ?? currentAudioCfg.vadThresholdDb,
         });
@@ -1833,6 +1997,90 @@ export class NullMeshClient {
         this.emit();
         break;
       }
+      case 'stream-overlay': {
+        const senderName = this.room?.getPeer(fromPeerId)?.displayName ?? fromPeerId;
+        this.pushStreamOverlayItem({
+          id: randomId('ov'),
+          broadcasterPeerId: payload.broadcasterPeerId,
+          senderId: fromPeerId,
+          senderName,
+          overlayType: payload.overlayType,
+          color: payload.color,
+          points: payload.points,
+          timestampMs: payload.timestampMs,
+        });
+        break;
+      }
+      case 'soundboard-play': {
+        const senderName = this.room?.getPeer(fromPeerId)?.displayName ?? fromPeerId;
+        this.soundboard.setVolume(
+          this.soundboardVolumePct,
+          this.soundboardMuted,
+          this.audio.isDeafened()
+        );
+        void this.soundboard.play(payload.clipId, this.remoteSoundboardCache.get(payload.clipId));
+        this.lastSoundboardNotice = {
+          clipName: payload.name,
+          senderName,
+          timestampMs: payload.timestampMs,
+        };
+        this.emit();
+        break;
+      }
+      case 'soundboard-chunk': {
+        const now = performance.now();
+        for (const [k, v] of this.pendingSoundboardChunks.entries()) {
+          if (now - v.createdAtMs > 30_000) this.pendingSoundboardChunks.delete(k);
+        }
+        const key = `${fromPeerId}:${payload.clipId}:${payload.timestampMs}`;
+        let entry = this.pendingSoundboardChunks.get(key);
+        if (!entry) {
+          if (this.pendingSoundboardChunks.size >= 16) {
+            const oldestKey = this.pendingSoundboardChunks.keys().next().value;
+            if (oldestKey) this.pendingSoundboardChunks.delete(oldestKey);
+          }
+          entry = {
+            senderId: fromPeerId,
+            senderName: this.room?.getPeer(fromPeerId)?.displayName ?? fromPeerId,
+            clipId: payload.clipId,
+            name: payload.name,
+            totalChunks: payload.totalChunks,
+            timestampMs: payload.timestampMs,
+            received: 0,
+            chunks: new Array<string | undefined>(payload.totalChunks),
+            createdAtMs: now,
+          };
+          this.pendingSoundboardChunks.set(key, entry);
+        }
+        if (entry.chunks[payload.chunkIndex] === undefined && payload.totalChunks === entry.totalChunks) {
+          entry.chunks[payload.chunkIndex] = payload.data;
+          entry.received++;
+        }
+        if (entry.received === entry.totalChunks) {
+          this.pendingSoundboardChunks.delete(key);
+          const fullUrl = entry.chunks.join('');
+          if (fullUrl.startsWith('data:audio/') && fullUrl.length <= 1_100_000) {
+            if (this.remoteSoundboardCache.size >= 32) {
+              const oldestClip = this.remoteSoundboardCache.keys().next().value;
+              if (oldestClip) this.remoteSoundboardCache.delete(oldestClip);
+            }
+            this.remoteSoundboardCache.set(payload.clipId, fullUrl);
+            this.soundboard.setVolume(
+              this.soundboardVolumePct,
+              this.soundboardMuted,
+              this.audio.isDeafened()
+            );
+            void this.soundboard.play(payload.clipId, fullUrl);
+            this.lastSoundboardNotice = {
+              clipName: entry.name,
+              senderName: entry.senderName,
+              timestampMs: entry.timestampMs,
+            };
+            this.emit();
+          }
+        }
+        break;
+      }
     }
   }
 
@@ -2387,6 +2635,7 @@ export class NullMeshClient {
   async setDeafened(deafened: boolean): Promise<void> {
     this.audio.setDeafened(deafened);
     this.playSoundCue(deafened ? 'deafen' : 'undeafen', true);
+    this.soundboard.setVolume(this.soundboardVolumePct, this.soundboardMuted, deafened);
     this.musicAudio.setLocalVolume(this.musicBotVolumePct, this.musicBotMuted, deafened);
     if (this.musicBotState.active && this.musicBotState.hostPeerId && !this.isLocalMusicBotHost()) {
       this.audio.setRemotePeerVolume(
@@ -2860,6 +3109,7 @@ export class NullMeshClient {
     const { track, trackReplaced } = await this.audio.updateConfig(patch);
     if (patch.outputDeviceId !== undefined) {
       void this.musicAudio.setOutputDevice(patch.outputDeviceId);
+      void this.soundboard.setOutputDevice(patch.outputDeviceId);
     }
     if (trackReplaced && track) {
       for (const ctx of this.peerCtx.values()) {
@@ -3330,7 +3580,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.23',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.24',
       connected: this.connected,
       signalingState: this.signalingState,
       reconnectAttempt: this.reconnectAttempt,
@@ -3457,6 +3707,16 @@ export class NullMeshClient {
     this.remoteWatchingUpdatedAt.clear();
     this.localScreenStartedAtMs = 0;
     this.pendingImageChunks.clear();
+    this.pendingSoundboardChunks.clear();
+    this.remoteSoundboardCache.clear();
+    this.sentSoundboardIds.clear();
+    this.lastSoundboardNotice = null;
+    this.soundboard.stopAll();
+    for (const timer of this.overlayExpiryTimers) {
+      clearTimeout(timer);
+    }
+    this.overlayExpiryTimers.clear();
+    this.streamOverlayMap.clear();
     this.streamVolumes.clear();
     this.streamMuted.clear();
     this.hiddenStreamPeers.clear();
