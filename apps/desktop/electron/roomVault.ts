@@ -1,3 +1,5 @@
+import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -24,6 +26,136 @@ export interface SafeStorageAdapter {
 export interface RoomVaultLoadResult {
   available: boolean;
   rooms: SavedPermanentRoom[];
+}
+
+const WIN32_DPAPI_ENTROPY = 'nullmesh-vault-v2';
+const WIN32_DPAPI_AAD = Buffer.from('nullmesh-room-vault-v2', 'utf8');
+
+function runPowerShellDpapi(mode: 'protect' | 'unprotect', inputBase64: string): string {
+  const fnCall =
+    mode === 'protect'
+      ? '[Security.Cryptography.ProtectedData]::Protect($raw, $ent, [Security.Cryptography.DataProtectionScope]::CurrentUser)'
+      : '[Security.Cryptography.ProtectedData]::Unprotect($raw, $ent, [Security.Cryptography.DataProtectionScope]::CurrentUser)';
+  const psScript = [
+    'Add-Type -AssemblyName System.Security',
+    '$in = [Console]::In.ReadToEnd().Trim()',
+    '$raw = [Convert]::FromBase64String($in)',
+    `$ent = [Text.Encoding]::UTF8.GetBytes('${WIN32_DPAPI_ENTROPY}')`,
+    `$out = ${fnCall}`,
+    '[Console]::Out.Write([Convert]::ToBase64String($out))',
+  ].join('; ');
+
+  const res = spawnSync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
+    {
+      input: inputBase64,
+      encoding: 'utf8',
+      timeout: 6000,
+      windowsHide: true,
+    }
+  );
+  if (res.status !== 0 || !res.stdout?.trim()) {
+    throw new Error(res.stderr?.trim() || `Windows DPAPI ${mode} failed`);
+  }
+  return res.stdout.trim();
+}
+
+export function createWindowsDpapiAdapter(): SafeStorageAdapter {
+  let verified: boolean | null = null;
+
+  return {
+    isEncryptionAvailable(): boolean {
+      if (process.platform !== 'win32') return false;
+      if (verified !== null) return verified;
+      try {
+        const probe = crypto.randomBytes(16).toString('base64');
+        const wrapped = runPowerShellDpapi('protect', probe);
+        const unwrapped = runPowerShellDpapi('unprotect', wrapped);
+        verified = unwrapped === probe;
+      } catch {
+        verified = false;
+      }
+      return verified;
+    },
+    encryptString(plainText: string): Buffer {
+      const aesKey = crypto.randomBytes(32);
+      const iv = crypto.randomBytes(12);
+      try {
+        const cipher = crypto.createCipheriv('aes-256-gcm', aesKey, iv);
+        cipher.setAAD(WIN32_DPAPI_AAD);
+        const ciphertext = Buffer.concat([cipher.update(plainText, 'utf8'), cipher.final()]);
+        const tag = cipher.getAuthTag();
+        const wrappedKey = runPowerShellDpapi('protect', aesKey.toString('base64'));
+        const envelope = {
+          v: 2,
+          alg: 'win32-dpapi-aes256gcm',
+          wrappedKey,
+          iv: iv.toString('base64'),
+          tag: tag.toString('base64'),
+          data: ciphertext.toString('base64'),
+        };
+        return Buffer.from(JSON.stringify(envelope), 'utf8');
+      } finally {
+        aesKey.fill(0);
+      }
+    },
+    decryptString(encrypted: Buffer): string {
+      const parsed = JSON.parse(encrypted.toString('utf8')) as {
+        v?: unknown;
+        alg?: unknown;
+        wrappedKey?: unknown;
+        iv?: unknown;
+        tag?: unknown;
+        data?: unknown;
+      };
+      if (
+        parsed.v !== 2 ||
+        parsed.alg !== 'win32-dpapi-aes256gcm' ||
+        typeof parsed.wrappedKey !== 'string' ||
+        typeof parsed.iv !== 'string' ||
+        typeof parsed.tag !== 'string' ||
+        typeof parsed.data !== 'string'
+      ) {
+        throw new Error('Unsupported DPAPI vault envelope');
+      }
+      const keyBase64 = runPowerShellDpapi('unprotect', parsed.wrappedKey);
+      const aesKey = Buffer.from(keyBase64, 'base64');
+      try {
+        const iv = Buffer.from(parsed.iv, 'base64');
+        const tag = Buffer.from(parsed.tag, 'base64');
+        const data = Buffer.from(parsed.data, 'base64');
+        const decipher = crypto.createDecipheriv('aes-256-gcm', aesKey, iv);
+        decipher.setAAD(WIN32_DPAPI_AAD);
+        decipher.setAuthTag(tag);
+        const plain = Buffer.concat([decipher.update(data), decipher.final()]);
+        return plain.toString('utf8');
+      } finally {
+        aesKey.fill(0);
+      }
+    },
+  };
+}
+
+export function createPlatformVaultAdapter(
+  electronSafeStorage: SafeStorageAdapter & { getSelectedStorageBackend?: () => string },
+  platform: NodeJS.Platform = process.platform
+): SafeStorageAdapter {
+  if (platform === 'win32') {
+    return createWindowsDpapiAdapter();
+  }
+  if (platform === 'linux') {
+    return {
+      isEncryptionAvailable(): boolean {
+        if (!electronSafeStorage.isEncryptionAvailable()) return false;
+        const backend = electronSafeStorage.getSelectedStorageBackend?.();
+        return backend !== 'basic_text';
+      },
+      encryptString: (plainText: string) => electronSafeStorage.encryptString(plainText),
+      decryptString: (encrypted: Buffer) => electronSafeStorage.decryptString(encrypted),
+    };
+  }
+  return electronSafeStorage;
 }
 
 const MAX_VAULT_ROOMS = 16;

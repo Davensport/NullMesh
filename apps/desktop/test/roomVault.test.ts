@@ -3,6 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  createPlatformVaultAdapter,
+  createWindowsDpapiAdapter,
   loadRoomVault,
   resolveRoomVaultPath,
   saveRoomVault,
@@ -113,4 +115,53 @@ describe('Encrypted OS Keychain Room Vault', () => {
 
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
+
+  it('rejects Linux basic_text fallback so unencrypted secrets are never written', () => {
+    const adapter = createPlatformVaultAdapter(
+      {
+        ...createMockSafeStorage(true),
+        getSelectedStorageBackend: () => 'basic_text',
+      },
+      'linux'
+    );
+    expect(adapter.isEncryptionAvailable()).toBe(false);
+  });
+
+  it.skipIf(process.platform !== 'win32')(
+    'persists encrypted vault across independent Windows DPAPI instances without Chromium userData',
+    () => {
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nullmesh-dpapi-vault-'));
+      const vaultPath = path.join(tmpRoot, 'NullMesh', 'rooms.vault');
+
+      const writer = createWindowsDpapiAdapter();
+      const saveRes = saveRoomVault(
+        [
+          {
+            id: 'toxic-1',
+            name: 'Toxic',
+            passphrase: 'emerald-phoenix-cobalt-9x4k',
+            totpSecret: 'JBSWY3DPEHPK3PXP',
+            requireTotpOnJoin: true,
+            createdAtMs: 1700000000000,
+          },
+        ],
+        writer,
+        vaultPath
+      );
+      expect(saveRes.ok).toBe(true);
+
+      const raw = fs.readFileSync(vaultPath, 'utf8');
+      expect(raw).not.toContain('emerald-phoenix-cobalt-9x4k');
+      expect(raw).not.toContain('Toxic');
+
+      // Fresh DPAPI adapter simulating a new process launch with new ephemeral userData
+      const reader = createWindowsDpapiAdapter();
+      const loaded = loadRoomVault(reader, vaultPath);
+      expect(loaded.available).toBe(true);
+      expect(loaded.rooms).toEqual(saveRes.rooms);
+
+      expect(scrubAndDeleteRoomVault(vaultPath)).toEqual({ scrubbed: true });
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  );
 });

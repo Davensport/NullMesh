@@ -43,6 +43,7 @@ import {
   type SavedSoundboardClip,
 } from './localPreferences.js';
 import {
+  createPlatformVaultAdapter,
   loadRoomVault,
   saveRoomVault,
   scrubAndDeleteRoomVault,
@@ -478,12 +479,14 @@ function registerIpcHandlers(): void {
     return scrubAndDeleteSoundboardClips();
   });
 
+  const vaultStorage = createPlatformVaultAdapter(safeStorage);
+
   ipcMain.handle('nullmesh:load-room-vault', () => {
-    return loadRoomVault(safeStorage);
+    return loadRoomVault(vaultStorage);
   });
 
   ipcMain.handle('nullmesh:save-room-vault', (_event, rooms: SavedPermanentRoom[]) => {
-    return saveRoomVault(rooms, safeStorage);
+    return saveRoomVault(rooms, vaultStorage);
   });
 
   ipcMain.handle('nullmesh:clear-room-vault', () => {
