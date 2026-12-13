@@ -65,7 +65,8 @@ if not exist "%INSTALL_DIR%\.git" (
 
 set "NM_TARGET=%INSTALL_DIR%\scripts\update-and-launch-windows.cmd"
 set "NM_WORKDIR=%INSTALL_DIR%"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$desktop = [Environment]::GetFolderPath('Desktop'); $lnk = Join-Path $desktop 'NullMesh.lnk'; $ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut($lnk); $s.TargetPath = $env:NM_TARGET; $s.WorkingDirectory = $env:NM_WORKDIR; $s.Description = 'NullMesh Zero-Trace P2P (Auto-Updating)'; $s.Save(); Write-Host ('[NullMesh] Desktop shortcut ready: ' + $lnk)"
+set "NM_ICON=%INSTALL_DIR%\apps\desktop\assets\icon.ico"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$desktop = [Environment]::GetFolderPath('Desktop'); $lnk = Join-Path $desktop 'NullMesh.lnk'; $ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut($lnk); $s.TargetPath = $env:NM_TARGET; $s.WorkingDirectory = $env:NM_WORKDIR; $s.Description = 'NullMesh Zero-Trace P2P (Auto-Updating)'; if (Test-Path $env:NM_ICON) { $s.IconLocation = ($env:NM_ICON + ',0') }; $s.Save(); Write-Host ('[NullMesh] Desktop shortcut ready: ' + $lnk)"
 if errorlevel 1 (
   echo [NullMesh] Warning: Could not create Desktop shortcut ^(continuing launch^).
 )

@@ -52,6 +52,9 @@ import {
 
 // 1. Configure zero-trace ephemeral paths & Chromium switches BEFORE app.whenReady()
 const runtimeDir = createEphemeralRuntimeDir(process.platform, process.env);
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.nullmesh.desktop');
+}
 app.setPath('userData', path.join(runtimeDir.dir, 'u'));
 app.setPath('sessionData', path.join(runtimeDir.dir, 's'));
 app.setPath('cache', path.join(runtimeDir.dir, 'c'));
@@ -96,6 +99,12 @@ function performFinalScrubSync(): { scrubbedFiles: number; scrubbedBytes: number
   };
 }
 
+function resolveAppIconPath(): string | undefined {
+  const file = process.platform === 'win32' ? 'icon.ico' : 'icon.png';
+  const candidate = path.join(__dirname, '../assets', file);
+  return fs.existsSync(candidate) ? candidate : undefined;
+}
+
 async function createMainWindow(): Promise<void> {
   // Non-persistent in-memory partition: cache disabled, zero disk cookies/storage
   ephemeralSession = session.fromPartition('ephemeral-nullmesh', { cache: false });
@@ -120,6 +129,8 @@ async function createMainWindow(): Promise<void> {
     }
   );
 
+  const appIcon = resolveAppIconPath();
+
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -127,6 +138,7 @@ async function createMainWindow(): Promise<void> {
     minHeight: 680,
     backgroundColor: '#0e1015',
     fullscreenable: true,
+    icon: appIcon,
     title: `NullMesh v${desktopPkg.version} — Ephemeral P2P Encrypted Voice & Stage`,
     autoHideMenuBar: true,
     webPreferences: {
@@ -157,6 +169,7 @@ async function createMainWindow(): Promise<void> {
           autoHideMenuBar: true,
           backgroundColor: '#0b0d12',
           fullscreenable: true,
+          icon: appIcon,
           title: 'NullMesh Stream Pop-Out',
           webPreferences: {
             session: ephemeralSession ?? undefined,

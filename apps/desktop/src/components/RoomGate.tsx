@@ -547,7 +547,9 @@ export const RoomGate: React.FC<RoomGateProps> = ({
       <div className="gate-card">
         <div>
           <div className="gate-header">
-            <div className="brand-badge">N</div>
+            <div className="brand-badge">
+              <img src="./icon.png" alt="NullMesh" className="brand-badge-img" />
+            </div>
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <h1 className="gate-title">NullMesh</h1>

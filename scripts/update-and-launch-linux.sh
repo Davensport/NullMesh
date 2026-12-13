@@ -43,4 +43,13 @@ if [[ "${NEED_BUILD}" -eq 1 ]]; then
   npm run build
 fi
 
+ICON_FILE="${ROOT_DIR}/apps/desktop/assets/icon.png"
+if [[ -f "${ICON_FILE}" ]]; then
+  for DESKTOP_FILE in "${HOME}/.local/share/applications/nullmesh.desktop" "${HOME}/Desktop/NullMesh.desktop"; do
+    if [[ -f "${DESKTOP_FILE}" ]] && grep -q '^Icon=network-workgroup$' "${DESKTOP_FILE}"; then
+      sed -i "s|^Icon=network-workgroup$|Icon=${ICON_FILE}|" "${DESKTOP_FILE}" || true
+    fi
+  done
+fi
+
 exec "${SCRIPT_DIR}/launch-linux-zerotrace.sh" "$@"

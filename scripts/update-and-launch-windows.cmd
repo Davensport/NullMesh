@@ -70,6 +70,11 @@ if "!NEED_BUILD!"=="1" (
   if errorlevel 1 goto :fail_build
 )
 
+if exist "%ROOT_DIR%\apps\desktop\assets\icon.ico" (
+  set "NM_ICON=%ROOT_DIR%\apps\desktop\assets\icon.ico"
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$lnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'NullMesh.lnk'; if (Test-Path $lnk) { $ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut($lnk); $want = $env:NM_ICON + ',0'; if ($s.IconLocation -ne $want) { $s.IconLocation = $want; $s.Save() } }" >nul 2>&1
+)
+
 echo [NullMesh] Launching in zero-trace RAM-only mode...
 call "%SCRIPT_DIR%launch-windows-zerotrace.cmd" %*
 if errorlevel 1 goto :fail_launch
