@@ -2,15 +2,24 @@ const WORKLET_SOURCE = `
 class NullMeshLoopbackProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    // 120ms stereo ring buffer @ 48kHz = 5760 frames per channel
-    this.capFrames = 5760;
+    // 500ms stereo ring buffer @ 48kHz = 24000 frames per channel
+    this.capFrames = 24000;
+    this.prebufferFrames = 2400; // 50ms pre-buffer
+    this.maxHold = 9600; // 200ms max hold before trim
+    this.trimTarget = 2880; // 60ms trim target
     this.left = new Float32Array(this.capFrames);
     this.right = new Float32Array(this.capFrames);
     this.readIdx = 0;
     this.writeIdx = 0;
     this.queuedFrames = 0;
-    // Wait for ~20ms (960 frames) pre-buffer before draining to smooth IPC jitter
     this.primed = false;
+    this.lastL = 0;
+    this.lastR = 0;
+    this.fadeInRemaining = 0;
+    this.fadeOutRemaining = 0;
+    this.underruns = 0;
+    this.overflowDrops = 0;
+    this.processCount = 0;
 
     this.port.onmessage = (event) => {
       const data = event.data;
@@ -19,12 +28,14 @@ class NullMeshLoopbackProcessor extends AudioWorkletProcessor {
       const frames = (interleaved.length / 2) | 0;
       if (frames <= 0) return;
 
-      // Drop oldest frames if buffer exceeds ~75ms so latency stays tight
-      const maxHold = 3600;
-      if (this.queuedFrames + frames > maxHold) {
-        const drop = this.queuedFrames + frames - maxHold;
-        this.readIdx = (this.readIdx + drop) % this.capFrames;
-        this.queuedFrames = Math.max(0, this.queuedFrames - drop);
+      // Drop oldest frames cleanly if buffer exceeds 200ms
+      if (this.queuedFrames + frames > this.maxHold) {
+        const drop = this.queuedFrames + frames - this.trimTarget;
+        const actualDrop = Math.min(this.queuedFrames, Math.max(0, drop));
+        this.readIdx = (this.readIdx + actualDrop) % this.capFrames;
+        this.queuedFrames -= actualDrop;
+        this.overflowDrops++;
+        this.fadeInRemaining = 32;
       }
 
       for (let i = 0; i < frames; i++) {
@@ -33,8 +44,9 @@ class NullMeshLoopbackProcessor extends AudioWorkletProcessor {
         this.writeIdx = (this.writeIdx + 1) % this.capFrames;
       }
       this.queuedFrames += frames;
-      if (!this.primed && this.queuedFrames >= 960) {
+      if (!this.primed && this.queuedFrames >= this.prebufferFrames) {
         this.primed = true;
+        this.fadeInRemaining = 32;
       }
     };
   }
@@ -46,18 +58,57 @@ class NullMeshLoopbackProcessor extends AudioWorkletProcessor {
     const outR = out[1] || out[0];
     const n = outL.length;
 
+    this.processCount++;
+    if (this.processCount % 750 === 0) {
+      this.port.postMessage({
+        type: 'stats',
+        underruns: this.underruns,
+        overflowDrops: this.overflowDrops,
+        queuedFrames: this.queuedFrames,
+      });
+    }
+
     if (!this.primed || this.queuedFrames < n) {
-      outL.fill(0);
-      if (outR !== outL) outR.fill(0);
-      if (this.queuedFrames === 0) {
+      if (this.primed) {
+        this.underruns++;
         this.primed = false;
+        this.fadeOutRemaining = 64;
+      }
+      for (let i = 0; i < n; i++) {
+        if (this.fadeOutRemaining > 0) {
+          const t = (this.fadeOutRemaining - 1) / 64;
+          const sL = this.lastL * t;
+          const sR = this.lastR * t;
+          outL[i] = sL;
+          if (outR !== outL) outR[i] = sR;
+          this.fadeOutRemaining--;
+          if (this.fadeOutRemaining === 0) {
+            this.lastL = 0;
+            this.lastR = 0;
+          }
+        } else {
+          outL[i] = 0;
+          if (outR !== outL) outR[i] = 0;
+          this.lastL = 0;
+          this.lastR = 0;
+        }
       }
       return true;
     }
 
     for (let i = 0; i < n; i++) {
-      outL[i] = this.left[this.readIdx];
-      if (outR !== outL) outR[i] = this.right[this.readIdx];
+      let sL = this.left[this.readIdx];
+      let sR = this.right[this.readIdx];
+      if (this.fadeInRemaining > 0) {
+        const gain = (33 - this.fadeInRemaining) / 32;
+        sL = this.lastL + (sL - this.lastL) * gain;
+        sR = this.lastR + (sR - this.lastR) * gain;
+        this.fadeInRemaining--;
+      }
+      outL[i] = sL;
+      if (outR !== outL) outR[i] = sR;
+      this.lastL = sL;
+      this.lastR = sR;
       this.readIdx = (this.readIdx + 1) % this.capFrames;
     }
     this.queuedFrames -= n;
@@ -84,9 +135,30 @@ export class NativeLoopbackAudioTrack {
   private destNode: MediaStreamAudioDestinationNode | null = null;
   private unsubscribePcm: (() => void) | null = null;
   private activeBackend: string | null = null;
+  private chunksReceived = 0;
+  private underruns = 0;
+  private overflowDrops = 0;
+  private queuedFrames = 0;
 
   getBackend(): string | null {
     return this.activeBackend;
+  }
+
+  getStats(): {
+    backend: string | null;
+    chunksReceived: number;
+    underruns: number;
+    overflowDrops: number;
+    queuedFrames: number;
+  } | null {
+    if (!this.activeBackend) return null;
+    return {
+      backend: this.activeBackend,
+      chunksReceived: this.chunksReceived,
+      underruns: this.underruns,
+      overflowDrops: this.overflowDrops,
+      queuedFrames: this.queuedFrames,
+    };
   }
 
   async start(): Promise<NativeLoopbackTrackResult> {
@@ -109,7 +181,7 @@ export class NativeLoopbackAudioTrack {
     try {
       const ctx = new AudioContext({
         sampleRate: 48000,
-        latencyHint: 'interactive',
+        latencyHint: 'playback',
       });
       this.ctx = ctx;
       if (ctx.state === 'suspended') {
@@ -127,15 +199,32 @@ export class NativeLoopbackAudioTrack {
         numberOfOutputs: 1,
         outputChannelCount: [2],
       });
+      node.port.onmessage = (ev: MessageEvent<{
+        type?: string;
+        underruns?: number;
+        overflowDrops?: number;
+        queuedFrames?: number;
+      }>) => {
+        if (ev.data?.type === 'stats') {
+          this.underruns = ev.data.underruns ?? 0;
+          this.overflowDrops = ev.data.overflowDrops ?? 0;
+          this.queuedFrames = ev.data.queuedFrames ?? 0;
+        }
+      };
       const dest = ctx.createMediaStreamDestination();
       node.connect(dest);
 
       this.workletNode = node;
       this.destNode = dest;
       this.activeBackend = startRes.backend;
+      this.chunksReceived = 0;
+      this.underruns = 0;
+      this.overflowDrops = 0;
+      this.queuedFrames = 0;
 
       this.unsubscribePcm = window.nullmeshAPI.onLoopbackPcm((pcm) => {
         if (!this.workletNode) return;
+        this.chunksReceived++;
         const copy = new ArrayBuffer(pcm.byteLength);
         new Uint8Array(copy).set(pcm);
         this.workletNode.port.postMessage(copy, [copy]);
@@ -183,6 +272,10 @@ export class NativeLoopbackAudioTrack {
       this.ctx = null;
     }
     this.activeBackend = null;
+    this.chunksReceived = 0;
+    this.underruns = 0;
+    this.overflowDrops = 0;
+    this.queuedFrames = 0;
     if (window.nullmeshAPI?.isElectron) {
       await window.nullmeshAPI.stopNativeAudioLoopback().catch(() => {});
     }

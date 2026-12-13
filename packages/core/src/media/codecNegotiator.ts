@@ -284,58 +284,36 @@ export function prioritizeVideoCodecInSdp(
   return lines.join(lineEnding);
 }
 
-/**
- * Tunes Opus SDP parameters (`a=fmtp:<pt>`) for up to 256 kbps stereo media or
- * clean low-latency voice mode, and strips `audio/red` (RFC 2198) so WebRTC
- * emits pure Opus frames compatible with SFrame frame-level E2EE.
- */
-export function optimizeOpusSdp(sdp: string, profileId: AudioProfileId): string {
-  const profile = AUDIO_PROFILES[profileId];
-  const lineEnding = sdp.includes('\r\n') ? '\r\n' : '\n';
-  const lines = sdp.split(/\r?\n/);
-
+function optimizeSingleAudioSection(
+  sectionLines: string[],
+  profile: { bitrateBps: number; stereo: boolean; fec: boolean; dtx: boolean; minPtimeMs: number }
+): string[] {
   let opusPt: string | null = null;
   const redPts = new Set<string>();
-  let inAudioSection = false;
-  let mAudioIndex = -1;
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (line.startsWith('m=')) {
-      inAudioSection = line.startsWith('m=audio ');
-      if (inAudioSection && mAudioIndex === -1) {
-        mAudioIndex = i;
-      }
-      continue;
-    }
-    if (!inAudioSection) continue;
-
+  for (const line of sectionLines) {
     const opusMatch = /^a=rtpmap:(\d+)\s+opus\/48000\/2/i.exec(line);
     if (opusMatch && !opusPt) {
       opusPt = opusMatch[1]!;
       continue;
     }
-
     const redMatch = /^a=rtpmap:(\d+)\s+red\/48000\/2/i.exec(line);
     if (redMatch) {
       redPts.add(redMatch[1]!);
     }
   }
 
-  if (!opusPt) return sdp;
+  if (!opusPt) return sectionLines;
 
-  // Strip RED payload types from m=audio and put Opus first
-  if (mAudioIndex !== -1) {
-    const mParts = lines[mAudioIndex]!.split(' ');
-    if (mParts.length > 3) {
-      const header = mParts.slice(0, 3);
-      const payloads = mParts.slice(3).filter((pt) => !redPts.has(pt));
-      const withoutOpus = payloads.filter((pt) => pt !== opusPt);
-      lines[mAudioIndex] = [...header, opusPt, ...withoutOpus].join(' ');
-    }
+  const lines = [...sectionLines];
+  const mParts = lines[0]!.split(' ');
+  if (mParts.length > 3) {
+    const header = mParts.slice(0, 3);
+    const payloads = mParts.slice(3).filter((pt) => !redPts.has(pt));
+    const withoutOpus = payloads.filter((pt) => pt !== opusPt);
+    lines[0] = [...header, opusPt, ...withoutOpus].join(' ');
   }
 
-  // Remove a=rtpmap / a=fmtp / a=rtcp-fb lines belonging to stripped RED payload types
   const filteredLines =
     redPts.size > 0
       ? lines.filter((line) => {
@@ -398,5 +376,51 @@ export function optimizeOpusSdp(sdp: string, profileId: AudioProfileId): string 
     filteredLines.splice(rtpmapIndex + 1, 0, newFmtpLine);
   }
 
-  return filteredLines.join(lineEnding);
+  return filteredLines;
+}
+
+/**
+ * Tunes Opus SDP parameters (`a=fmtp:<pt>`) for each `m=audio` section:
+ *  - First `m=audio` section (voice mic): uses `profileId`
+ *  - Additional `m=audio` sections (screen-share system audio): stereo 192 kbps
+ * Also strips `audio/red` (RFC 2198) in every audio section so WebRTC emits
+ * pure Opus frames compatible with SFrame frame-level E2EE.
+ */
+export function optimizeOpusSdp(sdp: string, profileId: AudioProfileId): string {
+  const voiceProfile = AUDIO_PROFILES[profileId];
+  const systemAudioProfile = {
+    bitrateBps: 192_000,
+    stereo: true,
+    fec: true,
+    dtx: false,
+    minPtimeMs: 10,
+  };
+  const lineEnding = sdp.includes('\r\n') ? '\r\n' : '\n';
+  const lines = sdp.split(/\r?\n/);
+
+  const sections: string[][] = [];
+  let current: string[] = [];
+  for (const line of lines) {
+    if (line.startsWith('m=')) {
+      sections.push(current);
+      current = [line];
+    } else {
+      current.push(line);
+    }
+  }
+  sections.push(current);
+
+  let audioSectionIdx = 0;
+  const outputLines: string[] = [];
+  for (const section of sections) {
+    if (section[0]?.startsWith('m=audio ')) {
+      const profile = audioSectionIdx === 0 ? voiceProfile : systemAudioProfile;
+      audioSectionIdx++;
+      outputLines.push(...optimizeSingleAudioSection(section, profile));
+    } else {
+      outputLines.push(...section);
+    }
+  }
+
+  return outputLines.join(lineEnding);
 }

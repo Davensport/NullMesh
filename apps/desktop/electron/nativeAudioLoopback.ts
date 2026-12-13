@@ -5,8 +5,8 @@ import type { WebContents } from 'electron';
 
 export const LOOPBACK_SAMPLE_RATE = 48000;
 export const LOOPBACK_CHANNELS = 2;
-export const LOOPBACK_CHUNK_FRAMES = 480; // 10ms @ 48 kHz
-export const LOOPBACK_CHUNK_BYTES = LOOPBACK_CHUNK_FRAMES * LOOPBACK_CHANNELS * 4; // 3840 bytes
+export const LOOPBACK_CHUNK_FRAMES = 960; // 20ms @ 48 kHz (matches Opus 20ms frame)
+export const LOOPBACK_CHUNK_BYTES = LOOPBACK_CHUNK_FRAMES * LOOPBACK_CHANNELS * 4; // 7680 bytes
 
 export interface LoopbackStartResult {
   active: boolean;
@@ -64,24 +64,68 @@ export class NativeAudioLoopbackManager {
   }
 
   private async startLinuxHelper(webContents: WebContents): Promise<LoopbackStartResult> {
-    // Prefer native PipeWire pw-cat; fall back to parec monitor if unavailable
-    const trySpawn = (cmd: string, args: string[], label: string) =>
+    const tryLinuxCandidate = (
+      cmd: string,
+      args: string[],
+      label: string,
+      acceptAliveWithoutBytes: boolean
+    ) =>
       new Promise<LoopbackStartResult>((resolve) => {
         let settled = false;
+        let stderrText = '';
         const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'] });
 
-        const onError = (err: Error) => {
+        const cleanupTimerAndReject = (errMsg: string) => {
           if (settled) return;
           settled = true;
-          resolve({ active: false, backend: label, error: err.message });
+          clearTimeout(timer);
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            // ignore
+          }
+          resolve({ active: false, backend: label, error: errMsg });
         };
 
-        child.once('error', onError);
-        child.once('spawn', () => {
+        const timer = setTimeout(() => {
           if (settled) return;
+          if (
+            acceptAliveWithoutBytes &&
+            child.exitCode === null &&
+            !/error|failed|invalid|unrecognized|unknown/i.test(stderrText)
+          ) {
+            settled = true;
+            this.proc = child;
+            this.activeBackend = label;
+            this.partialBuf = Buffer.alloc(0);
+            this.wireStdout(child, webContents);
+            child.once('exit', () => {
+              if (this.proc === child) {
+                this.proc = null;
+                this.partialBuf = Buffer.alloc(0);
+              }
+            });
+            resolve({ active: true, backend: label });
+            return;
+          }
+          cleanupTimerAndReject(stderrText.trim() || 'No PCM output received within 1800ms');
+        }, 1800);
+
+        child.stderr.on('data', (chunk: Buffer) => {
+          if (stderrText.length < 512) {
+            stderrText += chunk.toString('utf8').slice(0, 512 - stderrText.length);
+          }
+        });
+
+        const onFirstStdout = (firstChunk: Buffer) => {
+          if (settled || firstChunk.length === 0) return;
           settled = true;
+          clearTimeout(timer);
+          child.stdout.removeListener('data', onFirstStdout);
           this.proc = child;
           this.activeBackend = label;
+          this.partialBuf = Buffer.alloc(0);
+          this.pushPcmChunk(firstChunk, child, webContents);
           this.wireStdout(child, webContents);
           child.once('exit', () => {
             if (this.proc === child) {
@@ -90,10 +134,38 @@ export class NativeAudioLoopbackManager {
             }
           });
           resolve({ active: true, backend: label });
+        };
+
+        child.stdout.on('data', onFirstStdout);
+        child.once('error', (err) => cleanupTimerAndReject(err.message));
+        child.once('exit', (code) => {
+          if (!settled) {
+            cleanupTimerAndReject(
+              stderrText.trim() || `${cmd} exited early with code ${code ?? -1}`
+            );
+          }
         });
       });
 
-    const pwRes = await trySpawn(
+    // Candidate 1: PulseAudio monitor via pipewire-pulse (streams immediately even when idle)
+    const parecRes = await tryLinuxCandidate(
+      'parec',
+      [
+        '--raw',
+        '--rate=48000',
+        '--channels=2',
+        '--format=float32le',
+        '--latency-msec=20',
+        '-d',
+        '@DEFAULT_MONITOR@',
+      ],
+      'pulse-parec',
+      false
+    );
+    if (parecRes.active) return parecRes;
+
+    // Candidate 2: Native PipeWire pw-cat capturing default sink monitor
+    const pwRes = await tryLinuxCandidate(
       'pw-cat',
       [
         '--record',
@@ -104,26 +176,22 @@ export class NativeAudioLoopbackManager {
         String(LOOPBACK_CHANNELS),
         '--format',
         'f32',
-        '--target',
-        '@DEFAULT_AUDIO_SINK@',
+        '--latency',
+        '20ms',
+        '-P',
+        '{ stream.capture.sink = true }',
         '-',
       ],
-      'pipewire-pw-cat'
+      'pipewire-pw-cat',
+      true
     );
     if (pwRes.active) return pwRes;
 
-    return trySpawn(
-      'parec',
-      [
-        '--raw',
-        `--rate=${LOOPBACK_SAMPLE_RATE}`,
-        `--channels=${LOOPBACK_CHANNELS}`,
-        '--format=float32le',
-        '-d',
-        '@DEFAULT_MONITOR@',
-      ],
-      'pulse-parec'
-    );
+    return {
+      active: false,
+      backend: 'linux-loopback',
+      error: `parec: ${parecRes.error ?? 'failed'}; pw-cat: ${pwRes.error ?? 'failed'}`,
+    };
   }
 
   private attachChild(
@@ -199,29 +267,37 @@ export class NativeAudioLoopbackManager {
     });
   }
 
+  private pushPcmChunk(
+    chunk: Buffer,
+    child: ChildProcessWithoutNullStreams,
+    webContents: WebContents
+  ): void {
+    if (webContents.isDestroyed() || this.proc !== child) return;
+
+    const combined =
+      this.partialBuf.length > 0 ? Buffer.concat([this.partialBuf, chunk]) : chunk;
+
+    let offset = 0;
+    while (offset + LOOPBACK_CHUNK_BYTES <= combined.length) {
+      const frame = new Uint8Array(
+        combined.buffer,
+        combined.byteOffset + offset,
+        LOOPBACK_CHUNK_BYTES
+      );
+      // Copy out exact 7680B slice so IPC transfer never shares pooled Buffer slab
+      const owned = new Uint8Array(LOOPBACK_CHUNK_BYTES);
+      owned.set(frame);
+      webContents.send('nullmesh:loopback-pcm', owned);
+      offset += LOOPBACK_CHUNK_BYTES;
+    }
+
+    this.partialBuf =
+      offset < combined.length ? Buffer.from(combined.subarray(offset)) : Buffer.alloc(0);
+  }
+
   private wireStdout(child: ChildProcessWithoutNullStreams, webContents: WebContents): void {
     child.stdout.on('data', (chunk: Buffer) => {
-      if (webContents.isDestroyed() || this.proc !== child) return;
-
-      const combined =
-        this.partialBuf.length > 0 ? Buffer.concat([this.partialBuf, chunk]) : chunk;
-
-      let offset = 0;
-      while (offset + LOOPBACK_CHUNK_BYTES <= combined.length) {
-        const frame = new Uint8Array(
-          combined.buffer,
-          combined.byteOffset + offset,
-          LOOPBACK_CHUNK_BYTES
-        );
-        // Copy out exact 3840B slice so IPC transfer never shares pooled Buffer slab
-        const owned = new Uint8Array(LOOPBACK_CHUNK_BYTES);
-        owned.set(frame);
-        webContents.send('nullmesh:loopback-pcm', owned);
-        offset += LOOPBACK_CHUNK_BYTES;
-      }
-
-      this.partialBuf =
-        offset < combined.length ? Buffer.from(combined.subarray(offset)) : Buffer.alloc(0);
+      this.pushPcmChunk(chunk, child, webContents);
     });
   }
 

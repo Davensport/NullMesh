@@ -183,6 +183,39 @@ describe('RoomController, ScreenShareSlotGuard, Codec & Bandwidth Controller', (
     expect(complianceStub.captureBlockingEnabled).toBe(false);
   });
 
+  it('optimizes each m=audio section independently (mono voice mic + stereo 192k screen audio)', () => {
+    const multiAudioSdp = [
+      'v=0',
+      'o=- 1 1 IN IP4 127.0.0.1',
+      's=-',
+      'm=audio 9 UDP/TLS/RTP/SAVPF 63 111 0',
+      'a=rtpmap:63 red/48000/2',
+      'a=fmtp:63 111/111',
+      'a=rtpmap:111 opus/48000/2',
+      'a=fmtp:111 minptime=10;useinbandfec=1',
+      'm=video 9 UDP/TLS/RTP/SAVPF 45 96',
+      'a=rtpmap:45 AV1/90000',
+      'a=rtpmap:96 VP8/90000',
+      'm=audio 9 UDP/TLS/RTP/SAVPF 63 111 0',
+      'a=rtpmap:63 red/48000/2',
+      'a=fmtp:63 111/111',
+      'a=rtpmap:111 opus/48000/2',
+      'a=fmtp:111 minptime=10;useinbandfec=1',
+    ].join('\r\n');
+
+    const tuned = optimizeOpusSdp(multiAudioSdp, 'voice-clean');
+    expect(tuned).not.toContain('red/48000/2');
+    const audioSections = tuned.split('m=audio ').slice(1);
+    expect(audioSections).toHaveLength(2);
+    expect(audioSections[0]).toContain('9 UDP/TLS/RTP/SAVPF 111 0');
+    expect(audioSections[0]).toContain('maxaveragebitrate=96000');
+    expect(audioSections[0]).toContain('stereo=0');
+    expect(audioSections[1]).toContain('9 UDP/TLS/RTP/SAVPF 111 0');
+    expect(audioSections[1]).toContain('maxaveragebitrate=192000');
+    expect(audioSections[1]).toContain('stereo=1');
+    expect(audioSections[1]).toContain('sprop-stereo=1');
+  });
+
   it('syncEpoch advances monotonically and ignores lower or invalid epochs', () => {
     const room = new RoomController('local-peer', MAX_ROOM_PEERS);
     expect(room.currentEpoch).toBe(1);

@@ -570,6 +570,24 @@ textarea {
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   font-size: 12px;
+  transition: opacity 0.2s ease;
+}
+
+.stream-tile:fullscreen {
+  width: 100vw;
+  height: 100vh;
+  border: none;
+  border-radius: 0;
+  background: #000;
+}
+
+.stream-tile:fullscreen.controls-hidden {
+  cursor: none;
+}
+
+.stream-tile:fullscreen.controls-hidden .stream-overlay-bar {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .camera-strip {

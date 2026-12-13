@@ -1582,6 +1582,10 @@ export class NullMeshClient {
       });
 
       if (audioFallbackReason) {
+        this.diagLog.log('audio', 'Screen share started without system audio', {
+          audioBackend,
+          audioFallbackReason,
+        });
         this.chatStore.push({
           id: randomId('sys'),
           senderId: 'system',
@@ -1590,6 +1594,10 @@ export class NullMeshClient {
           system: true,
         });
       } else if (audioBackend) {
+        this.diagLog.log('audio', 'Screen share system audio active', {
+          audioBackend,
+          audioFallbackReason: null,
+        });
         this.chatStore.push({
           id: randomId('sys'),
           senderId: 'system',
@@ -2110,7 +2118,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.9',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.10',
       connected: this.connected,
       localPeerId: this.localPeerId,
       displayName: this.displayName,
@@ -2134,6 +2142,7 @@ export class NullMeshClient {
       })),
       sframe: { ...this.sframeStats },
       audio: this.audio.getDiagnostics(),
+      loopback: this.capture.getLoopbackStats(),
     });
   }
 

@@ -4,7 +4,9 @@ import {
   Lock,
   MessageSquare,
   Monitor,
+  Maximize,
   Maximize2,
+  Minimize,
   Eye,
   EyeOff,
 } from 'lucide-react';
@@ -15,9 +17,15 @@ interface VideoTileProps {
   stream: MediaStream;
   muted?: boolean;
   className?: string;
+  onDoubleClick?: () => void;
 }
 
-const VideoSurface: React.FC<VideoTileProps> = ({ stream, muted = false, className }) => {
+const VideoSurface: React.FC<VideoTileProps> = ({
+  stream,
+  muted = false,
+  className,
+  onDoubleClick,
+}) => {
   const ref = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
@@ -55,7 +63,187 @@ const VideoSurface: React.FC<VideoTileProps> = ({ stream, muted = false, classNa
     };
   }, [stream]);
 
-  return <video ref={ref} autoPlay playsInline muted={muted} className={className} />;
+  return (
+    <video
+      ref={ref}
+      autoPlay
+      playsInline
+      muted={muted}
+      className={className}
+      onDoubleClick={onDoubleClick}
+    />
+  );
+};
+
+interface StageStreamEntry {
+  id: string;
+  peerId: string;
+  isLocal: boolean;
+  title: string;
+  stream: MediaStream;
+}
+
+interface StreamTileProps {
+  entry: StageStreamEntry;
+  peerSnap?: MeshUiState['bandwidthSummary']['peers'][number];
+  selectedPreset: VideoPresetId | 'auto';
+  isSpotlight: boolean;
+  onToggleSpotlight: (id: string) => void;
+  onRequestViewerQuality: (peerId: string, preset: VideoPresetId | 'auto') => void;
+}
+
+const StreamTile: React.FC<StreamTileProps> = ({
+  entry,
+  peerSnap,
+  selectedPreset,
+  isSpotlight,
+  onToggleSpotlight,
+  onRequestViewerQuality,
+}) => {
+  const tileRef = useRef<HTMLDivElement | null>(null);
+  const hideTimerRef = useRef<number | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [controlsHidden, setControlsHidden] = useState(false);
+
+  const scheduleHideControls = () => {
+    if (hideTimerRef.current !== null) {
+      window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
+    }
+    if (document.fullscreenElement === tileRef.current) {
+      hideTimerRef.current = window.setTimeout(() => {
+        setControlsHidden(true);
+      }, 2500);
+    }
+  };
+
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      const active = document.fullscreenElement === tileRef.current;
+      setIsFullscreen(active);
+      setControlsHidden(false);
+      if (hideTimerRef.current !== null) {
+        window.clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = null;
+      }
+      if (active) {
+        hideTimerRef.current = window.setTimeout(() => {
+          setControlsHidden(true);
+        }, 2500);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      if (hideTimerRef.current !== null) {
+        window.clearTimeout(hideTimerRef.current);
+      }
+    };
+  }, []);
+
+  const revealControls = () => {
+    setControlsHidden(false);
+    scheduleHideControls();
+  };
+
+  const toggleFullscreen = () => {
+    if (document.fullscreenElement === tileRef.current) {
+      void document.exitFullscreen().catch(() => {});
+    } else {
+      void tileRef.current?.requestFullscreen().catch(() => {});
+    }
+  };
+
+  const localSettings = entry.isLocal
+    ? entry.stream.getVideoTracks()[0]?.getSettings()
+    : undefined;
+  const displayWidth = peerSnap?.actualWidth ?? localSettings?.width;
+  const displayHeight = peerSnap?.actualHeight ?? localSettings?.height;
+  const displayFps = peerSnap?.actualFps ?? localSettings?.frameRate;
+  const hasAudio = entry.stream.getAudioTracks().length > 0;
+
+  return (
+    <div
+      ref={tileRef}
+      className={`stream-tile${isFullscreen && controlsHidden ? ' controls-hidden' : ''}`}
+      onMouseMove={isFullscreen ? revealControls : undefined}
+      onMouseLeave={() => {
+        if (hideTimerRef.current !== null) {
+          window.clearTimeout(hideTimerRef.current);
+          hideTimerRef.current = null;
+        }
+      }}
+    >
+      <VideoSurface
+        stream={entry.stream}
+        muted
+        className="stream-video"
+        onDoubleClick={toggleFullscreen}
+      />
+      <div className="stream-overlay-bar">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <strong>{entry.title}</strong>
+          {displayWidth && displayHeight && (
+            <span className="pill">
+              {displayWidth}x{displayHeight}
+              {displayFps ? `@${Math.round(displayFps)}fps` : ''}
+            </span>
+          )}
+          {hasAudio && <span className="pill pill-green">System Audio</span>}
+          {peerSnap?.codecName && (
+            <span className="pill pill-cyan">
+              {peerSnap.codecName}
+              {peerSnap.isHardwareEncoder ? ' HW' : ''}
+            </span>
+          )}
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          {!entry.isLocal && (
+            <select
+              className="select-input"
+              style={{ padding: '4px 8px', fontSize: 11, width: 'auto' }}
+              value={selectedPreset}
+              title="Step down only your receive quality without affecting other peers"
+              onChange={(e) =>
+                onRequestViewerQuality(
+                  entry.peerId,
+                  e.target.value as VideoPresetId | 'auto'
+                )
+              }
+            >
+              <option value="auto">Quality: Source / Auto</option>
+              <option value="1440p60-high">1440p60 (16M)</option>
+              <option value="1080p60-balanced">1080p60 (6M)</option>
+              <option value="1080p30">1080p30 (3.5M)</option>
+              <option value="720p60">720p60 (3.5M)</option>
+              <option value="720p30">720p30 (1.8M)</option>
+              <option value="480p30">480p30 (900k)</option>
+            </select>
+          )}
+          <button
+            type="button"
+            className="btn btn-secondary"
+            style={{ padding: '4px 8px', fontSize: 11 }}
+            onClick={() => onToggleSpotlight(entry.id)}
+          >
+            <Maximize2 size={12} />
+            {isSpotlight ? 'Grid' : 'Focus'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            style={{ padding: '4px 8px', fontSize: 11 }}
+            title="Toggle fullscreen (or double-click video)"
+            onClick={toggleFullscreen}
+          >
+            {isFullscreen ? <Minimize size={12} /> : <Maximize size={12} />}
+            {isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
 };
 
 interface StageViewProps {
@@ -76,14 +264,6 @@ export const StageView: React.FC<StageViewProps> = ({
   const [showHud, setShowHud] = useState(true);
   const [showSelfPreview, setShowSelfPreview] = useState(true);
   const [spotlightId, setSpotlightId] = useState<string | null>(null);
-
-  interface StageStreamEntry {
-    id: string;
-    peerId: string;
-    isLocal: boolean;
-    title: string;
-    stream: MediaStream;
-  }
 
   const stageStreams: StageStreamEntry[] = [];
   if (state.localScreenStream && showSelfPreview) {
@@ -193,76 +373,17 @@ export const StageView: React.FC<StageViewProps> = ({
 
         {visibleStreams.length > 0 ? (
           <div className={`screen-grid count-${Math.min(6, visibleStreams.length)}`}>
-            {visibleStreams.map((entry) => {
-              const peerSnap = bw.peers.find((p) => p.peerId === entry.peerId);
-              const localSettings = entry.isLocal
-                ? entry.stream.getVideoTracks()[0]?.getSettings()
-                : undefined;
-              const displayWidth = peerSnap?.actualWidth ?? localSettings?.width;
-              const displayHeight = peerSnap?.actualHeight ?? localSettings?.height;
-              const displayFps = peerSnap?.actualFps ?? localSettings?.frameRate;
-              const hasAudio = entry.stream.getAudioTracks().length > 0;
-              const selectedPreset = state.viewerQualitySelections[entry.peerId] ?? 'auto';
-              return (
-                <div key={entry.id} className="stream-tile">
-                  <VideoSurface stream={entry.stream} muted className="stream-video" />
-                  <div className="stream-overlay-bar">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <strong>{entry.title}</strong>
-                      {displayWidth && displayHeight && (
-                        <span className="pill">
-                          {displayWidth}x{displayHeight}
-                          {displayFps ? `@${Math.round(displayFps)}fps` : ''}
-                        </span>
-                      )}
-                      {hasAudio && <span className="pill pill-green">System Audio</span>}
-                      {peerSnap?.codecName && (
-                        <span className="pill pill-cyan">
-                          {peerSnap.codecName}
-                          {peerSnap.isHardwareEncoder ? ' HW' : ''}
-                        </span>
-                      )}
-                    </div>
-
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      {!entry.isLocal && (
-                        <select
-                          className="select-input"
-                          style={{ padding: '4px 8px', fontSize: 11, width: 'auto' }}
-                          value={selectedPreset}
-                          title="Step down only your receive quality without affecting other peers"
-                          onChange={(e) =>
-                            onRequestViewerQuality(
-                              entry.peerId,
-                              e.target.value as VideoPresetId | 'auto'
-                            )
-                          }
-                        >
-                          <option value="auto">Quality: Source / Auto</option>
-                          <option value="1440p60-high">1440p60 (16M)</option>
-                          <option value="1080p60-balanced">1080p60 (6M)</option>
-                          <option value="1080p30">1080p30 (3.5M)</option>
-                          <option value="720p60">720p60 (3.5M)</option>
-                          <option value="720p30">720p30 (1.8M)</option>
-                          <option value="480p30">480p30 (900k)</option>
-                        </select>
-                      )}
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        style={{ padding: '4px 8px', fontSize: 11 }}
-                        onClick={() =>
-                          setSpotlightId((prev) => (prev === entry.id ? null : entry.id))
-                        }
-                      >
-                        <Maximize2 size={12} />
-                        {spotlightId === entry.id ? 'Grid' : 'Focus'}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
+            {visibleStreams.map((entry) => (
+              <StreamTile
+                key={entry.id}
+                entry={entry}
+                peerSnap={bw.peers.find((p) => p.peerId === entry.peerId)}
+                selectedPreset={state.viewerQualitySelections[entry.peerId] ?? 'auto'}
+                isSpotlight={spotlightId === entry.id}
+                onToggleSpotlight={(id) => setSpotlightId((prev) => (prev === id ? null : id))}
+                onRequestViewerQuality={onRequestViewerQuality}
+              />
+            ))}
           </div>
         ) : (
           <div className="stage-empty">

@@ -36,6 +36,16 @@ export class MediaCaptureManager {
     return this.cameraStream;
   }
 
+  getLoopbackStats(): {
+    backend: string | null;
+    chunksReceived: number;
+    underruns: number;
+    overflowDrops: number;
+    queuedFrames: number;
+  } | null {
+    return this.nativeLoopback.getStats();
+  }
+
   async startScreenShare(options: CaptureOptions): Promise<ScreenShareCaptureResult> {
     await this.stopScreenShare();
     const preset = VIDEO_PRESETS[options.presetId];

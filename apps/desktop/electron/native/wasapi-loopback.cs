@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -29,6 +30,12 @@ namespace NullMesh.WasapiLoopback
         private static readonly Guid KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = new Guid("00000003-0000-0010-8000-00aa00389b71");
 
         private static volatile bool _running = true;
+
+        [DllImport("winmm.dll", ExactSpelling = true)]
+        private static extern uint timeBeginPeriod(uint uPeriod);
+
+        [DllImport("winmm.dll", ExactSpelling = true)]
+        private static extern uint timeEndPeriod(uint uPeriod);
 
         [MTAThread]
         public static int Main(string[] args)
@@ -137,6 +144,7 @@ namespace NullMesh.WasapiLoopback
             Console.Error.WriteLine("READY:" + activeTier);
             Console.Error.Flush();
 
+            timeBeginPeriod(1);
             try
             {
                 Stream stdout = Console.OpenStandardOutput();
@@ -144,6 +152,7 @@ namespace NullMesh.WasapiLoopback
             }
             finally
             {
+                timeEndPeriod(1);
                 try { audioClient.Stop(); } catch { }
                 Marshal.ReleaseComObject(captureClient);
                 Marshal.ReleaseComObject(audioClient);
@@ -217,7 +226,7 @@ namespace NullMesh.WasapiLoopback
                 uint flags = AUDCLNT_STREAMFLAGS_LOOPBACK |
                              AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                              AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-                int initHr = client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000, 0, wfxPtr, IntPtr.Zero);
+                int initHr = client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1000000, 0, wfxPtr, IntPtr.Zero);
                 if (initHr < 0)
                 {
                     error = "ProcessLoopback Initialize hr=0x" + initHr.ToString("X8");
@@ -266,7 +275,7 @@ namespace NullMesh.WasapiLoopback
                     uint flags = AUDCLNT_STREAMFLAGS_LOOPBACK |
                                  AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                                  AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-                    hr = client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000, 0, wfxPtr, IntPtr.Zero);
+                    hr = client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1000000, 0, wfxPtr, IntPtr.Zero);
                     if (hr < 0)
                     {
                         Marshal.ReleaseComObject(client);
@@ -285,7 +294,7 @@ namespace NullMesh.WasapiLoopback
                     }
                     coTaskAllocated = true;
                     fmt = ParseWaveFormat(wfxPtr);
-                    hr = client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 200000, 0, wfxPtr, IntPtr.Zero);
+                    hr = client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 1000000, 0, wfxPtr, IntPtr.Zero);
                     if (hr < 0)
                     {
                         Marshal.ReleaseComObject(client);
@@ -319,7 +328,9 @@ namespace NullMesh.WasapiLoopback
             double resamplePos = 0.0;
             double resampleStep = (double)fmt.SampleRate / (double)TARGET_SAMPLE_RATE;
 
-            long lastEmitTicks = Environment.TickCount;
+            double ticksPerMs = Stopwatch.Frequency / 1000.0;
+            long lastRealPacketTicks = Stopwatch.GetTimestamp();
+            long lastEmitTicks = lastRealPacketTicks;
 
             while (_running)
             {
@@ -329,16 +340,17 @@ namespace NullMesh.WasapiLoopback
 
                 if (packetLength == 0)
                 {
-                    // Keep steady 10ms clock with silence during idle periods
-                    long nowTicks = Environment.TickCount;
-                    if (nowTicks - lastEmitTicks >= 15)
+                    // Only inject keepalive silence after 100ms of true desktop silence
+                    long nowTicks = Stopwatch.GetTimestamp();
+                    if ((nowTicks - lastRealPacketTicks) / ticksPerMs >= 100.0 &&
+                        (nowTicks - lastEmitTicks) / ticksPerMs >= 10.0)
                     {
                         Array.Clear(outChunk, 0, outChunk.Length);
                         stdout.Write(outChunk, 0, outChunk.Length);
                         stdout.Flush();
-                        lastEmitTicks = nowTicks;
+                        lastEmitTicks = Stopwatch.GetTimestamp();
                     }
-                    Thread.Sleep(4);
+                    Thread.Sleep(2);
                     continue;
                 }
 
@@ -355,6 +367,11 @@ namespace NullMesh.WasapiLoopback
                     {
                         _running = false;
                         break;
+                    }
+
+                    if (numFrames > 0)
+                    {
+                        lastRealPacketTicks = Stopwatch.GetTimestamp();
                     }
 
                     try
@@ -389,7 +406,7 @@ namespace NullMesh.WasapiLoopback
                                     stdout.Write(outChunk, 0, CHUNK_BYTES);
                                     stdout.Flush();
                                     stereoAccumFrames = 0;
-                                    lastEmitTicks = Environment.TickCount;
+                                    lastEmitTicks = Stopwatch.GetTimestamp();
                                 }
                             }
                         }
@@ -422,7 +439,7 @@ namespace NullMesh.WasapiLoopback
                                     stdout.Write(outChunk, 0, CHUNK_BYTES);
                                     stdout.Flush();
                                     stereoAccumFrames = 0;
-                                    lastEmitTicks = Environment.TickCount;
+                                    lastEmitTicks = Stopwatch.GetTimestamp();
                                 }
                                 resamplePos += resampleStep;
                             }
