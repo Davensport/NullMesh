@@ -212,10 +212,101 @@ function splitAv1LeadingPrefix(buf: Uint8Array): {
   return { unencSeq, remainderStart: offset };
 }
 
+interface AnnexBNalSpan {
+  startCodeOffset: number;
+  startCodeLen: number;
+  nalStart: number;
+  nalEnd: number;
+}
+
+function splitAnnexBNalUnits(buf: Uint8Array): AnnexBNalSpan[] {
+  const starts: Array<{ offset: number; scLen: number }> = [];
+  let i = 0;
+  while (i <= buf.byteLength - 3) {
+    if (buf[i] === 0 && buf[i + 1] === 0) {
+      if (buf[i + 2] === 1) {
+        starts.push({ offset: i, scLen: 3 });
+        i += 3;
+        continue;
+      }
+      if (buf[i + 2] === 0 && i + 3 < buf.byteLength && buf[i + 3] === 1) {
+        starts.push({ offset: i, scLen: 4 });
+        i += 4;
+        continue;
+      }
+    }
+    i++;
+  }
+
+  const nals: AnnexBNalSpan[] = [];
+  for (let idx = 0; idx < starts.length; idx++) {
+    const cur = starts[idx]!;
+    const next = starts[idx + 1];
+    const nalStart = cur.offset + cur.scLen;
+    const nalEnd = next ? next.offset : buf.byteLength;
+    if (nalStart < nalEnd) {
+      nals.push({
+        startCodeOffset: cur.offset,
+        startCodeLen: cur.scLen,
+        nalStart,
+        nalEnd,
+      });
+    }
+  }
+  return nals;
+}
+
+function parseH264LeadingPrefix(buf: Uint8Array): {
+  nals: AnnexBNalSpan[];
+  paramSetBytes: Uint8Array;
+  vclNalStart: number;
+} {
+  const nals = splitAnnexBNalUnits(buf);
+  const paramSetChunks: Uint8Array[] = [];
+  let paramTotalLen = 0;
+  let vclNalStart = -1;
+
+  for (const nal of nals) {
+    const nalByte = buf[nal.nalStart]!;
+    const nalType = nalByte & 0x1f;
+    if (nalType >= 1 && nalType <= 5) {
+      vclNalStart = nal.nalStart;
+      break;
+    }
+    if ((nalByte & 0x80) === 0 && (nalType === 7 || nalType === 8)) {
+      const payload = buf.subarray(nal.nalStart, nal.nalEnd);
+      const normalized = new Uint8Array(4 + payload.byteLength);
+      normalized[0] = 0x00;
+      normalized[1] = 0x00;
+      normalized[2] = 0x00;
+      normalized[3] = 0x01;
+      normalized.set(payload, 4);
+      paramSetChunks.push(normalized);
+      paramTotalLen += normalized.byteLength;
+    }
+  }
+
+  let paramSetBytes: Uint8Array;
+  if (paramTotalLen === 0) {
+    paramSetBytes = new Uint8Array(0);
+  } else if (paramSetChunks.length === 1) {
+    paramSetBytes = paramSetChunks[0]!;
+  } else {
+    paramSetBytes = new Uint8Array(paramTotalLen);
+    let pos = 0;
+    for (const chunk of paramSetChunks) {
+      paramSetBytes.set(chunk, pos);
+      pos += chunk.byteLength;
+    }
+  }
+
+  return { nals, paramSetBytes, vclNalStart };
+}
+
 /**
  * Encrypts an encoded video frame while preserving the minimal framing headers
  * required by WebRTC RTP packetizers (AV1 OBU framing, H.264/HEVC Annex-B NAL
- * start-code safety, or raw SFrame for VP9/VP8).
+ * start-code + SPS/PPS parameter set preservation, or raw SFrame for VP9/VP8).
  */
 export async function encryptVideoFrame(
   engine: SFrameCryptoEngine,
@@ -223,13 +314,26 @@ export async function encryptVideoFrame(
   senderId: string
 ): Promise<Uint8Array> {
   if (isAnnexBBitstream(raw)) {
-    const startCodeLen = raw[2] === 1 ? 3 : 4;
-    const hdrLen = Math.min(raw.byteLength, startCodeLen + 1);
-    const encrypted = await engine.encryptFrame(raw, senderId, hdrLen);
-    const escapedTail = addEmulationPrevention(encrypted.subarray(hdrLen));
-    const wire = new Uint8Array(hdrLen + escapedTail.byteLength);
-    wire.set(encrypted.subarray(0, hdrLen), 0);
-    wire.set(escapedTail, hdrLen);
+    const { nals, paramSetBytes, vclNalStart } = parseH264LeadingPrefix(raw);
+    const bodyStart =
+      vclNalStart !== -1 ? vclNalStart : nals[0]?.nalStart ?? (raw[2] === 1 ? 3 : 4);
+    const bodySlice = raw.subarray(bodyStart);
+    const normalizedVcl = new Uint8Array(4 + bodySlice.byteLength);
+    normalizedVcl[0] = 0x00;
+    normalizedVcl[1] = 0x00;
+    normalizedVcl[2] = 0x00;
+    normalizedVcl[3] = 0x01;
+    normalizedVcl.set(bodySlice, 4);
+
+    const encrypted = await engine.encryptFrame(normalizedVcl, senderId, 5);
+    const escapedTail = addEmulationPrevention(encrypted.subarray(5));
+    const prefixLen = vclNalStart !== -1 ? paramSetBytes.byteLength : 0;
+    const wire = new Uint8Array(prefixLen + 5 + escapedTail.byteLength);
+    if (prefixLen > 0) {
+      wire.set(paramSetBytes, 0);
+    }
+    wire.set(encrypted.subarray(0, 5), prefixLen);
+    wire.set(escapedTail, prefixLen + 5);
     return wire;
   }
 
@@ -278,14 +382,29 @@ export async function decryptVideoFrame(
 
   // H.264 / HEVC Annex-B wrapped SFrame
   if (isAnnexBBitstream(wire)) {
-    const startCodeLen = wire[2] === 1 ? 3 : 4;
-    const hdrLen = Math.min(wire.byteLength, startCodeLen + 1);
-    const unescapedTail = removeEmulationPrevention(wire.subarray(hdrLen));
-    const sframeBuf = new Uint8Array(hdrLen + unescapedTail.byteLength);
-    sframeBuf.set(wire.subarray(0, hdrLen), 0);
-    sframeBuf.set(unescapedTail, hdrLen);
-    const { frame } = await engine.decryptFrame(sframeBuf, senderId, hdrLen, replayScope);
-    return frame;
+    const { nals, paramSetBytes, vclNalStart } = parseH264LeadingPrefix(wire);
+    const bodyStart =
+      vclNalStart !== -1 ? vclNalStart : nals[0]?.nalStart ?? (wire[2] === 1 ? 3 : 4);
+    const bodyByte = wire[bodyStart];
+    if (bodyByte === undefined) {
+      throw new Error('Truncated Annex-B SFrame NAL');
+    }
+    const unescapedTail = removeEmulationPrevention(wire.subarray(bodyStart + 1));
+    const sframeBuf = new Uint8Array(5 + unescapedTail.byteLength);
+    sframeBuf[0] = 0x00;
+    sframeBuf[1] = 0x00;
+    sframeBuf[2] = 0x00;
+    sframeBuf[3] = 0x01;
+    sframeBuf[4] = bodyByte;
+    sframeBuf.set(unescapedTail, 5);
+    const { frame: decVcl } = await engine.decryptFrame(sframeBuf, senderId, 5, replayScope);
+    if (vclNalStart === -1 || paramSetBytes.byteLength === 0) {
+      return decVcl;
+    }
+    const out = new Uint8Array(paramSetBytes.byteLength + decVcl.byteLength);
+    out.set(paramSetBytes, 0);
+    out.set(decVcl, paramSetBytes.byteLength);
+    return out;
   }
 
   // AV1 OBU-wrapped SFrame

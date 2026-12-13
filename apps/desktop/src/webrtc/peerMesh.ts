@@ -2742,7 +2742,7 @@ export class NullMeshClient {
         direction: 'sendonly',
         streams: [camStream],
       }).sender;
-      this.applyCodecPreferences(ctx.cameraSender);
+      this.applyCodecPreferences(ctx.cameraSender, ctx.pc);
       this.attachSFrameTransform(ctx.cameraSender, 'encrypt', 'video', ctx.peerId);
     }
 
@@ -2753,7 +2753,7 @@ export class NullMeshClient {
         direction: 'sendonly',
         streams: [entry.stream],
       }).sender;
-      this.applyCodecPreferences(videoSender);
+      this.applyCodecPreferences(videoSender, ctx.pc);
       this.attachSFrameTransform(videoSender, 'encrypt', 'video', ctx.peerId);
 
       let audioSender: RTCRtpSender | null = null;
@@ -3627,16 +3627,21 @@ export class NullMeshClient {
     }
   }
 
-  private applyCodecPreferences(sender: RTCRtpSender): void {
+  private applyCodecPreferences(
+    sender: RTCRtpSender,
+    pcOverride?: RTCPeerConnection
+  ): void {
     try {
       const caps = RTCRtpSender.getCapabilities?.('video');
       if (!caps || !caps.codecs) return;
       const ordered = orderVideoCodecs(caps.codecs, this.preferredCodec);
-      const pc = Array.from(this.peerCtx.values()).find(
-        (c) =>
-          c.cameraSender === sender ||
-          Array.from(c.screenSenders.values()).some((s) => s.videoSender === sender)
-      )?.pc;
+      const pc =
+        pcOverride ??
+        Array.from(this.peerCtx.values()).find(
+          (c) =>
+            c.cameraSender === sender ||
+            Array.from(c.screenSenders.values()).some((s) => s.videoSender === sender)
+        )?.pc;
       const transceiver = pc?.getTransceivers().find((t) => t.sender === sender);
       if (transceiver && typeof transceiver.setCodecPreferences === 'function') {
         transceiver.setCodecPreferences(ordered);
@@ -4396,7 +4401,7 @@ export class NullMeshClient {
               direction: 'sendonly',
               streams: [stream],
             }).sender;
-            this.applyCodecPreferences(videoSender);
+            this.applyCodecPreferences(videoSender, ctx.pc);
             this.attachSFrameTransform(videoSender, 'encrypt', 'video', ctx.peerId);
           }
         }
@@ -4543,7 +4548,7 @@ export class NullMeshClient {
       if (track) {
         for (const ctx of this.peerCtx.values()) {
           ctx.cameraSender = ctx.pc.addTransceiver(track, { direction: 'sendonly', streams: [stream] }).sender;
-          this.applyCodecPreferences(ctx.cameraSender);
+          this.applyCodecPreferences(ctx.cameraSender, ctx.pc);
           this.attachSFrameTransform(ctx.cameraSender, 'encrypt', 'video', ctx.peerId);
         }
       }
@@ -4610,7 +4615,8 @@ export class NullMeshClient {
           watchedSet !== undefined &&
           watchedUpdatedAt > this.localScreenStartedAtMs + 2500 &&
           !watchedSet.has(senderState.streamId) &&
-          !watchedSet.has(this.localPeerId)
+          !watchedSet.has(this.localPeerId) &&
+          !watchedSet.has(`${this.localPeerId}:${senderState.mediaStreamId}`)
         );
         const capturedStreams = this.capture.getScreenStreams();
         const streamEntry = capturedStreams.find((s) => s.streamId === senderState.streamId);
@@ -5190,10 +5196,10 @@ export class NullMeshClient {
     if (codecChanged) {
       for (const ctx of this.peerCtx.values()) {
         for (const s of ctx.screenSenders.values()) {
-          this.applyCodecPreferences(s.videoSender);
+          this.applyCodecPreferences(s.videoSender, ctx.pc);
         }
         if (ctx.cameraSender) {
-          this.applyCodecPreferences(ctx.cameraSender);
+          this.applyCodecPreferences(ctx.cameraSender, ctx.pc);
         }
         if ((ctx.screenSenders.size > 0 || ctx.cameraSender) && ctx.readyToNegotiate) {
           void this.runNegotiation(ctx, true);
@@ -5538,7 +5544,10 @@ export class NullMeshClient {
               audioRxPackets += Number(report.packetsReceived ?? 0);
               audioRxBytes += Number(report.bytesReceived ?? 0);
               if (typeof report.audioLevel === 'number') {
-                remoteAudioLevel = Number(report.audioLevel.toFixed(4));
+                remoteAudioLevel = Math.max(
+                  remoteAudioLevel ?? 0,
+                  Number(report.audioLevel.toFixed(4))
+                );
               }
               audioConcealedSamples += Number(report.concealedSamples ?? 0);
               audioTotalSamples += Number(report.totalSamplesReceived ?? 0);
@@ -5673,7 +5682,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.48',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.49',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,

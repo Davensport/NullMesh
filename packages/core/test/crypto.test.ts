@@ -403,4 +403,75 @@ describe('E2EE Room Secrets, ECDH P-256 Pairwise Keys, ReplayGuard, and SFrame',
     alice.wipe();
     bob.wipe();
   });
+
+  it('preserves H.264 SPS/PPS parameter sets in clear and normalizes 3-byte start codes across RTP depacketization', async () => {
+    const invite = await generateRoomInvite();
+    const epoch1 = await deriveRoomMediaKeyMaterial(invite.secret, 1);
+    const sender = new SFrameCryptoEngine();
+    const receiver = new SFrameCryptoEngine();
+
+    await sender.setEpochKey(1, epoch1.keyBytes.view(), epoch1.baseSalt.view(), true);
+    await receiver.setEpochKey(1, epoch1.keyBytes.view(), epoch1.baseSalt.view(), true);
+
+    // Hardware H.264 keyframe with leading AUD + 3-byte SPS + 3-byte PPS + SEI + 3-byte multi-slice IDR
+    const spsBody = [0x67, 0x42, 0xe0, 0x28, 0xda, 0x01, 0xe0, 0x08, 0x9f];
+    const ppsBody = [0x68, 0xce, 0x38, 0x80];
+    const idrSlice1 = [0x65, 0x88, 0x84, 0x21, 0xaa, 0xbb, 0xcc];
+    const idrSlice2 = [0x65, 0x01, 0x02, 0x03, 0x04];
+    const hwKeyFrame = new Uint8Array([
+      0x00, 0x00, 0x00, 0x01, 0x09, 0xf0, // AUD
+      0x00, 0x00, 0x01, ...spsBody,       // 3-byte SPS
+      0x00, 0x00, 0x01, ...ppsBody,       // 3-byte PPS
+      0x00, 0x00, 0x00, 0x01, 0x06, 0x05, 0xaa, // SEI
+      0x00, 0x00, 0x01, ...idrSlice1,     // 3-byte IDR slice 1
+      0x00, 0x00, 0x01, ...idrSlice2,     // 3-byte IDR slice 2
+    ]);
+
+    const encKeyFrame = await encryptVideoFrame(sender, hwKeyFrame, 'peer-1:video');
+
+    // Wire begins with unencrypted 4-byte SPS + 4-byte PPS + 4-byte IDR header
+    const expectedSpsLen = 4 + spsBody.length;
+    const expectedPpsLen = 4 + ppsBody.length;
+    expect(encKeyFrame.subarray(0, expectedSpsLen)).toEqual(
+      new Uint8Array([0x00, 0x00, 0x00, 0x01, ...spsBody])
+    );
+    expect(encKeyFrame.subarray(expectedSpsLen, expectedSpsLen + expectedPpsLen)).toEqual(
+      new Uint8Array([0x00, 0x00, 0x00, 0x01, ...ppsBody])
+    );
+    const idrStart = expectedSpsLen + expectedPpsLen;
+    expect(encKeyFrame.subarray(idrStart, idrStart + 5)).toEqual(
+      new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65])
+    );
+    // Verify no unescaped 00 00 00 or 00 00 01 exists inside encrypted IDR payload
+    const escapedPayload = encKeyFrame.subarray(idrStart + 5);
+    for (let i = 0; i <= escapedPayload.byteLength - 3; i++) {
+      if (escapedPayload[i] === 0 && escapedPayload[i + 1] === 0) {
+        expect(escapedPayload[i + 2]).not.toBe(0);
+        expect(escapedPayload[i + 2]).not.toBe(1);
+      }
+    }
+
+    const decKeyFrame = await decryptVideoFrame(receiver, encKeyFrame, 'peer-1:video');
+    expect(decKeyFrame).toEqual(
+      new Uint8Array([
+        0x00, 0x00, 0x00, 0x01, ...spsBody,
+        0x00, 0x00, 0x00, 0x01, ...ppsBody,
+        0x00, 0x00, 0x00, 0x01, ...idrSlice1,
+        0x00, 0x00, 0x01, ...idrSlice2,
+      ])
+    );
+
+    // 3-byte start-code delta frame on sender still emits 4-byte start code matching VideoRtpDepacketizerH264
+    const delta3Byte = new Uint8Array([0x00, 0x00, 0x01, 0x41, 0x9a, 0x11, 0x22, 0x33]);
+    const encDelta = await encryptVideoFrame(sender, delta3Byte, 'peer-1:video');
+    expect(encDelta.subarray(0, 5)).toEqual(new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x41]));
+    const decDelta = await decryptVideoFrame(receiver, encDelta, 'peer-1:video');
+    expect(decDelta).toEqual(new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x11, 0x22, 0x33]));
+
+    sender.destroy();
+    receiver.destroy();
+    epoch1.keyBytes.zeroize();
+    epoch1.baseSalt.zeroize();
+    invite.secret.zeroize();
+  });
 });

@@ -1,6 +1,6 @@
 # NullMesh Versioning & Auto-Commit Policy
 
-**Current Version:** `0.1.48`
+**Current Version:** `0.1.49`
 
 ## Mandatory Workflow on Every Change
 
@@ -39,6 +39,7 @@ If `git` is not on `PATH` in the shell, locate it automatically from:
 
 ## Changelog
 
+- **v0.1.49** — Fixed H.264 SFrame black-screen bug by preserving unencrypted Annex-B SPS/PPS parameter sets ahead of the encrypted IDR payload and normalizing 3-byte vs 4-byte start codes across RTP packetization; also fixed `applyCodecPreferences` transceiver lookup before sender registration, added a `mediaStreamId` fallback in `shouldSendVideo`, and aggregated `remoteAudioLevel` by max across tracks.
 - **v0.1.48** — Optimized voice/stream pipeline (Opus `usedtx=1` for clean voice mic, widened WASAPI loopback ring buffer to 60–160 ms, per-track SFrame replay scoping with 1024-frame window, pre-installed lookahead epochs to prevent join-time audio/video decrypt drops, smart resolution/AV1 bitrate scaling, and actual capture resolution in Telemetry HUD) and added Zero-Trace E2EE P2P File Transfer in chat (RAM-only mode up to 250 MB and Direct-to-Save streaming for multi-GB files with zero temp files).
 - **v0.1.47** — Added simultaneous multi-stream support per peer (up to 3 concurrent screens/applications per peer within room slot limits), each with isolated per-stream WASAPI/PipeWire audio loopback, independent WebRTC video/audio transceivers, individual Stage tiles, Swap/Stop/+ Add Stream controls, and per-stream viewer volume/mute/hide/popout/quality controls.
 - **v0.1.46** — Completely removed the Watch Party media bot, custom iframe scraper, and Watch Browser capture, restoring the codebase back to the `v0.1.42` feature baseline.
