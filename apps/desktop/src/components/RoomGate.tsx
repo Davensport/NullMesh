@@ -213,7 +213,7 @@ export const RoomGate: React.FC<RoomGateProps> = ({
   const [turnUser, setTurnUser] = useState('');
   const [turnCredential, setTurnCredential] = useState('');
   const [maxScreenSlots, setMaxScreenSlots] = useState<number>(6);
-  const [preferredCodec, setPreferredCodec] = useState<VideoCodecPreference>('av1');
+  const [preferredCodec, setPreferredCodec] = useState<VideoCodecPreference>('h264');
   const [screenPresetId, setScreenPresetId] = useState<VideoPresetId>('1440p60-high');
   const [audioProfileId, setAudioProfileId] = useState<AudioProfileId>('voice-clean');
   const [uplinkCapKbps, setUplinkCapKbps] = useState(25000);
@@ -700,9 +700,9 @@ export const RoomGate: React.FC<RoomGateProps> = ({
                       notifySavedPrefs({ preferredCodec: next });
                     }}
                   >
-                    <option value="av1">AV1 (HW/SVT Priority)</option>
+                    <option value="h264">H.264 (Recommended · GPU Hardware)</option>
+                    <option value="av1">AV1 (Experimental · Often CPU on Windows)</option>
                     <option value="hevc">HEVC / H.265</option>
-                    <option value="h264">H.264 High</option>
                     <option value="vp9">VP9</option>
                   </select>
                 </div>

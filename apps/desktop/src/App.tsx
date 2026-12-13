@@ -414,6 +414,10 @@ export const App: React.FC = () => {
           client.setWatchingStreams(watchingIds, hiddenIds)
         }
         onStartScreenShare={() => setModalState({ open: true, mode: 'share-picker' })}
+        onSwitchCodec={(codec) => {
+          void client.updateMediaPreferences({ preferredCodec: codec });
+          persistPrefsIfEnabled({ preferredCodec: codec });
+        }}
       />
 
       {chatOpen && (

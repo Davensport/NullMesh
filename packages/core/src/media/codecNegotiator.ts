@@ -188,9 +188,13 @@ function classifyVideoMime(mimeType: string): VideoCodecPreference | 'rtx-aux' |
 function h264ProfileRank(fmtp?: string): number {
   if (!fmtp) return 5;
   const lower = fmtp.toLowerCase();
-  if (lower.includes('profile-level-id=6400') || lower.includes('profile-level-id=4d00')) return 0;
-  if (lower.includes('profile-level-id=42e0')) return 1;
-  return 2;
+  const modePenalty = lower.includes('packetization-mode=0') ? 10 : 0;
+  let profileRank = 5;
+  if (lower.includes('profile-level-id=42e0')) profileRank = 0;
+  else if (lower.includes('profile-level-id=4d00')) profileRank = 1;
+  else if (lower.includes('profile-level-id=6400')) profileRank = 2;
+  else if (lower.includes('profile-level-id=4200')) profileRank = 3;
+  return modePenalty + profileRank;
 }
 
 /**
@@ -204,10 +208,10 @@ export function orderVideoCodecs<T extends RtpCodecDescriptor>(
   const order = CODEC_FALLBACK_ORDER[preferred];
   const score = (c: T): number => {
     const kind = classifyVideoMime(c.mimeType);
-    if (kind === 'rtx-aux') return 500;
-    if (kind === 'other') return 100;
+    if (kind === 'rtx-aux') return 5000;
+    if (kind === 'other') return 1000;
     const idx = order.indexOf(kind);
-    const base = idx === -1 ? 99 : idx * 10;
+    const base = idx === -1 ? 990 : idx * 100;
     if (kind === 'h264') {
       return base + h264ProfileRank(c.sdpFmtpLine);
     }
@@ -231,6 +235,7 @@ export function prioritizeVideoCodecInSdp(
   let inVideoSection = false;
   let mVideoIndex = -1;
   const ptToCodec = new Map<string, string>();
+  const ptToFmtp = new Map<string, string>();
   const rtxToApt = new Map<string, string>();
 
   for (let i = 0; i < lines.length; i++) {
@@ -254,6 +259,11 @@ export function prioritizeVideoCodecInSdp(
     const rtxMatch = /^a=fmtp:(\d+)\s+.*apt=(\d+)/i.exec(line);
     if (rtxMatch) {
       rtxToApt.set(rtxMatch[1]!, rtxMatch[2]!);
+      continue;
+    }
+    const fmtpMatch = /^a=fmtp:(\d+)\s+(.+)$/i.exec(line);
+    if (fmtpMatch) {
+      ptToFmtp.set(fmtpMatch[1]!, fmtpMatch[2]!);
     }
   }
 
@@ -268,14 +278,17 @@ export function prioritizeVideoCodecInSdp(
 
   const rankPt = (pt: string): number => {
     const rawCodec = ptToCodec.get(pt);
-    const effectiveCodec =
-      rawCodec === 'rtx' ? ptToCodec.get(rtxToApt.get(pt) ?? '') : rawCodec;
+    const effectivePt = rawCodec === 'rtx' ? (rtxToApt.get(pt) ?? '') : pt;
+    const effectiveCodec = ptToCodec.get(effectivePt);
     const normalized =
       effectiveCodec === 'h265'
         ? 'hevc'
         : (effectiveCodec as VideoCodecPreference | undefined);
     const idx = normalized ? order.indexOf(normalized) : -1;
-    const base = idx === -1 ? 99 : idx * 2;
+    let base = idx === -1 ? 9900 : idx * 100;
+    if (normalized === 'h264') {
+      base += h264ProfileRank(ptToFmtp.get(effectivePt)) * 2;
+    }
     return rawCodec === 'rtx' ? base + 1 : base;
   };
 

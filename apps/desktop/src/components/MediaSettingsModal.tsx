@@ -346,9 +346,9 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                 void onUpdateMediaPrefs({ preferredCodec: e.target.value as VideoCodecPreference })
               }
             >
-              <option value="av1">AV1 (NVENC/AMF/VAAPI/SVT)</option>
+              <option value="h264">H.264 (Recommended · GPU Hardware)</option>
+              <option value="av1">AV1 (Experimental · Often CPU on Windows)</option>
               <option value="hevc">HEVC / H.265</option>
-              <option value="h264">H.264 High</option>
               <option value="vp9">VP9</option>
             </select>
           </div>

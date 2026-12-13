@@ -12,7 +12,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import type { VideoPresetId } from '@nullmesh/core';
+import type { VideoCodecPreference, VideoPresetId } from '@nullmesh/core';
 import type { MeshUiState } from '../webrtc/peerMesh.js';
 
 interface VideoTileProps {
@@ -348,6 +348,7 @@ interface StageViewProps {
   onStreamMuteToggle: (peerId: string, muted: boolean) => void;
   onWatchingStreamsChange: (broadcasterPeerIds: string[], hiddenPeerIds: string[]) => void;
   onStartScreenShare: () => void;
+  onSwitchCodec?: (codec: VideoCodecPreference) => void;
 }
 
 export const StageView: React.FC<StageViewProps> = ({
@@ -359,6 +360,7 @@ export const StageView: React.FC<StageViewProps> = ({
   onStreamMuteToggle,
   onWatchingStreamsChange,
   onStartScreenShare,
+  onSwitchCodec,
 }) => {
   const [showHud, setShowHud] = useState(true);
   const [showSelfPreview, setShowSelfPreview] = useState(false);
@@ -438,11 +440,14 @@ export const StageView: React.FC<StageViewProps> = ({
   }
 
   const bw = state.bandwidthSummary;
+  const activeEncoderPeer = bw.peers.find((p) => Boolean(p.encoderImpl));
+  const activeEncoderImpl = activeEncoderPeer?.encoderImpl ?? null;
+  const isHwEncoder = Boolean(activeEncoderPeer?.isHardwareEncoder);
 
   return (
     <main className="stage-main">
       <header className="stage-topbar">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
           <Monitor size={17} color="#5865f2" />
           <strong style={{ fontSize: 14 }}>Unrestricted Stage</strong>
           <span className="pill pill-green">
@@ -455,6 +460,32 @@ export const StageView: React.FC<StageViewProps> = ({
           <span className="pill">
             Uplink {bw.totalOutboundKbps} / {bw.uplinkCapKbps} kbps ({bw.budgetUtilizationPct}%)
           </span>
+          {state.localScreenSharing && activeEncoderImpl && (
+            <span
+              className={`pill ${isHwEncoder ? 'pill-green' : 'pill-amber'}`}
+              title={
+                isHwEncoder
+                  ? `Hardware GPU video encoder active (${activeEncoderImpl})`
+                  : `CPU software encoder active (${activeEncoderImpl}) — can lower game FPS`
+              }
+            >
+              {isHwEncoder ? `GPU HW (${activeEncoderImpl})` : `CPU Encoder: ${activeEncoderImpl}`}
+            </span>
+          )}
+          {state.localScreenSharing &&
+            activeEncoderImpl &&
+            !isHwEncoder &&
+            state.preferredCodec !== 'h264' &&
+            onSwitchCodec && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ padding: '4px 10px', fontSize: 11 }}
+                onClick={() => onSwitchCodec('h264')}
+              >
+                Switch to GPU H.264
+              </button>
+            )}
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
@@ -539,14 +570,28 @@ export const StageView: React.FC<StageViewProps> = ({
             <div style={{ fontSize: 13, maxWidth: 460 }}>
               Self Preview is paused by default to save game GPU FPS while you stream.
             </div>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={() => setShowSelfPreview(true)}
-            >
-              <Eye size={14} />
-              Show Self Preview
-            </button>
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'center' }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setShowSelfPreview(true)}
+              >
+                <Eye size={14} />
+                Show Self Preview
+              </button>
+              {activeEncoderImpl &&
+                !isHwEncoder &&
+                state.preferredCodec !== 'h264' &&
+                onSwitchCodec && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => onSwitchCodec('h264')}
+                  >
+                    Switch to GPU H.264
+                  </button>
+                )}
+            </div>
           </div>
         ) : (
           <div className="stage-empty">
@@ -642,6 +687,9 @@ export const StageView: React.FC<StageViewProps> = ({
                       <div style={{ color: 'var(--text-muted)' }}>
                         TX {p.outboundKbps}k (target {p.targetBitrateKbps}k) · RX {p.inboundKbps}k
                         · {p.codecName ?? 'AV1'} {p.viewerCapHeight}p@{p.viewerCapFps}
+                        {p.encoderImpl
+                          ? ` · ${p.encoderImpl} (${p.isHardwareEncoder ? 'GPU' : 'CPU'})`
+                          : ''}
                       </div>
                     </div>
                   );

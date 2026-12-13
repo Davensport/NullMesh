@@ -236,7 +236,7 @@ export class NullMeshClient {
   ];
   private signalQueue: Promise<void> = Promise.resolve();
 
-  private preferredCodec: VideoCodecPreference = 'av1';
+  private preferredCodec: VideoCodecPreference = 'h264';
   private screenPresetId: VideoPresetId = '1440p60-high';
   private audioProfileId: AudioProfileId = 'voice-clean';
   private e2eeFramesActive = false;
@@ -370,7 +370,7 @@ export class NullMeshClient {
       config.displayName.trim() || `Peer-${this.localPeerId.slice(-4).toUpperCase()}`;
     this.signalingUrl = config.signalingUrl.trim();
     this.iceServers = config.iceServers;
-    this.preferredCodec = config.preferredCodec ?? 'av1';
+    this.preferredCodec = config.preferredCodec ?? 'h264';
     this.screenPresetId = config.screenPresetId ?? '1440p60-high';
     this.audioProfileId = config.audioProfileId ?? 'voice-clean';
     this.slotGuard.setMaxSlots(config.maxScreenSlots ?? 2);
@@ -2531,6 +2531,12 @@ export class NullMeshClient {
         maxSlots: this.slotGuard.limit,
       });
     }
+    this.diagLog.log('webrtc', 'Updated media preferences', {
+      preferredCodec: this.preferredCodec,
+      screenPresetId: this.screenPresetId,
+      audioProfileId: this.audioProfileId,
+      codecChanged,
+    });
     this.emit();
   }
 
@@ -2893,6 +2899,9 @@ export class NullMeshClient {
             videoFramesDecoded,
             videoInCodec: inCodec ?? null,
             videoOutCodec: outCodec ?? null,
+            videoOutRes:
+              outWidth && outHeight ? `${outWidth}x${outHeight}@${Math.round(outFps ?? 0)}` : null,
+            outboundKbps,
             videoEncoderImpl: encoderImpl ?? null,
             videoQualityLimitation: qualityLimitationReason ?? null,
             localMicDb: this.audio.getLocalLevelDb(),
@@ -2914,10 +2923,12 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.19',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.20',
       connected: this.connected,
       localPeerId: this.localPeerId,
       displayName: this.displayName,
+      preferredCodec: this.preferredCodec,
+      screenPresetId: this.screenPresetId,
       platform: platformInfo
         ? {
             os: platformInfo.os,

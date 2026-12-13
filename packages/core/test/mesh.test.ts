@@ -254,4 +254,82 @@ describe('RoomController, ScreenShareSlotGuard, Codec & Bandwidth Controller', (
       })
     ).toBe(false);
   });
+
+  it('ranks H.264 packetization-mode=1 and Constrained Baseline/Main ahead of mode=0 and AV1', () => {
+    const ordered = orderVideoCodecs(
+      [
+        { mimeType: 'video/AV1' },
+        { mimeType: 'video/H264', sdpFmtpLine: 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f' },
+        { mimeType: 'video/H264', sdpFmtpLine: 'level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f' },
+        { mimeType: 'video/H264', sdpFmtpLine: 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f' },
+        { mimeType: 'video/H264', sdpFmtpLine: 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f' },
+        { mimeType: 'video/H264', sdpFmtpLine: 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f' },
+        { mimeType: 'video/rtx' },
+      ],
+      'h264'
+    );
+    expect(ordered.map((c) => c.sdpFmtpLine ?? c.mimeType)).toEqual([
+      'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f',
+      'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f',
+      'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f',
+      'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f',
+      'level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f',
+      'video/AV1',
+      'video/rtx',
+    ]);
+
+    const chromiumSdp = [
+      'v=0',
+      'm=video 9 UDP/TLS/RTP/SAVPF 45 46 102 103 104 105 106 107 108 109 127 125 112 113 96',
+      'a=rtpmap:45 AV1/90000',
+      'a=rtpmap:46 rtx/90000',
+      'a=fmtp:46 apt=45',
+      'a=rtpmap:102 H264/90000',
+      'a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f',
+      'a=rtpmap:103 rtx/90000',
+      'a=fmtp:103 apt=102',
+      'a=rtpmap:104 H264/90000',
+      'a=fmtp:104 level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f',
+      'a=rtpmap:105 rtx/90000',
+      'a=fmtp:105 apt=104',
+      'a=rtpmap:106 H264/90000',
+      'a=fmtp:106 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f',
+      'a=rtpmap:107 rtx/90000',
+      'a=fmtp:107 apt=106',
+      'a=rtpmap:108 H264/90000',
+      'a=fmtp:108 level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f',
+      'a=rtpmap:109 rtx/90000',
+      'a=fmtp:109 apt=108',
+      'a=rtpmap:127 H264/90000',
+      'a=fmtp:127 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f',
+      'a=rtpmap:125 rtx/90000',
+      'a=fmtp:125 apt=127',
+      'a=rtpmap:112 H264/90000',
+      'a=fmtp:112 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f',
+      'a=rtpmap:113 rtx/90000',
+      'a=fmtp:113 apt=112',
+      'a=rtpmap:96 VP8/90000',
+    ].join('\r\n');
+
+    const rewritten = prioritizeVideoCodecInSdp(chromiumSdp, 'h264');
+    const mLine = rewritten.split('\r\n').find((l) => l.startsWith('m=video '))!;
+    const pts = mLine.split(' ').slice(3);
+    expect(pts).toEqual([
+      '106',
+      '107',
+      '127',
+      '125',
+      '112',
+      '113',
+      '102',
+      '103',
+      '108',
+      '109',
+      '104',
+      '105',
+      '45',
+      '46',
+      '96',
+    ]);
+  });
 });
