@@ -122,14 +122,6 @@ export {
 } from './media/musicBotCommands.js';
 
 export {
-  createInitialWatchPartyState,
-  parseWatchPartyCommand,
-  type WatchPartyMediaItem,
-  type WatchPartyRoomState,
-  type ParsedWatchPartyCommand,
-} from './media/watchPartyCommands.js';
-
-export {
   BASE32_ALPHABET,
   bytesToBase32,
   base32ToBytes,

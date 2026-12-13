@@ -92,7 +92,7 @@ export function evaluateSmartVoiceFrame(
   };
 }
 
-export type RemoteAudioKind = 'voice' | 'stream' | 'music' | 'watch';
+export type RemoteAudioKind = 'voice' | 'stream' | 'music';
 
 interface RemoteAudioGraph {
   key: string;

@@ -50,8 +50,6 @@ export class NativeAudioLoopbackManager {
   private linuxNullSinkName: string | null = null;
   private linuxSyncTimer: NodeJS.Timeout | null = null;
 
-  constructor(private readonly pcmChannel = 'nullmesh:loopback-pcm') {}
-
   isRunning(): boolean {
     return this.proc !== null;
   }
@@ -535,7 +533,7 @@ export class NativeAudioLoopbackManager {
       // Copy out exact 7680B slice so IPC transfer never shares pooled Buffer slab
       const owned = new Uint8Array(LOOPBACK_CHUNK_BYTES);
       owned.set(frame);
-      webContents.send(this.pcmChannel, owned);
+      webContents.send('nullmesh:loopback-pcm', owned);
       offset += LOOPBACK_CHUNK_BYTES;
     }
 

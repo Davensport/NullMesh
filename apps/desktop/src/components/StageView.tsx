@@ -86,7 +86,6 @@ interface StageStreamEntry {
   id: string;
   peerId: string;
   isLocal: boolean;
-  isWatchParty?: boolean;
   title: string;
   stream: MediaStream;
 }
@@ -503,43 +502,36 @@ const StreamTile: React.FC<StreamTileProps> = ({
       >
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
           <strong>{entry.title}</strong>
-          {entry.isWatchParty && <span className="pill pill-cyan">WATCH PARTY</span>}
           {displayWidth && displayHeight && (
             <span className="pill">
               {displayWidth}x{displayHeight}
               {displayFps ? `@${Math.round(displayFps)}fps` : ''}
             </span>
           )}
-          {!entry.isWatchParty && hasAudio && <span className="pill pill-green">System Audio</span>}
-          {!entry.isWatchParty && peerSnap?.codecName && (
+          {hasAudio && <span className="pill pill-green">System Audio</span>}
+          {peerSnap?.codecName && (
             <span className="pill pill-cyan">
               {peerSnap.codecName}
               {peerSnap.isHardwareEncoder ? ' HW' : ''}
             </span>
           )}
-          {!entry.isWatchParty && (
-            <span
-              className="pill"
-              title={
-                viewers.length > 0 ? `Viewing: ${viewerNames}` : 'No remote peers watching yet'
-              }
-            >
-              <Eye size={11} style={{ marginRight: 4, verticalAlign: 'middle' }} />
-              {viewerLabel}
-            </span>
-          )}
+          <span
+            className="pill"
+            title={
+              viewers.length > 0 ? `Viewing: ${viewerNames}` : 'No remote peers watching yet'
+            }
+          >
+            <Eye size={11} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+            {viewerLabel}
+          </span>
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
-          {(entry.isWatchParty || !entry.isLocal) && (
+          {!entry.isLocal && (
             <>
               <div
                 className="stream-audio-control"
-                title={
-                  entry.isWatchParty
-                    ? 'Watch Party Audio Volume'
-                    : 'Stream Audio Volume (separate from person voice mic)'
-                }
+                title="Stream Audio Volume (separate from person voice mic)"
               >
                 <button
                   type="button"
@@ -552,7 +544,7 @@ const StreamTile: React.FC<StreamTileProps> = ({
                     display: 'inline-flex',
                     alignItems: 'center',
                   }}
-                  title={streamMuted ? 'Unmute Audio' : 'Mute Audio'}
+                  title={streamMuted ? 'Unmute Stream Audio' : 'Mute Stream Audio'}
                   onClick={() => onStreamMuteToggle(entry.peerId, !streamMuted)}
                 >
                   {streamMuted || streamVolume === 0 ? (
@@ -573,28 +565,26 @@ const StreamTile: React.FC<StreamTileProps> = ({
                 </span>
               </div>
 
-              {!entry.isWatchParty && (
-                <select
-                  className="select-input"
-                  style={{ padding: '4px 8px', fontSize: 11, width: 'auto' }}
-                  value={selectedPreset}
-                  title="Step down only your receive quality without affecting other peers"
-                  onChange={(e) =>
-                    onRequestViewerQuality(
-                      entry.peerId,
-                      e.target.value as VideoPresetId | 'auto'
-                    )
-                  }
-                >
-                  <option value="auto">Quality: Source / Auto</option>
-                  <option value="1440p60-high">High · 1440p60 (16M)</option>
-                  <option value="1080p60-balanced">1080p60 (6M)</option>
-                  <option value="1080p30">Medium · 1080p30 (4.5M)</option>
-                  <option value="720p60">720p60 (3.5M)</option>
-                  <option value="720p30">Low · 720p30 (1.8M)</option>
-                  <option value="480p30">480p30 (900k)</option>
-                </select>
-              )}
+              <select
+                className="select-input"
+                style={{ padding: '4px 8px', fontSize: 11, width: 'auto' }}
+                value={selectedPreset}
+                title="Step down only your receive quality without affecting other peers"
+                onChange={(e) =>
+                  onRequestViewerQuality(
+                    entry.peerId,
+                    e.target.value as VideoPresetId | 'auto'
+                  )
+                }
+              >
+                <option value="auto">Quality: Source / Auto</option>
+                <option value="1440p60-high">High · 1440p60 (16M)</option>
+                <option value="1080p60-balanced">1080p60 (6M)</option>
+                <option value="1080p30">Medium · 1080p30 (4.5M)</option>
+                <option value="720p60">720p60 (3.5M)</option>
+                <option value="720p30">Low · 720p30 (1.8M)</option>
+                <option value="480p30">480p30 (900k)</option>
+              </select>
             </>
           )}
           <button
@@ -606,7 +596,7 @@ const StreamTile: React.FC<StreamTileProps> = ({
             <Maximize2 size={12} />
             {isSpotlight ? 'Grid' : 'Focus'}
           </button>
-          {!entry.isWatchParty && !entry.isLocal && onHideStream && (
+          {!entry.isLocal && onHideStream && (
             <button
               type="button"
               className="btn btn-secondary"
@@ -665,8 +655,6 @@ interface StageViewProps {
   onRequestViewerQuality: (peerId: string, preset: VideoPresetId | 'auto') => void;
   onStreamVolumeChange: (peerId: string, volumePct: number) => void;
   onStreamMuteToggle: (peerId: string, muted: boolean) => void;
-  onWatchPartyVolumeChange?: (volumePct: number) => void;
-  onWatchPartyMuteToggle?: (muted: boolean) => void;
   onWatchingStreamsChange: (broadcasterPeerIds: string[], hiddenPeerIds: string[]) => void;
   onStartScreenShare: () => void;
   onSwitchCodec?: (codec: VideoCodecPreference) => void;
@@ -689,8 +677,6 @@ export const StageView: React.FC<StageViewProps> = ({
   onRequestViewerQuality,
   onStreamVolumeChange,
   onStreamMuteToggle,
-  onWatchPartyVolumeChange,
-  onWatchPartyMuteToggle,
   onWatchingStreamsChange,
   onStartScreenShare,
   onSwitchCodec,
@@ -735,28 +721,13 @@ export const StageView: React.FC<StageViewProps> = ({
       });
     }
   }
-  const watchPartyStream = state.localWatchPartyStream ?? state.remoteWatchPartyStream;
-  if (state.watchParty.active && watchPartyStream) {
-    stageStreams.push({
-      id: 'watch-party',
-      peerId: state.watchParty.hostPeerId ?? state.localPeerId,
-      isLocal: state.watchParty.hostPeerId === state.localPeerId,
-      isWatchParty: true,
-      title: state.watchParty.nowPlaying
-        ? `Watch Party · ${state.watchParty.nowPlaying.title}`
-        : 'Watch Party',
-      stream: watchPartyStream,
-    });
-  }
 
   const visibleStreams =
     spotlightId && stageStreams.some((s) => s.id === spotlightId)
       ? stageStreams.filter((s) => s.id === spotlightId)
       : stageStreams.slice(0, 6);
 
-  const watchedRemoteIds = visibleStreams
-    .filter((s) => !s.isLocal && !s.isWatchParty)
-    .map((s) => s.peerId);
+  const watchedRemoteIds = visibleStreams.filter((s) => !s.isLocal).map((s) => s.peerId);
   const watchedKey = `${watchedRemoteIds.join(',')}|${hiddenPeerIds.join(',')}`;
 
   useEffect(() => {
@@ -964,38 +935,14 @@ export const StageView: React.FC<StageViewProps> = ({
                 selectedPreset={state.viewerQualitySelections[entry.peerId] ?? 'auto'}
                 isSpotlight={spotlightId === entry.id}
                 viewers={state.streamViewers[entry.peerId] ?? []}
-                hasStreamAudio={
-                  entry.isWatchParty
-                    ? true
-                    : Boolean(state.remoteHasStreamAudio[entry.peerId])
-                }
-                streamVolume={
-                  entry.isWatchParty
-                    ? state.watchPartyVolumePct
-                    : (state.remoteStreamVolumes[entry.peerId] ?? 100)
-                }
-                streamMuted={
-                  entry.isWatchParty
-                    ? state.watchPartyMuted
-                    : Boolean(state.remoteStreamMuted[entry.peerId])
-                }
+                hasStreamAudio={Boolean(state.remoteHasStreamAudio[entry.peerId])}
+                streamVolume={state.remoteStreamVolumes[entry.peerId] ?? 100}
+                streamMuted={Boolean(state.remoteStreamMuted[entry.peerId])}
                 overlays={state.streamOverlays[entry.peerId] ?? []}
                 onToggleSpotlight={(id) => setSpotlightId((prev) => (prev === id ? null : id))}
                 onRequestViewerQuality={onRequestViewerQuality}
-                onStreamVolumeChange={(pid, vol) => {
-                  if (entry.isWatchParty && onWatchPartyVolumeChange) {
-                    onWatchPartyVolumeChange(vol);
-                  } else {
-                    onStreamVolumeChange(pid, vol);
-                  }
-                }}
-                onStreamMuteToggle={(pid, muted) => {
-                  if (entry.isWatchParty && onWatchPartyMuteToggle) {
-                    onWatchPartyMuteToggle(muted);
-                  } else {
-                    onStreamMuteToggle(pid, muted);
-                  }
-                }}
+                onStreamVolumeChange={onStreamVolumeChange}
+                onStreamMuteToggle={onStreamMuteToggle}
                 onSendOverlay={onSendStreamOverlay}
                 onHideStream={(pid) =>
                   setHiddenPeerIds((prev) => (prev.includes(pid) ? prev : [...prev, pid]))

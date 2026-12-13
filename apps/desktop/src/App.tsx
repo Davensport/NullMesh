@@ -720,40 +720,10 @@ export const App: React.FC = () => {
   }, [voiceHudClickThrough]);
 
   useEffect(() => {
-    if (!state.connected || (state.musicBot.active && state.watchParty.active)) {
-      if (!state.connected) {
-        setMusicBotDepsNotice(null);
-      }
-    }
-    if (state.musicBot.active || state.watchParty.active) {
+    if (!state.connected || state.musicBot.active) {
       setMusicBotDepsNotice(null);
     }
-  }, [state.connected, state.musicBot.active, state.watchParty.active]);
-
-  const handleStartWatchParty = useCallback(async () => {
-    const res = await client.startWatchParty();
-    if (!res.ok) {
-      if (res.depsMissing && res.depsMissing.length > 0) {
-        const deps = window.nullmeshAPI?.isElectron
-          ? await window.nullmeshAPI.checkMusicBotDeps().catch(() => null)
-          : null;
-        setMusicBotDepsNotice({
-          missing: res.depsMissing,
-          canAutoInstall: deps?.canAutoInstall ?? false,
-          installing: false,
-        });
-      } else if (res.error) {
-        setMusicBotDepsNotice({
-          missing: [],
-          canAutoInstall: false,
-          installing: false,
-          error: res.error,
-        });
-      }
-    } else {
-      setMusicBotDepsNotice(null);
-    }
-  }, [client]);
+  }, [state.connected, state.musicBot.active]);
 
   const handleStartMusicBot = useCallback(async () => {
     const res = await client.startMusicBot();
@@ -1059,14 +1029,6 @@ export const App: React.FC = () => {
         onMusicQuickCommand={(cmdText) => void client.sendMusicQuickCommand(cmdText)}
         onInstallMusicBotDeps={() => void handleInstallMusicBotDeps()}
         musicBotDepsNotice={musicBotDepsNotice}
-        onStartWatchParty={() => void handleStartWatchParty()}
-        onStopWatchParty={() => void client.stopWatchParty(true)}
-        onWatchPartyVolumeChange={(vol) => client.setWatchPartyVolume(vol)}
-        onWatchPartyMuteToggle={(muted) => client.setWatchPartyMuted(muted)}
-        onWatchQuickCommand={(cmdText) => void client.sendWatchQuickCommand(cmdText)}
-        onScrapeWatchUrl={(url, opts) => client.scrapeWatchUrl(url, opts)}
-        onPlayScrapedWatchCandidate={(id) => client.playScrapedWatchCandidate(id)}
-        onWatchWithOptions={(url, opts) => client.watchUrlWithOptions(url, opts)}
         onLeave={() => void client.leaveRoom()}
         onPanicWipe={() => {
           savedRoomsRef.current = [];
@@ -1143,8 +1105,6 @@ export const App: React.FC = () => {
         }
         onStreamVolumeChange={(pid, vol) => client.setPeerStreamVolume(pid, vol)}
         onStreamMuteToggle={(pid, muted) => client.setPeerStreamMuted(pid, muted)}
-        onWatchPartyVolumeChange={(vol) => client.setWatchPartyVolume(vol)}
-        onWatchPartyMuteToggle={(muted) => client.setWatchPartyMuted(muted)}
         onWatchingStreamsChange={(watchingIds, hiddenIds) =>
           client.setWatchingStreams(watchingIds, hiddenIds)
         }

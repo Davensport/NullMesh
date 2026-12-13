@@ -16,7 +16,6 @@ import {
   ZeroizeBuffer,
   computeTotpCode,
   createInitialMusicBotState,
-  createInitialWatchPartyState,
   createPermanentGuestPassUri,
   decryptEnvelope,
   decryptVideoFrame,
@@ -36,7 +35,6 @@ import {
   optimizeOpusSdp,
   orderVideoCodecs,
   parseMusicCommand,
-  parseWatchPartyCommand,
   parsePermanentGuestPassUri,
   parseRoomInviteDetails,
   prioritizeVideoCodecInSdp,
@@ -53,7 +51,6 @@ import {
   type MusicTrackInfo,
   type PanicWipeReport,
   type ParsedMusicCommand,
-  type ParsedWatchPartyCommand,
   type PeerDataChannelPayload,
   type PeerState,
   type PlatformCaptureInfo,
@@ -61,22 +58,14 @@ import {
   type ServerToClientSignal,
   type VideoCodecPreference,
   type VideoPresetId,
-  type WatchPartyMediaItem,
-  type WatchPartyRoomState,
 } from '@nullmesh/core';
 import { AudioPipeline, type AudioPipelineConfig, type RemoteAudioKind } from './audioPipeline.js';
 import { MediaCaptureManager } from './mediaCapture.js';
 import { MusicBotAudioTrack } from './musicBotAudio.js';
-import { WatchPartyMediaBridge } from './watchPartyMedia.js';
 import { SoundCuePlayer, type SoundCueType } from './soundCues.js';
 import { SoundboardPlayer } from './soundboard.js';
 import { NostrSignalingTransport } from './nostrSignaling.js';
 import { doesMessageMentionUser } from './chatMentions.js';
-import type { IframeScrapeOptions } from '../../electron/iframeScraper.js';
-import type {
-  WatchPartyScrapePreview,
-  WatchResolveOptions,
-} from '../../electron/watchPartyBot.js';
 import SFrameWorker from './sframeWorker.ts?worker&inline';
 import type { SFrameWorkerCommand } from './sframeWorker.js';
 
@@ -146,12 +135,6 @@ export interface MeshUiState {
   musicBotVolumePct: number;
   musicBotMuted: boolean;
   musicBotBusy: boolean;
-  watchParty: WatchPartyRoomState;
-  watchPartyVolumePct: number;
-  watchPartyMuted: boolean;
-  watchPartyBusy: boolean;
-  localWatchPartyStream: MediaStream | null;
-  remoteWatchPartyStream: MediaStream | null;
   soundCuesEnabled: boolean;
   soundboardVolumePct: number;
   soundboardMuted: boolean;
@@ -299,15 +282,11 @@ interface PeerConnectionContext {
   screenSender: RTCRtpSender | null;
   screenAudioSender: RTCRtpSender | null;
   musicSender: RTCRtpSender | null;
-  watchVideoSender: RTCRtpSender | null;
-  watchAudioSender: RTCRtpSender | null;
   remoteCameraStream: MediaStream;
   remoteScreenStream: MediaStream;
-  remoteWatchVideoStream: MediaStream;
   remoteAudioStream: MediaStream;
   remoteStreamAudioTrackIds: Set<string>;
   remoteMusicTrackIds: Set<string>;
-  remoteWatchAudioTrackIds: Set<string>;
   lastAppliedEncoding: {
     maxBitrate: number;
     maxFramerate: number;
@@ -342,7 +321,6 @@ export class NullMeshClient {
   readonly soundCues = new SoundCuePlayer();
   readonly soundboard = new SoundboardPlayer();
   private readonly musicAudio = new MusicBotAudioTrack();
-  private readonly watchMedia = new WatchPartyMediaBridge();
 
   private readonly listeners = new Set<(state: MeshUiState) => void>();
   private readonly registry = new PanicWipeRegistry();
@@ -486,13 +464,6 @@ export class NullMeshClient {
   private unsubscribeMusicEvent: (() => void) | null = null;
   private musicCommandChain: Promise<void> = Promise.resolve();
 
-  private watchPartyState: WatchPartyRoomState = createInitialWatchPartyState();
-  private watchPartyVolumePct = 65;
-  private watchPartyMuted = false;
-  private watchPartyBusy = false;
-  private watchBrowserFallbackAttemptedForId: string | null = null;
-  private watchCommandChain: Promise<void> = Promise.resolve();
-
   constructor() {
     this.registry.registerStore(this.chatStore);
     this.registry.registerStore(this.diagLog);
@@ -602,25 +573,6 @@ export class NullMeshClient {
       musicBotVolumePct: this.musicBotVolumePct,
       musicBotMuted: this.musicBotMuted,
       musicBotBusy: this.musicBotBusy,
-      watchParty: {
-        ...this.watchPartyState,
-        queue: [...this.watchPartyState.queue],
-      },
-      watchPartyVolumePct: this.watchPartyVolumePct,
-      watchPartyMuted: this.watchPartyMuted,
-      watchPartyBusy: this.watchPartyBusy,
-      localWatchPartyStream: this.isLocalWatchPartyHost()
-        ? this.watchMedia.getVideoStream()
-        : null,
-      remoteWatchPartyStream: (() => {
-        if (!this.watchPartyState.active || !this.watchPartyState.hostPeerId) return null;
-        if (this.watchPartyState.hostPeerId === this.localPeerId) return null;
-        const hostCtx = this.peerCtx.get(this.watchPartyState.hostPeerId);
-        if (!hostCtx) return null;
-        return hostCtx.remoteWatchVideoStream.getVideoTracks().length > 0
-          ? hostCtx.remoteWatchVideoStream
-          : null;
-      })(),
       soundCuesEnabled: this.soundCues.isEnabled(),
       soundboardVolumePct: this.soundboardVolumePct,
       soundboardMuted: this.soundboardMuted,
@@ -1069,7 +1021,6 @@ export class NullMeshClient {
         void this.audio.setOutputDevice(config.outputDeviceId);
         void this.soundboard.setOutputDevice(config.outputDeviceId);
         void this.musicAudio.setOutputDevice(config.outputDeviceId);
-        void this.watchMedia.setOutputDevice(config.outputDeviceId);
       }
 
       // Connect signaling: permanent mode uses ephemeral Nostr relays, ephemeral mode uses WS/tunnel
@@ -2157,15 +2108,11 @@ export class NullMeshClient {
       screenSender: null,
       screenAudioSender: null,
       musicSender: null,
-      watchVideoSender: null,
-      watchAudioSender: null,
       remoteCameraStream: new MediaStream(),
       remoteScreenStream: new MediaStream(),
-      remoteWatchVideoStream: new MediaStream(),
       remoteAudioStream: new MediaStream(),
       remoteStreamAudioTrackIds: new Set<string>(),
       remoteMusicTrackIds: new Set<string>(),
-      remoteWatchAudioTrackIds: new Set<string>(),
       lastAppliedEncoding: null,
       prevOutboundBytes: 0,
       prevInboundBytes: 0,
@@ -2316,28 +2263,17 @@ export class NullMeshClient {
             ev.track.id === this.musicBotState.musicTrackId) ||
             (this.musicBotState.musicStreamId !== null &&
               stream?.id === this.musicBotState.musicStreamId));
-        const isWatchAudioTrack =
-          !isMusicTrack &&
-          this.watchPartyState.active &&
-          this.watchPartyState.hostPeerId === remotePeerId &&
-          ((this.watchPartyState.audioTrackId !== null &&
-            ev.track.id === this.watchPartyState.audioTrackId) ||
-            (this.watchPartyState.audioStreamId !== null &&
-              stream?.id === this.watchPartyState.audioStreamId));
         const isStreamAudio =
           !isMusicTrack &&
-          !isWatchAudioTrack &&
           ev.transceiver.mid !== '0' &&
           (ev.transceiver.direction === 'recvonly' ||
             ev.transceiver.currentDirection === 'recvonly' ||
             ctx.remoteAudioStream.getAudioTracks().length > 0);
         const trackKind: RemoteAudioKind = isMusicTrack
           ? 'music'
-          : isWatchAudioTrack
-            ? 'watch'
-            : isStreamAudio
-              ? 'stream'
-              : 'voice';
+          : isStreamAudio
+            ? 'stream'
+            : 'voice';
         if (isStreamAudio) {
           for (const oldTrackId of Array.from(ctx.remoteStreamAudioTrackIds)) {
             if (oldTrackId === ev.track.id) continue;
@@ -2354,77 +2290,51 @@ export class NullMeshClient {
         ctx.remoteAudioStream.addTrack(ev.track);
         if (isMusicTrack) {
           ctx.remoteMusicTrackIds.add(ev.track.id);
-        } else if (isWatchAudioTrack) {
-          ctx.remoteWatchAudioTrackIds.add(ev.track.id);
         } else if (isStreamAudio) {
           ctx.remoteStreamAudioTrackIds.add(ev.track.id);
         }
         const vol = isMusicTrack
           ? this.getEffectiveMusicVolume()
-          : isWatchAudioTrack
-            ? this.getEffectiveWatchVolume()
-            : isStreamAudio
-              ? this.getEffectiveStreamVolume(remotePeerId)
-              : (this.room?.getPeer(remotePeerId)?.localVolumePct ?? 100);
+          : isStreamAudio
+            ? this.getEffectiveStreamVolume(remotePeerId)
+            : (this.room?.getPeer(remotePeerId)?.localVolumePct ?? 100);
         this.audio.attachRemotePeerTrack(remotePeerId, ev.track, vol, trackKind);
         ev.track.onended = () => {
           ctx.remoteAudioStream.removeTrack(ev.track);
           ctx.remoteMusicTrackIds.delete(ev.track.id);
-          ctx.remoteWatchAudioTrackIds.delete(ev.track.id);
           ctx.remoteStreamAudioTrackIds.delete(ev.track.id);
           this.audio.detachRemotePeerTrack(remotePeerId, ev.track.id);
           this.emit();
         };
       } else {
-        const isWatchVideoTrack =
-          this.watchPartyState.active &&
-          this.watchPartyState.hostPeerId === remotePeerId &&
-          ((this.watchPartyState.videoTrackId !== null &&
-            ev.track.id === this.watchPartyState.videoTrackId) ||
-            (this.watchPartyState.videoStreamId !== null &&
-              stream?.id === this.watchPartyState.videoStreamId));
-        if (isWatchVideoTrack) {
-          ctx.remoteWatchVideoStream = new MediaStream([ev.track]);
-          ev.track.onended = () => {
-            if (ctx.remoteWatchVideoStream.getVideoTracks().some((t) => t.id === ev.track.id)) {
-              ctx.remoteWatchVideoStream = new MediaStream(
-                ctx.remoteWatchVideoStream
-                  .getVideoTracks()
-                  .filter((t) => t.id !== ev.track.id && t.readyState === 'live')
-              );
-            }
-            this.emit();
-          };
+        const peer = this.room?.getPeer(remotePeerId);
+        const labelLower = ev.track.label.toLowerCase();
+        const isScreenTrack =
+          Boolean(peer?.screenSharing) ||
+          !peer?.cameraActive ||
+          labelLower.includes('screen') ||
+          labelLower.includes('window') ||
+          (stream && stream.id !== ctx.remoteCameraStream.id && ctx.remoteCameraStream.getVideoTracks().length > 0);
+
+        if (isScreenTrack) {
+          ctx.remoteScreenStream = new MediaStream([ev.track]);
         } else {
-          const peer = this.room?.getPeer(remotePeerId);
-          const labelLower = ev.track.label.toLowerCase();
-          const isScreenTrack =
-            Boolean(peer?.screenSharing) ||
-            !peer?.cameraActive ||
-            labelLower.includes('screen') ||
-            labelLower.includes('window') ||
-            (stream && stream.id !== ctx.remoteCameraStream.id && ctx.remoteCameraStream.getVideoTracks().length > 0);
-
-          if (isScreenTrack) {
-            ctx.remoteScreenStream = new MediaStream([ev.track]);
-          } else {
-            ctx.remoteCameraStream = new MediaStream([ev.track]);
-          }
-
-          ev.track.onended = () => {
-            if (ctx.remoteScreenStream.getVideoTracks().some((t) => t.id === ev.track.id)) {
-              ctx.remoteScreenStream = new MediaStream(
-                ctx.remoteScreenStream.getVideoTracks().filter((t) => t.id !== ev.track.id && t.readyState === 'live')
-              );
-            }
-            if (ctx.remoteCameraStream.getVideoTracks().some((t) => t.id === ev.track.id)) {
-              ctx.remoteCameraStream = new MediaStream(
-                ctx.remoteCameraStream.getVideoTracks().filter((t) => t.id !== ev.track.id && t.readyState === 'live')
-              );
-            }
-            this.emit();
-          };
+          ctx.remoteCameraStream = new MediaStream([ev.track]);
         }
+
+        ev.track.onended = () => {
+          if (ctx.remoteScreenStream.getVideoTracks().some((t) => t.id === ev.track.id)) {
+            ctx.remoteScreenStream = new MediaStream(
+              ctx.remoteScreenStream.getVideoTracks().filter((t) => t.id !== ev.track.id && t.readyState === 'live')
+            );
+          }
+          if (ctx.remoteCameraStream.getVideoTracks().some((t) => t.id === ev.track.id)) {
+            ctx.remoteCameraStream = new MediaStream(
+              ctx.remoteCameraStream.getVideoTracks().filter((t) => t.id !== ev.track.id && t.readyState === 'live')
+            );
+          }
+          this.emit();
+        };
       }
       this.emit();
     };
@@ -2568,26 +2478,6 @@ export class NullMeshClient {
         streams: [musicStream],
       }).sender;
       this.attachSFrameTransform(ctx.musicSender, 'encrypt', 'audio', ctx.peerId);
-    }
-
-    const watchAudioTrack = this.watchMedia.getAudioTrack();
-    const watchAudioStream = this.watchMedia.getAudioStream();
-    if (this.isLocalWatchPartyHost() && watchAudioTrack && watchAudioStream && !ctx.watchAudioSender) {
-      ctx.watchAudioSender = ctx.pc.addTransceiver(watchAudioTrack, {
-        direction: 'sendonly',
-        streams: [watchAudioStream],
-      }).sender;
-      this.attachSFrameTransform(ctx.watchAudioSender, 'encrypt', 'audio', ctx.peerId);
-    }
-    const watchVideoTrack = this.watchMedia.getVideoTrack();
-    const watchVideoStream = this.watchMedia.getVideoStream();
-    if (this.isLocalWatchPartyHost() && watchVideoTrack && watchVideoStream && !ctx.watchVideoSender) {
-      ctx.watchVideoSender = ctx.pc.addTransceiver(watchVideoTrack, {
-        direction: 'sendonly',
-        streams: [watchVideoStream],
-      }).sender;
-      this.applyCodecPreferences(ctx.watchVideoSender);
-      this.attachSFrameTransform(ctx.watchVideoSender, 'encrypt', 'video', ctx.peerId);
     }
   }
 
@@ -2736,12 +2626,6 @@ export class NullMeshClient {
           state: this.musicBotState,
         });
       }
-      if (this.isLocalWatchPartyHost()) {
-        void this.sendDataChannelMessage(ctx, {
-          kind: 'watch-state',
-          state: this.watchPartyState,
-        });
-      }
     };
 
     dc.onmessage = async (ev) => {
@@ -2790,7 +2674,6 @@ export class NullMeshClient {
       case 'chat': {
         const senderName = this.room?.getPeer(fromPeerId)?.displayName ?? fromPeerId;
         const parsedCmd = parseMusicCommand(payload.text);
-        const parsedWatchCmd = parsedCmd ? null : parseWatchPartyCommand(payload.text);
         this.chatStore.push({
           id: payload.id,
           senderId: fromPeerId,
@@ -2799,18 +2682,15 @@ export class NullMeshClient {
           timestampMs: payload.timestampMs,
           channel: parsedCmd ? 'music' : 'chat',
         });
-        if (!parsedCmd && !parsedWatchCmd && doesMessageMentionUser(payload.text, this.displayName)) {
+        if (!parsedCmd && doesMessageMentionUser(payload.text, this.displayName)) {
           this.playSoundCue('mention');
           void window.nullmeshAPI?.flashAttention().catch(() => {});
-        } else if (!parsedCmd && !parsedWatchCmd && !payload.text.trim().startsWith('!')) {
+        } else if (!parsedCmd && !payload.text.trim().startsWith('!')) {
           this.playSoundCue('chat');
         }
         this.emit();
         if (this.isLocalMusicBotHost() && parsedCmd) {
           void this.enqueueMusicTask(() => this.handleMusicCommand(parsedCmd, senderName));
-        }
-        if (this.isLocalWatchPartyHost() && parsedWatchCmd) {
-          void this.enqueueWatchTask(() => this.handleWatchCommand(parsedWatchCmd, senderName));
         }
         break;
       }
@@ -2973,63 +2853,6 @@ export class NullMeshClient {
           timestampMs: payload.timestampMs,
           system: true,
           channel: 'music',
-        });
-        this.emit();
-        break;
-      }
-      case 'watch-state': {
-        this.watchPartyState = payload.state;
-        const ctx = this.peerCtx.get(fromPeerId);
-        if (ctx && payload.state.active) {
-          if (payload.state.audioTrackId) {
-            const trackId = payload.state.audioTrackId;
-            const matchingTrack = ctx.remoteAudioStream
-              .getAudioTracks()
-              .find((t) => t.id === trackId);
-            if (matchingTrack) {
-              ctx.remoteStreamAudioTrackIds.delete(trackId);
-              ctx.remoteWatchAudioTrackIds.add(trackId);
-              this.audio.reclassifyRemoteTrack(
-                fromPeerId,
-                trackId,
-                'watch',
-                this.getEffectiveWatchVolume()
-              );
-            }
-          }
-          if (
-            payload.state.videoTrackId &&
-            ctx.remoteWatchVideoStream.getVideoTracks().length === 0
-          ) {
-            const vTrackId = payload.state.videoTrackId;
-            const fromScreen = ctx.remoteScreenStream
-              .getVideoTracks()
-              .find((t) => t.id === vTrackId);
-            const fromCam = ctx.remoteCameraStream
-              .getVideoTracks()
-              .find((t) => t.id === vTrackId);
-            const found = fromScreen ?? fromCam;
-            if (found) {
-              if (fromScreen) ctx.remoteScreenStream.removeTrack(found);
-              if (fromCam) ctx.remoteCameraStream.removeTrack(found);
-              ctx.remoteWatchVideoStream = new MediaStream([found]);
-            }
-          }
-        } else if (ctx && !payload.state.active) {
-          ctx.remoteWatchVideoStream = new MediaStream();
-        }
-        this.emit();
-        break;
-      }
-      case 'watch-notice': {
-        this.chatStore.push({
-          id: payload.id,
-          senderId: 'watch-bot',
-          senderName: 'Watch Party',
-          text: payload.text,
-          timestampMs: payload.timestampMs,
-          system: true,
-          channel: 'chat',
         });
         this.emit();
         break;
@@ -3346,7 +3169,6 @@ export class NullMeshClient {
     const id = randomId('msg');
     const timestampMs = Date.now();
     const parsedCmd = parseMusicCommand(trimmed);
-    const parsedWatchCmd = parsedCmd ? null : parseWatchPartyCommand(trimmed);
     this.chatStore.push({
       id,
       senderId: this.localPeerId,
@@ -3366,9 +3188,6 @@ export class NullMeshClient {
 
     if (this.isLocalMusicBotHost() && parsedCmd) {
       void this.enqueueMusicTask(() => this.handleMusicCommand(parsedCmd, this.displayName));
-    }
-    if (this.isLocalWatchPartyHost() && parsedWatchCmd) {
-      void this.enqueueWatchTask(() => this.handleWatchCommand(parsedWatchCmd, this.displayName));
     }
   }
 
@@ -3710,18 +3529,6 @@ export class NullMeshClient {
         'music'
       );
     }
-    this.watchMedia.setLocalVolume(this.watchPartyVolumePct, this.watchPartyMuted, deafened);
-    if (
-      this.watchPartyState.active &&
-      this.watchPartyState.hostPeerId &&
-      !this.isLocalWatchPartyHost()
-    ) {
-      this.audio.setRemotePeerVolume(
-        this.watchPartyState.hostPeerId,
-        this.getEffectiveWatchVolume(),
-        'watch'
-      );
-    }
     await this.broadcastPresence();
     this.emit();
   }
@@ -3798,11 +3605,11 @@ export class NullMeshClient {
     }
 
     const deps = await window.nullmeshAPI.checkMusicBotDeps();
-    if (!deps.ffmpegPath) {
+    if (!deps.ready) {
       return {
         ok: false,
-        depsMissing: ['ffmpeg'],
-        error: 'Missing ffmpeg on this PC (needed for Watch Party playback).',
+        depsMissing: deps.missing,
+        error: `Missing ${deps.missing.join(' and ')} on this PC.`,
       };
     }
 
@@ -4124,589 +3931,6 @@ export class NullMeshClient {
     }
   }
 
-  private isLocalWatchPartyHost(): boolean {
-    return this.watchPartyState.active && this.watchPartyState.hostPeerId === this.localPeerId;
-  }
-
-  private getEffectiveWatchVolume(): number {
-    if (this.watchPartyMuted || this.audio.isDeafened()) {
-      return 0;
-    }
-    return this.watchPartyVolumePct;
-  }
-
-  setWatchPartyVolume(volumePct: number): void {
-    const clamped = Math.max(0, Math.min(200, Math.round(volumePct)));
-    this.watchPartyVolumePct = clamped;
-    if (clamped > 0) {
-      this.watchPartyMuted = false;
-    }
-    this.watchMedia.setLocalVolume(
-      this.watchPartyVolumePct,
-      this.watchPartyMuted,
-      this.audio.isDeafened()
-    );
-    if (
-      this.watchPartyState.active &&
-      this.watchPartyState.hostPeerId &&
-      !this.isLocalWatchPartyHost()
-    ) {
-      this.audio.setRemotePeerVolume(
-        this.watchPartyState.hostPeerId,
-        this.getEffectiveWatchVolume(),
-        'watch'
-      );
-    }
-    this.emit();
-  }
-
-  setWatchPartyMuted(muted: boolean): void {
-    this.watchPartyMuted = muted;
-    this.watchMedia.setLocalVolume(
-      this.watchPartyVolumePct,
-      this.watchPartyMuted,
-      this.audio.isDeafened()
-    );
-    if (
-      this.watchPartyState.active &&
-      this.watchPartyState.hostPeerId &&
-      !this.isLocalWatchPartyHost()
-    ) {
-      this.audio.setRemotePeerVolume(
-        this.watchPartyState.hostPeerId,
-        this.getEffectiveWatchVolume(),
-        'watch'
-      );
-    }
-    this.emit();
-  }
-
-  async sendWatchQuickCommand(commandText: string): Promise<void> {
-    await this.sendChatMessage(commandText);
-  }
-
-  async startWatchParty(): Promise<{
-    ok: boolean;
-    error?: string;
-    depsMissing?: Array<'yt-dlp' | 'ffmpeg'>;
-  }> {
-    if (!window.nullmeshAPI?.isElectron) {
-      return { ok: false, error: 'Watch Party Bot requires the NullMesh desktop app.' };
-    }
-    if (this.watchPartyState.active && !this.isLocalWatchPartyHost()) {
-      return {
-        ok: false,
-        error: `${this.watchPartyState.hostDisplayName ?? 'Another peer'} is already hosting Watch Party.`,
-      };
-    }
-    if (this.isLocalWatchPartyHost()) {
-      return { ok: true };
-    }
-
-    const { audioTrack, audioStream } = await this.watchMedia.init({
-      volumePct: this.watchPartyVolumePct,
-      muted: this.watchPartyMuted,
-      deafened: this.audio.isDeafened(),
-      outputDeviceId: this.audio.getConfig().outputDeviceId,
-      onVideoStream: (stream, videoTrack) => {
-        void this.attachWatchVideoTrack(stream, videoTrack);
-      },
-      onEnded: () => {
-        if (!this.isLocalWatchPartyHost()) return;
-        void this.enqueueWatchTask(() => this.advanceWatchQueue(false));
-      },
-      onError: (msg) => {
-        if (!this.isLocalWatchPartyHost()) return;
-        void this.enqueueWatchTask(async () => {
-          const current = this.watchPartyState.nowPlaying;
-          if (current && (await this.tryFallbackWatchItemToBrowser(current, msg))) {
-            return;
-          }
-          await this.postWatchNotice(`Watch Party playback error: ${msg}`);
-          await this.advanceWatchQueue(false);
-        });
-      },
-    });
-
-    this.watchPartyState = {
-      active: true,
-      hostPeerId: this.localPeerId,
-      hostDisplayName: this.displayName,
-      paused: false,
-      nowPlaying: null,
-      queue: [],
-      videoTrackId: null,
-      videoStreamId: null,
-      audioTrackId: audioTrack.id,
-      audioStreamId: audioStream.id,
-      startedAtMs: null,
-    };
-
-    for (const ctx of this.peerCtx.values()) {
-      if (ctx.watchAudioSender) {
-        await ctx.watchAudioSender.replaceTrack(audioTrack);
-      } else {
-        ctx.watchAudioSender = ctx.pc.addTransceiver(audioTrack, {
-          direction: 'sendonly',
-          streams: [audioStream],
-        }).sender;
-        this.attachSFrameTransform(ctx.watchAudioSender, 'encrypt', 'audio', ctx.peerId);
-      }
-    }
-
-    await this.broadcastWatchState();
-    await this.postWatchNotice(
-      'Watch Party Bot joined! Paste any media link or type !watch <url> in chat (!whelp for commands).'
-    );
-    this.emit();
-    return { ok: true };
-  }
-
-  private async attachWatchVideoTrack(
-    stream: MediaStream,
-    videoTrack: MediaStreamTrack
-  ): Promise<void> {
-    if (!this.isLocalWatchPartyHost()) return;
-    this.watchPartyState = {
-      ...this.watchPartyState,
-      videoTrackId: videoTrack.id,
-      videoStreamId: stream.id,
-    };
-    await this.broadcastWatchState();
-
-    for (const ctx of this.peerCtx.values()) {
-      if (ctx.watchVideoSender) {
-        await ctx.watchVideoSender.replaceTrack(videoTrack);
-      } else {
-        ctx.watchVideoSender = ctx.pc.addTransceiver(videoTrack, {
-          direction: 'sendonly',
-          streams: [stream],
-        }).sender;
-        this.applyCodecPreferences(ctx.watchVideoSender);
-        this.attachSFrameTransform(ctx.watchVideoSender, 'encrypt', 'video', ctx.peerId);
-      }
-    }
-    this.emit();
-  }
-
-  async stopWatchParty(announce = true): Promise<void> {
-    if (window.nullmeshAPI?.isElectron) {
-      await window.nullmeshAPI.stopWatchMedia().catch(() => {});
-    }
-    await this.watchMedia.stop();
-
-    for (const ctx of this.peerCtx.values()) {
-      if (ctx.watchVideoSender) {
-        try {
-          ctx.pc.removeTrack(ctx.watchVideoSender);
-        } catch {
-          // ignore
-        }
-        ctx.watchVideoSender = null;
-      }
-      if (ctx.watchAudioSender) {
-        try {
-          ctx.pc.removeTrack(ctx.watchAudioSender);
-        } catch {
-          // ignore
-        }
-        ctx.watchAudioSender = null;
-      }
-    }
-
-    const wasHost = this.isLocalWatchPartyHost();
-    this.watchPartyState = createInitialWatchPartyState();
-    this.watchPartyBusy = false;
-    this.watchBrowserFallbackAttemptedForId = null;
-
-    if (wasHost) {
-      await this.broadcastWatchState();
-      if (announce) {
-        await this.postWatchNotice('Watch Party Bot stopped.');
-      }
-    }
-    this.emit();
-  }
-
-  private enqueueWatchTask(fn: () => Promise<void>): Promise<void> {
-    this.watchCommandChain = this.watchCommandChain.then(fn).catch((err) => {
-      this.diagLog.log('error', 'Watch Party command failed', {
-        message: err instanceof Error ? err.message : String(err),
-      });
-    });
-    return this.watchCommandChain;
-  }
-
-  private async broadcastWatchState(): Promise<void> {
-    await this.broadcastDataChannel({
-      kind: 'watch-state',
-      state: this.watchPartyState,
-    });
-  }
-
-  private async postWatchNotice(text: string): Promise<void> {
-    const id = randomId('wbot');
-    const timestampMs = Date.now();
-    this.chatStore.push({
-      id,
-      senderId: 'watch-bot',
-      senderName: 'Watch Party',
-      text,
-      timestampMs,
-      system: true,
-      channel: 'chat',
-    });
-    this.emit();
-    await this.broadcastDataChannel({
-      kind: 'watch-notice',
-      id,
-      text,
-      timestampMs,
-    });
-  }
-
-  private async tryFallbackWatchItemToBrowser(
-    item: WatchPartyMediaItem,
-    reason: string
-  ): Promise<boolean> {
-    if (!window.nullmeshAPI?.isElectron || !this.isLocalWatchPartyHost()) return false;
-    if (this.watchBrowserFallbackAttemptedForId === item.id) return false;
-    this.watchBrowserFallbackAttemptedForId = item.id;
-
-    await this.postWatchNotice(
-      `Direct stream failed (${reason}) — switching "${item.title}" to Watch Browser...`
-    );
-
-    const fb = await window.nullmeshAPI
-      .fallbackWatchToBrowser(item.url, item.id, item.title)
-      .catch(() => null);
-
-    if (!fb || !fb.ok || fb.mode !== 'browser-window' || !fb.captureSourceId) {
-      return false;
-    }
-
-    const hostLabel = item.sourceSite.split(' · ')[0] || item.sourceSite;
-    const updatedItem: WatchPartyMediaItem = {
-      ...item,
-      sourceSite: `${hostLabel} · Browser`,
-      isLive: true,
-    };
-
-    this.watchPartyState = {
-      ...this.watchPartyState,
-      nowPlaying: updatedItem,
-      paused: false,
-      startedAtMs: Date.now(),
-    };
-    await this.broadcastWatchState();
-    this.emit();
-
-    try {
-      await this.watchMedia.startBrowserWindowCapture(
-        fb.captureSourceId,
-        fb.captureSourceName
-      );
-      await this.postWatchNotice(
-        `Now Watching: ${updatedItem.title} [${fb.browserName ?? 'Watch Browser'}] — streaming browser window.`
-      );
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  private async startPlayingWatchItem(item: WatchPartyMediaItem): Promise<void> {
-    if (!window.nullmeshAPI?.isElectron || !this.isLocalWatchPartyHost()) return;
-    this.watchBrowserFallbackAttemptedForId = null;
-    const res = await window.nullmeshAPI.playWatchMedia(item.url, item.id);
-    if (!res.ok) {
-      await this.postWatchNotice(
-        `Failed to load "${item.title}": ${res.error ?? 'Unknown error'}`
-      );
-      await this.advanceWatchQueue(false);
-      return;
-    }
-
-    if (res.mode === 'browser-window' && res.captureSourceId) {
-      this.watchPartyState = {
-        ...this.watchPartyState,
-        nowPlaying: item,
-        paused: false,
-        startedAtMs: Date.now(),
-      };
-      await this.broadcastWatchState();
-      await this.postWatchNotice(
-        `Now Watching: ${item.title} [${item.sourceSite}] — streaming ${res.browserName ?? 'Watch Browser'} window (click play or sign in there if prompted).`
-      );
-      this.emit();
-
-      try {
-        await this.watchMedia.startBrowserWindowCapture(
-          res.captureSourceId,
-          res.captureSourceName
-        );
-      } catch (err) {
-        await this.postWatchNotice(
-          `Could not capture Watch Browser for "${item.title}": ${err instanceof Error ? err.message : 'Capture error'}`
-        );
-        await this.advanceWatchQueue(false);
-      }
-      return;
-    }
-
-    if (!res.streamUrl) {
-      await this.postWatchNotice(
-        `Failed to load "${item.title}": ${res.error ?? 'Missing stream URL'}`
-      );
-      await this.advanceWatchQueue(false);
-      return;
-    }
-
-    this.watchPartyState = {
-      ...this.watchPartyState,
-      nowPlaying: item,
-      paused: false,
-      startedAtMs: Date.now(),
-    };
-    await this.broadcastWatchState();
-    await this.postWatchNotice(
-      `Now Watching: ${item.title} [${item.sourceSite} · ${item.isLive ? 'LIVE' : formatDurationSec(item.durationSec)}] · requested by ${item.requestedBy}`
-    );
-    this.emit();
-
-    try {
-      await this.watchMedia.loadUrl(res.streamUrl);
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : 'Load error';
-      if (await this.tryFallbackWatchItemToBrowser(item, errMsg)) {
-        return;
-      }
-      await this.postWatchNotice(`Could not start stream for "${item.title}": ${errMsg}`);
-      await this.advanceWatchQueue(false);
-    }
-  }
-
-  private async advanceWatchQueue(wasSkipped: boolean): Promise<void> {
-    if (!this.isLocalWatchPartyHost()) return;
-    this.watchBrowserFallbackAttemptedForId = null;
-    const next = this.watchPartyState.queue[0];
-    if (next) {
-      this.watchPartyState = {
-        ...this.watchPartyState,
-        queue: this.watchPartyState.queue.slice(1),
-      };
-      await this.startPlayingWatchItem(next);
-      return;
-    }
-    if (window.nullmeshAPI?.isElectron) {
-      await window.nullmeshAPI.stopWatchMedia().catch(() => {});
-    }
-    this.watchMedia.clearMedia();
-    for (const ctx of this.peerCtx.values()) {
-      if (ctx.watchVideoSender) {
-        try {
-          ctx.pc.removeTrack(ctx.watchVideoSender);
-        } catch {
-          // ignore
-        }
-        ctx.watchVideoSender = null;
-      }
-    }
-    this.watchPartyState = {
-      ...this.watchPartyState,
-      nowPlaying: null,
-      paused: false,
-      queue: [],
-      videoTrackId: null,
-      videoStreamId: null,
-      startedAtMs: null,
-    };
-    await this.broadcastWatchState();
-    if (wasSkipped) {
-      await this.postWatchNotice('Skipped — Watch Party queue is now empty.');
-    }
-    this.emit();
-  }
-
-  async watchUrlWithOptions(url: string, options: WatchResolveOptions): Promise<void> {
-    if (!this.isLocalWatchPartyHost() || !window.nullmeshAPI?.isElectron) return;
-    await this.enqueueWatchTask(() =>
-      this.resolveAndQueueWatch(url, this.displayName, options)
-    );
-  }
-
-  async scrapeWatchUrl(
-    url: string,
-    options?: IframeScrapeOptions
-  ): Promise<WatchPartyScrapePreview> {
-    if (!window.nullmeshAPI?.isElectron) {
-      throw new Error('Watch Party scraping requires the NullMesh desktop app.');
-    }
-    if (!this.isLocalWatchPartyHost()) {
-      throw new Error('Only the Watch Party host can scan pages for streams.');
-    }
-    this.watchPartyBusy = true;
-    this.emit();
-    try {
-      return await window.nullmeshAPI.scrapeWatchMedia(url, options);
-    } finally {
-      this.watchPartyBusy = false;
-      this.emit();
-    }
-  }
-
-  async playScrapedWatchCandidate(candidateId: string): Promise<void> {
-    if (!this.isLocalWatchPartyHost() || !window.nullmeshAPI?.isElectron) return;
-    await this.enqueueWatchTask(async () => {
-      if (!this.isLocalWatchPartyHost() || !window.nullmeshAPI?.isElectron) return;
-      this.watchPartyBusy = true;
-      this.emit();
-      try {
-        const item = await window.nullmeshAPI.selectWatchCandidate(
-          candidateId,
-          this.displayName
-        );
-        if (!this.isLocalWatchPartyHost()) return;
-        await this.queueOrStartWatchItem(item, this.displayName);
-      } catch (err) {
-        await this.postWatchNotice(
-          `Could not play scraped stream: ${err instanceof Error ? err.message : 'Selection failed'}`
-        );
-      } finally {
-        this.watchPartyBusy = false;
-        this.emit();
-      }
-    });
-  }
-
-  private async queueOrStartWatchItem(
-    item: WatchPartyMediaItem,
-    senderName: string
-  ): Promise<void> {
-    if (!this.watchPartyState.nowPlaying) {
-      await this.startPlayingWatchItem(item);
-    } else {
-      this.watchPartyState = {
-        ...this.watchPartyState,
-        queue: [...this.watchPartyState.queue, item],
-      };
-      await this.broadcastWatchState();
-      await this.postWatchNotice(
-        `Queued #${this.watchPartyState.queue.length} in Watch Party: ${item.title} (${item.isLive ? 'LIVE' : formatDurationSec(item.durationSec)}) · by ${senderName}`
-      );
-      this.emit();
-    }
-  }
-
-  private async resolveAndQueueWatch(
-    query: string,
-    senderName: string,
-    options?: WatchResolveOptions
-  ): Promise<void> {
-    if (!this.isLocalWatchPartyHost() || !window.nullmeshAPI?.isElectron) return;
-    this.watchPartyBusy = true;
-    this.emit();
-    try {
-      const item = await window.nullmeshAPI.resolveWatchMedia(query, senderName, options);
-      if (!this.isLocalWatchPartyHost()) return;
-      await this.queueOrStartWatchItem(item, senderName);
-    } catch (err) {
-      await this.postWatchNotice(
-        `Could not pull media from "${query}": ${err instanceof Error ? err.message : 'Extract failed'}`
-      );
-    } finally {
-      this.watchPartyBusy = false;
-      this.emit();
-    }
-  }
-
-  private async handleWatchCommand(
-    cmd: ParsedWatchPartyCommand,
-    senderName: string
-  ): Promise<void> {
-    if (!this.isLocalWatchPartyHost() || !window.nullmeshAPI?.isElectron) return;
-
-    switch (cmd.command) {
-      case 'whelp': {
-        await this.postWatchNotice(
-          'Watch Party commands: !watch <url or search> | !wscrape <url or iframe> | !wbrowser <url> | !wpause | !wresume | !wskip | !wqueue | !wclear | !wstop'
-        );
-        return;
-      }
-      case 'watch': {
-        await this.resolveAndQueueWatch(cmd.query, senderName);
-        return;
-      }
-      case 'wscrape': {
-        await this.resolveAndQueueWatch(cmd.query, senderName, {
-          forceScrape: true,
-          preferBrowser: true,
-        });
-        return;
-      }
-      case 'wbrowser': {
-        await this.resolveAndQueueWatch(cmd.query, senderName, {
-          forceBrowser: true,
-        });
-        return;
-      }
-      case 'wskip': {
-        if (!this.watchPartyState.nowPlaying && this.watchPartyState.queue.length === 0) {
-          await this.postWatchNotice('Nothing is playing in Watch Party.');
-          return;
-        }
-        await this.advanceWatchQueue(true);
-        return;
-      }
-      case 'wpause': {
-        if (!this.watchPartyState.nowPlaying || this.watchPartyState.paused) return;
-        this.watchMedia.setPaused(true);
-        this.watchPartyState = { ...this.watchPartyState, paused: true };
-        await this.broadcastWatchState();
-        await this.postWatchNotice(`Watch Party paused by ${senderName}.`);
-        this.emit();
-        return;
-      }
-      case 'wresume': {
-        if (!this.watchPartyState.nowPlaying || !this.watchPartyState.paused) return;
-        this.watchMedia.setPaused(false);
-        this.watchPartyState = { ...this.watchPartyState, paused: false };
-        await this.broadcastWatchState();
-        await this.postWatchNotice(`Watch Party resumed by ${senderName}.`);
-        this.emit();
-        return;
-      }
-      case 'wqueue': {
-        const np = this.watchPartyState.nowPlaying;
-        const q = this.watchPartyState.queue;
-        if (!np && q.length === 0) {
-          await this.postWatchNotice('Watch Party queue is empty. Send !watch <link> to start.');
-          return;
-        }
-        const preview = q
-          .slice(0, 5)
-          .map((t, idx) => `${idx + 1}. ${t.title}`)
-          .join(' | ');
-        const more = q.length > 5 ? ` (+${q.length - 5} more)` : '';
-        await this.postWatchNotice(
-          `Watching: ${np ? np.title : 'Idle'}${q.length > 0 ? ` — Up Next: ${preview}${more}` : ' — Queue empty'}`
-        );
-        return;
-      }
-      case 'wclear': {
-        this.watchPartyState = { ...this.watchPartyState, queue: [] };
-        await this.broadcastWatchState();
-        await this.postWatchNotice(`Watch Party queue cleared by ${senderName}.`);
-        this.emit();
-        return;
-      }
-      case 'wstop': {
-        await this.stopWatchParty(true);
-        return;
-      }
-    }
-  }
-
   private getEffectiveStreamVolume(peerId: string): number {
     if (this.streamMuted.get(peerId) || this.hiddenStreamPeers.has(peerId)) {
       return 0;
@@ -4771,7 +3995,6 @@ export class NullMeshClient {
     const { track, trackReplaced } = await this.audio.updateConfig(patch);
     if (patch.outputDeviceId !== undefined) {
       void this.musicAudio.setOutputDevice(patch.outputDeviceId);
-      void this.watchMedia.setOutputDevice(patch.outputDeviceId);
       void this.soundboard.setOutputDevice(patch.outputDeviceId);
     }
     if (trackReplaced && track) {
@@ -4928,10 +4151,6 @@ export class NullMeshClient {
     if (this.musicBotState.active && this.musicBotState.hostPeerId === peerId) {
       this.musicBotState = createInitialMusicBotState();
       this.musicBotBusy = false;
-    }
-    if (this.watchPartyState.active && this.watchPartyState.hostPeerId === peerId) {
-      this.watchPartyState = createInitialWatchPartyState();
-      this.watchPartyBusy = false;
     }
 
     if (this.room) {
@@ -5278,7 +4497,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.45',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.46',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,
@@ -5344,12 +4563,6 @@ export class NullMeshClient {
     await this.musicAudio.stop();
     this.musicBotState = createInitialMusicBotState();
     this.musicBotBusy = false;
-    if (window.nullmeshAPI?.isElectron) {
-      await window.nullmeshAPI.stopWatchMedia().catch(() => {});
-    }
-    await this.watchMedia.stop();
-    this.watchPartyState = createInitialWatchPartyState();
-    this.watchPartyBusy = false;
     if (this.connected || this.peerCtx.size > 0) {
       this.diagLog.log('lifecycle', 'Leaving room', {
         localPeerId: this.localPeerId,

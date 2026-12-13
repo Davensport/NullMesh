@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { PlatformCaptureInfo, MusicTrackInfo, WatchPartyMediaItem } from '@nullmesh/core';
+import type { PlatformCaptureInfo, MusicTrackInfo } from '@nullmesh/core';
 import type { DesktopCaptureSourceItem } from './platformCapture.js';
 import type {
   LoopbackStartOptions,
@@ -8,12 +8,6 @@ import type {
 import type { PipeWireAudioApp } from './pipewireExclusion.js';
 import type { PublicTunnelResult } from './publicTunnel.js';
 import type { MusicBotDepsStatus, MusicBotRuntimeEvent } from './musicBot.js';
-import type { IframeScrapeOptions } from './iframeScraper.js';
-import type {
-  WatchPartyScrapePreview,
-  WatchPartyStreamResult,
-  WatchResolveOptions,
-} from './watchPartyBot.js';
 import type {
   LocalPreferences,
   LocalPreferencesLoadResult,
@@ -64,8 +58,6 @@ export interface NullMeshDesktopAPI {
   stopEmbeddedSignaling(): Promise<void>;
   startNativeAudioLoopback(options?: LoopbackStartOptions): Promise<LoopbackStartResult>;
   stopNativeAudioLoopback(): Promise<void>;
-  startWatchAudioLoopback(options?: LoopbackStartOptions): Promise<LoopbackStartResult>;
-  stopWatchAudioLoopback(): Promise<void>;
   listAudioApplications(): Promise<PipeWireAudioApp[]>;
   startPublicTunnel(port?: number): Promise<PublicTunnelResult>;
   stopPublicTunnel(): Promise<void>;
@@ -92,7 +84,6 @@ export interface NullMeshDesktopAPI {
   writeClipboardText(text: string): Promise<boolean>;
   onDeepLink(listener: (inviteUri: string) => void): () => void;
   onLoopbackPcm(listener: (pcm: Uint8Array) => void): () => void;
-  onWatchLoopbackPcm(listener: (pcm: Uint8Array) => void): () => void;
   checkMusicBotDeps(): Promise<MusicBotDepsStatus>;
   installMusicBotDeps(): Promise<MusicBotDepsStatus>;
   resolveMusicTrack(query: string, requestedBy: string): Promise<MusicTrackInfo>;
@@ -101,27 +92,6 @@ export interface NullMeshDesktopAPI {
   stopMusicTrack(): Promise<void>;
   onMusicPcm(listener: (pcm: Uint8Array) => void): () => void;
   onMusicEvent(listener: (event: MusicBotRuntimeEvent) => void): () => void;
-  resolveWatchMedia(
-    query: string,
-    requestedBy: string,
-    options?: WatchResolveOptions
-  ): Promise<WatchPartyMediaItem>;
-  scrapeWatchMedia(
-    query: string,
-    options?: IframeScrapeOptions
-  ): Promise<WatchPartyScrapePreview>;
-  selectWatchCandidate(
-    candidateId: string,
-    requestedBy: string
-  ): Promise<WatchPartyMediaItem>;
-  playWatchMedia(url: string, itemId?: string): Promise<WatchPartyStreamResult>;
-  fallbackWatchToBrowser(
-    url: string,
-    itemId?: string,
-    title?: string,
-    isolatedProfile?: boolean
-  ): Promise<WatchPartyStreamResult>;
-  stopWatchMedia(): Promise<void>;
   oneOffExport(payload: {
     suggestedFilename: string;
     content: string;
@@ -190,9 +160,6 @@ const api: NullMeshDesktopAPI = {
   startNativeAudioLoopback: (options?: LoopbackStartOptions) =>
     ipcRenderer.invoke('nullmesh:start-native-audio-loopback', options),
   stopNativeAudioLoopback: () => ipcRenderer.invoke('nullmesh:stop-native-audio-loopback'),
-  startWatchAudioLoopback: (options?: LoopbackStartOptions) =>
-    ipcRenderer.invoke('nullmesh:start-watch-audio-loopback', options),
-  stopWatchAudioLoopback: () => ipcRenderer.invoke('nullmesh:stop-watch-audio-loopback'),
   listAudioApplications: () => ipcRenderer.invoke('nullmesh:list-audio-apps'),
   startPublicTunnel: (port) => ipcRenderer.invoke('nullmesh:start-public-tunnel', port),
   stopPublicTunnel: () => ipcRenderer.invoke('nullmesh:stop-public-tunnel'),
@@ -237,11 +204,6 @@ const api: NullMeshDesktopAPI = {
     ipcRenderer.on('nullmesh:loopback-pcm', handler);
     return () => ipcRenderer.removeListener('nullmesh:loopback-pcm', handler);
   },
-  onWatchLoopbackPcm: (listener) => {
-    const handler = (_event: Electron.IpcRendererEvent, pcm: Uint8Array) => listener(pcm);
-    ipcRenderer.on('nullmesh:watch-loopback-pcm', handler);
-    return () => ipcRenderer.removeListener('nullmesh:watch-loopback-pcm', handler);
-  },
   checkMusicBotDeps: () => ipcRenderer.invoke('nullmesh:music-check-deps'),
   installMusicBotDeps: () => ipcRenderer.invoke('nullmesh:music-install-deps'),
   resolveMusicTrack: (query, requestedBy) =>
@@ -259,22 +221,6 @@ const api: NullMeshDesktopAPI = {
     ipcRenderer.on('nullmesh:music-event', handler);
     return () => ipcRenderer.removeListener('nullmesh:music-event', handler);
   },
-  resolveWatchMedia: (query, requestedBy, options) =>
-    ipcRenderer.invoke('nullmesh:watch-resolve', query, requestedBy, options),
-  scrapeWatchMedia: (query, options) =>
-    ipcRenderer.invoke('nullmesh:watch-scrape', query, options),
-  selectWatchCandidate: (candidateId, requestedBy) =>
-    ipcRenderer.invoke('nullmesh:watch-select-candidate', candidateId, requestedBy),
-  playWatchMedia: (url, itemId) => ipcRenderer.invoke('nullmesh:watch-play', url, itemId),
-  fallbackWatchToBrowser: (url, itemId, title, isolatedProfile) =>
-    ipcRenderer.invoke(
-      'nullmesh:watch-fallback-browser',
-      url,
-      itemId,
-      title,
-      isolatedProfile
-    ),
-  stopWatchMedia: () => ipcRenderer.invoke('nullmesh:watch-stop'),
   oneOffExport: (payload) => ipcRenderer.invoke('nullmesh:one-off-export', payload),
   panicWipe: (quitAfterWipe = false) => ipcRenderer.invoke('nullmesh:panic-wipe', quitAfterWipe),
 };
