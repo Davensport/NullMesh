@@ -2,6 +2,7 @@ import { ZeroizeBuffer, type WipeableStore } from './zeroize.js';
 
 export const DEFAULT_CHAT_CAPACITY = 250;
 export const MAX_CHAT_MESSAGE_BYTES = 4096;
+export const MAX_CHAT_IMAGE_BYTES = 1_200_000;
 
 export interface EphemeralChatSlot {
   id: string;
@@ -10,6 +11,7 @@ export interface EphemeralChatSlot {
   timestampMs: number;
   system: boolean;
   payload: ZeroizeBuffer;
+  imagePayload?: ZeroizeBuffer;
 }
 
 export interface EphemeralChatView {
@@ -20,6 +22,7 @@ export interface EphemeralChatView {
   system: boolean;
   text: string;
   byteLength: number;
+  imageDataUrl?: string;
 }
 
 export interface AppendMessageInput {
@@ -29,6 +32,7 @@ export interface AppendMessageInput {
   text: string;
   timestampMs?: number;
   system?: boolean;
+  imageDataUrl?: string;
 }
 
 /**
@@ -69,6 +73,22 @@ export class EphemeralChatStore implements WipeableStore {
       );
     }
 
+    let imagePayload: ZeroizeBuffer | undefined;
+    if (input.imageDataUrl !== undefined) {
+      if (!input.imageDataUrl.startsWith('data:image/')) {
+        buf.zeroize();
+        throw new RangeError('Chat image must be a data:image/ URL');
+      }
+      imagePayload = ZeroizeBuffer.fromUtf8(input.imageDataUrl);
+      if (imagePayload.byteLength > MAX_CHAT_IMAGE_BYTES) {
+        imagePayload.zeroize();
+        buf.zeroize();
+        throw new RangeError(
+          `Chat image exceeds ${MAX_CHAT_IMAGE_BYTES} bytes (${imagePayload.byteLength} bytes)`
+        );
+      }
+    }
+
     const slot: EphemeralChatSlot = {
       id: input.id,
       senderId: input.senderId,
@@ -76,6 +96,7 @@ export class EphemeralChatStore implements WipeableStore {
       timestampMs: input.timestampMs ?? Date.now(),
       system: input.system ?? false,
       payload: buf,
+      ...(imagePayload ? { imagePayload } : {}),
     };
 
     const writeIndex = (this.head + this.count) % this.capacity;
@@ -83,6 +104,7 @@ export class EphemeralChatStore implements WipeableStore {
     if (existing !== null && existing !== undefined) {
       // Explicitly zeroize evicted slot payload before overwriting
       existing.payload.zeroize();
+      existing.imagePayload?.zeroize();
     }
 
     this.slots[writeIndex] = slot;
@@ -101,7 +123,8 @@ export class EphemeralChatStore implements WipeableStore {
       timestampMs: slot.timestampMs,
       system: slot.system,
       text: input.text,
-      byteLength: buf.byteLength,
+      byteLength: buf.byteLength + (imagePayload?.byteLength ?? 0),
+      ...(input.imageDataUrl !== undefined ? { imageDataUrl: input.imageDataUrl } : {}),
     };
   }
 
@@ -111,6 +134,7 @@ export class EphemeralChatStore implements WipeableStore {
       const idx = (this.head + i) % this.capacity;
       const slot = this.slots[idx];
       if (!slot || slot.payload.isZeroed()) continue;
+      const hasImage = Boolean(slot.imagePayload && !slot.imagePayload.isZeroed());
       result.push({
         id: slot.id,
         senderId: slot.senderId,
@@ -118,7 +142,8 @@ export class EphemeralChatStore implements WipeableStore {
         timestampMs: slot.timestampMs,
         system: slot.system,
         text: slot.payload.toUtf8(),
-        byteLength: slot.payload.byteLength,
+        byteLength: slot.payload.byteLength + (hasImage ? slot.imagePayload!.byteLength : 0),
+        ...(hasImage ? { imageDataUrl: slot.imagePayload!.toUtf8() } : {}),
       });
     }
     return result;
@@ -134,6 +159,9 @@ export class EphemeralChatStore implements WipeableStore {
       const slot = this.slots[idx];
       if (slot) {
         out.push(slot.payload);
+        if (slot.imagePayload) {
+          out.push(slot.imagePayload);
+        }
       }
     }
     return out;
@@ -168,7 +196,8 @@ export class EphemeralChatStore implements WipeableStore {
     for (const msg of messages) {
       const time = new Date(msg.timestampMs).toISOString();
       const prefix = msg.system ? '[SYSTEM]' : msg.senderName;
-      lines.push(`[${time}] ${prefix}: ${msg.text}`);
+      const imgSuffix = msg.imageDataUrl ? (msg.text ? ' [image]' : '[image]') : '';
+      lines.push(`[${time}] ${prefix}: ${msg.text}${imgSuffix}`);
     }
     return lines.join('\n') + '\n';
   }
@@ -179,6 +208,9 @@ export class EphemeralChatStore implements WipeableStore {
       const slot = this.slots[i];
       if (slot) {
         bytesWiped += slot.payload.zeroize();
+        if (slot.imagePayload) {
+          bytesWiped += slot.imagePayload.zeroize();
+        }
         this.slots[i] = null;
       }
     }

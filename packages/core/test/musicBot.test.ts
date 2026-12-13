@@ -34,6 +34,10 @@ describe('YouTube Music Bot Commands & DataChannel Payloads', () => {
     expect(parseMusicCommand('!np')).toEqual({ command: 'nowplaying' });
     expect(parseMusicCommand('!nowplaying')).toEqual({ command: 'nowplaying' });
     expect(parseMusicCommand('!clear')).toEqual({ command: 'clear' });
+    expect(parseMusicCommand('!remove 2')).toEqual({ command: 'remove', index: 2 });
+    expect(parseMusicCommand('!rm 1')).toEqual({ command: 'remove', index: 1 });
+    expect(parseMusicCommand('!remove 0')).toBeNull();
+    expect(parseMusicCommand('!remove abc')).toBeNull();
     expect(parseMusicCommand('!help')).toEqual({ command: 'help' });
     expect(parseMusicCommand('!music')).toEqual({ command: 'help' });
   });

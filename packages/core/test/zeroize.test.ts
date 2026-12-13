@@ -107,4 +107,31 @@ describe('ZeroizeBuffer & EphemeralChatStore & PanicWipeRegistry', () => {
     expect(diag.count).toBe(0);
     expect(diag.list()).toEqual([]);
   });
+
+  it('stores chat images in ZeroizeBuffer and scrubs image buffers on eviction and wipe', () => {
+    const store = new EphemeralChatStore(2);
+    const samplePng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    store.push({
+      id: 'img-1',
+      senderId: 'p1',
+      senderName: 'Dylan',
+      text: 'check this out',
+      imageDataUrl: samplePng,
+    });
+
+    const bufs = store.getActiveBuffers();
+    expect(bufs.length).toBe(2);
+    const imgRaw = bufs[1]!.view();
+    expect(store.listMessages()[0]?.imageDataUrl).toBe(samplePng);
+
+    // Push two more messages to evict img-1 and confirm its image buffer is wiped
+    store.push({ id: '2', senderId: 'p2', senderName: 'Shadow', text: 'nice' });
+    store.push({ id: '3', senderId: 'p2', senderName: 'Shadow', text: 'lol', imageDataUrl: samplePng });
+    expect(imgRaw.every((b) => b === 0)).toBe(true);
+
+    const remainingImgRaw = store.getActiveBuffers().at(-1)!.view();
+    const wiped = store.wipe();
+    expect(wiped).toBeGreaterThan(samplePng.length);
+    expect(remainingImgRaw.every((b) => b === 0)).toBe(true);
+  });
 });

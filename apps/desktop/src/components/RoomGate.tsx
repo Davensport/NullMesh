@@ -36,6 +36,11 @@ interface RoomGateProps {
   onUpdateSavedPrefs?: (patch: LocalPreferences) => void;
   onExportDebugLog?: () => void;
   onJoinOrCreate: (config: JoinRoomConfig) => Promise<void>;
+  updateInfo?: {
+    updateAvailable: boolean;
+    currentVersion: string;
+    latestVersion: string | null;
+  } | null;
 }
 
 export const RoomGate: React.FC<RoomGateProps> = ({
@@ -50,6 +55,7 @@ export const RoomGate: React.FC<RoomGateProps> = ({
   onUpdateSavedPrefs,
   onExportDebugLog,
   onJoinOrCreate,
+  updateInfo,
 }) => {
   const [displayName, setDisplayName] = useState('');
   const [inviteInput, setInviteInput] = useState('');
@@ -370,9 +376,17 @@ export const RoomGate: React.FC<RoomGateProps> = ({
           <div className="gate-header">
             <div className="brand-badge">N</div>
             <div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <h1 className="gate-title">NullMesh</h1>
                 <span className="pill pill-cyan">v{__NULLMESH_VERSION__}</span>
+                {updateInfo?.updateAvailable && updateInfo.latestVersion && (
+                  <span
+                    className="pill pill-amber"
+                    title="Close NullMesh and relaunch from your shortcut to pull the latest update"
+                  >
+                    Update v{updateInfo.latestVersion} available
+                  </span>
+                )}
               </div>
               <div style={{ fontSize: 12, color: 'var(--cyan)' }}>
                 Zero-Trace · E2EE P2P Voice &amp; Stage (Up to 6 Peers)
@@ -879,11 +893,13 @@ export const RoomGate: React.FC<RoomGateProps> = ({
           </div>
           <div className="status-row">
             <span>Primary Encoder</span>
-            <span className="pill">
+            <span className={`pill ${preferredCodec === 'h264' ? 'pill-green' : ''}`}>
               <Cpu size={11} style={{ marginRight: 4, verticalAlign: 'middle' }} />
-              {topEncoder
-                ? `${topEncoder.codec.toUpperCase()} (${topEncoder.implementation})`
-                : 'AV1 WebRTC'}
+              {preferredCodec === 'h264'
+                ? 'H.264 (GPU Hardware)'
+                : preferredCodec === 'av1'
+                  ? `AV1 (${topEncoder?.codec === 'av1' && topEncoder.hardware ? topEncoder.implementation : 'WebRTC'})`
+                  : preferredCodec.toUpperCase()}
             </span>
           </div>
 

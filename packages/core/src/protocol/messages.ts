@@ -145,6 +145,15 @@ export type PeerDataChannelPayload =
       id: string;
       text: string;
       timestampMs: number;
+    }
+  | {
+      kind: 'chat-img-chunk';
+      id: string;
+      caption: string;
+      chunkIndex: number;
+      totalChunks: number;
+      data: string;
+      timestampMs: number;
     };
 
 export function isValidRoomToken(token: unknown): token is string {
@@ -207,6 +216,20 @@ export function isValidDataChannelPayload(msg: unknown): msg is PeerDataChannelP
       return (
         typeof candidate.id === 'string' &&
         typeof candidate.text === 'string' &&
+        typeof candidate.timestampMs === 'number'
+      );
+    case 'chat-img-chunk':
+      return (
+        typeof candidate.id === 'string' &&
+        typeof candidate.caption === 'string' &&
+        Number.isInteger(candidate.chunkIndex) &&
+        Number(candidate.chunkIndex) >= 0 &&
+        Number.isInteger(candidate.totalChunks) &&
+        Number(candidate.totalChunks) >= 1 &&
+        Number(candidate.totalChunks) <= 40 &&
+        Number(candidate.chunkIndex) < Number(candidate.totalChunks) &&
+        typeof candidate.data === 'string' &&
+        candidate.data.length <= 48_000 &&
         typeof candidate.timestampMs === 'number'
       );
     default:

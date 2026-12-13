@@ -253,6 +253,29 @@ describe('RoomController, ScreenShareSlotGuard, Codec & Bandwidth Controller', (
         broadcasterPeerIds: 'nm-peer1',
       })
     ).toBe(false);
+
+    expect(
+      isValidDataChannelPayload({
+        kind: 'chat-img-chunk',
+        id: 'img-1',
+        caption: 'meme',
+        chunkIndex: 0,
+        totalChunks: 2,
+        data: 'data:image/webp;base64,abc',
+        timestampMs: Date.now(),
+      })
+    ).toBe(true);
+    expect(
+      isValidDataChannelPayload({
+        kind: 'chat-img-chunk',
+        id: 'img-1',
+        caption: '',
+        chunkIndex: 2,
+        totalChunks: 2,
+        data: 'abc',
+        timestampMs: Date.now(),
+      })
+    ).toBe(false);
   });
 
   it('ranks H.264 packetization-mode=1 and Constrained Baseline/Main ahead of mode=0 and AV1', () => {

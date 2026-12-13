@@ -38,6 +38,9 @@ describe('Opt-In Local Preferences (Zero-Trace Safe)', () => {
       echoCancellation: true,
       autoGainControl: false,
       pttAccelerator: 'CommandOrControl+Shift+Space',
+      muteAccelerator: 'CommandOrControl+Shift+M',
+      deafenAccelerator: 'CommandOrControl+Shift+D',
+      soundCuesEnabled: false,
       // Sensitive / session fields must never survive sanitization
       roomSecret: 'secret-token',
       inviteUri: 'nullmesh://join?s=abc#def',
@@ -60,6 +63,9 @@ describe('Opt-In Local Preferences (Zero-Trace Safe)', () => {
       echoCancellation: true,
       autoGainControl: false,
       pttAccelerator: 'CommandOrControl+Shift+Space',
+      muteAccelerator: 'CommandOrControl+Shift+M',
+      deafenAccelerator: 'CommandOrControl+Shift+D',
+      soundCuesEnabled: false,
     });
 
     expect((cleaned as Record<string, unknown>).roomSecret).toBeUndefined();

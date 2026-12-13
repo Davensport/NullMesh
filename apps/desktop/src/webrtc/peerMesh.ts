@@ -52,6 +52,7 @@ import {
 import { AudioPipeline, type AudioPipelineConfig, type RemoteAudioKind } from './audioPipeline.js';
 import { MediaCaptureManager } from './mediaCapture.js';
 import { MusicBotAudioTrack } from './musicBotAudio.js';
+import { SoundCuePlayer, type SoundCueType } from './soundCues.js';
 import SFrameWorker from './sframeWorker.ts?worker&inline';
 import type { SFrameWorkerCommand } from './sframeWorker.js';
 
@@ -103,6 +104,7 @@ export interface MeshUiState {
   musicBotVolumePct: number;
   musicBotMuted: boolean;
   musicBotBusy: boolean;
+  soundCuesEnabled: boolean;
 }
 
 export interface JoinRoomConfig {
@@ -163,6 +165,7 @@ interface PeerConnectionContext {
     maxBitrate: number;
     maxFramerate: number;
     scaleResolutionDownBy: number;
+    active: boolean;
   } | null;
   prevOutboundBytes: number;
   prevInboundBytes: number;
@@ -180,6 +183,7 @@ export class NullMeshClient {
   readonly audio = new AudioPipeline();
   readonly capture = new MediaCaptureManager();
   readonly diagLog = new DiagnosticLogStore(2000);
+  readonly soundCues = new SoundCuePlayer();
   private readonly musicAudio = new MusicBotAudioTrack();
 
   private readonly listeners = new Set<(state: MeshUiState) => void>();
@@ -220,8 +224,23 @@ export class NullMeshClient {
   private readonly streamVolumes = new Map<string, number>();
   private readonly streamMuted = new Map<string, boolean>();
   private readonly remoteWatching = new Map<string, Set<string>>();
+  private readonly remoteWatchingUpdatedAt = new Map<string, number>();
+  private localScreenStartedAtMs = 0;
   private localWatchingIds = new Set<string>();
   private hiddenStreamPeers = new Set<string>();
+  private readonly pendingImageChunks = new Map<
+    string,
+    {
+      senderId: string;
+      senderName: string;
+      caption: string;
+      totalChunks: number;
+      timestampMs: number;
+      received: number;
+      chunks: Array<string | undefined>;
+      createdAtMs: number;
+    }
+  >();
 
   private localPeerId = randomId('nm');
   private displayName = 'Peer';
@@ -371,7 +390,19 @@ export class NullMeshClient {
       musicBotVolumePct: this.musicBotVolumePct,
       musicBotMuted: this.musicBotMuted,
       musicBotBusy: this.musicBotBusy,
+      soundCuesEnabled: this.soundCues.isEnabled(),
     };
+  }
+
+  private playSoundCue(cue: SoundCueType, alwaysPlay = false): void {
+    if (!this.connected) return;
+    if (this.audio.isDeafened() && !alwaysPlay) return;
+    this.soundCues.play(cue);
+  }
+
+  setSoundCuesEnabled(enabled: boolean): void {
+    this.soundCues.setEnabled(enabled);
+    this.emit();
   }
 
   async createOrJoinRoom(config: JoinRoomConfig): Promise<void> {
@@ -927,6 +958,7 @@ export class NullMeshClient {
               this.diagLog.log('signaling', `Peer joined: ${msg.peerId}`, {
                 epoch: this.room?.currentEpoch ?? 1,
               });
+              this.playSoundCue('peer-join');
               await this.ensurePeerContext(msg.peerId);
               await this.sendBlindSignal(msg.peerId, {
                 kind: 'hello',
@@ -1642,11 +1674,62 @@ export class NullMeshClient {
           text: payload.text,
           timestampMs: payload.timestampMs,
         });
+        if (!payload.text.trim().startsWith('!')) {
+          this.playSoundCue('chat');
+        }
         this.emit();
         if (this.isLocalMusicBotHost()) {
           const cmd = parseMusicCommand(payload.text);
           if (cmd) {
             void this.enqueueMusicTask(() => this.handleMusicCommand(cmd, senderName));
+          }
+        }
+        break;
+      }
+      case 'chat-img-chunk': {
+        const now = performance.now();
+        for (const [key, entry] of this.pendingImageChunks.entries()) {
+          if (now - entry.createdAtMs > 30_000) {
+            this.pendingImageChunks.delete(key);
+          }
+        }
+        const compositeKey = `${fromPeerId}:${payload.id}`;
+        let entry = this.pendingImageChunks.get(compositeKey);
+        if (!entry) {
+          if (this.pendingImageChunks.size >= 16) {
+            const oldestKey = this.pendingImageChunks.keys().next().value;
+            if (oldestKey) this.pendingImageChunks.delete(oldestKey);
+          }
+          entry = {
+            senderId: fromPeerId,
+            senderName: this.room?.getPeer(fromPeerId)?.displayName ?? fromPeerId,
+            caption: payload.caption,
+            totalChunks: payload.totalChunks,
+            timestampMs: payload.timestampMs,
+            received: 0,
+            chunks: new Array<string | undefined>(payload.totalChunks),
+            createdAtMs: now,
+          };
+          this.pendingImageChunks.set(compositeKey, entry);
+        }
+        if (entry.chunks[payload.chunkIndex] === undefined && payload.totalChunks === entry.totalChunks) {
+          entry.chunks[payload.chunkIndex] = payload.data;
+          entry.received++;
+        }
+        if (entry.received === entry.totalChunks) {
+          this.pendingImageChunks.delete(compositeKey);
+          const fullUrl = entry.chunks.join('');
+          if (fullUrl.startsWith('data:image/') && fullUrl.length <= 1_150_000) {
+            this.chatStore.push({
+              id: payload.id,
+              senderId: entry.senderId,
+              senderName: entry.senderName,
+              text: entry.caption,
+              timestampMs: entry.timestampMs,
+              imageDataUrl: fullUrl,
+            });
+            this.playSoundCue('chat');
+            this.emit();
           }
         }
         break;
@@ -1663,11 +1746,15 @@ export class NullMeshClient {
         break;
       }
       case 'slot-claim': {
+        const wasHolding = this.slotGuard.isHoldingSlot(payload.claim.peerId);
         const res = this.slotGuard.applyRemoteClaim(payload.claim);
         if (res.evictedPeerId === this.localPeerId) {
           this.stopScreenShare();
         }
         this.room?.updatePeer(fromPeerId, { screenSharing: res.accepted });
+        if (res.accepted && !wasHolding) {
+          this.playSoundCue('stream-start');
+        }
         this.emit();
         break;
       }
@@ -1707,6 +1794,8 @@ export class NullMeshClient {
       }
       case 'watching-streams': {
         this.remoteWatching.set(fromPeerId, new Set(payload.broadcasterPeerIds));
+        this.remoteWatchingUpdatedAt.set(fromPeerId, performance.now());
+        void this.applySenderBitrateForPeer(fromPeerId);
         this.emit();
         break;
       }
@@ -1979,6 +2068,50 @@ export class NullMeshClient {
     }
   }
 
+  async sendChatImage(imageDataUrl: string, caption = ''): Promise<void> {
+    if (!this.connected || !imageDataUrl.startsWith('data:image/') || imageDataUrl.length > 1_100_000) {
+      return;
+    }
+    const id = randomId('img');
+    const cleanCaption = caption.trim().slice(0, 500);
+    const timestampMs = Date.now();
+    this.chatStore.push({
+      id,
+      senderId: this.localPeerId,
+      senderName: this.displayName,
+      text: cleanCaption,
+      timestampMs,
+      imageDataUrl,
+    });
+    this.emit();
+
+    const chunkSize = 32_000;
+    const totalChunks = Math.max(1, Math.ceil(imageDataUrl.length / chunkSize));
+    for (let i = 0; i < totalChunks; i++) {
+      await this.broadcastDataChannel({
+        kind: 'chat-img-chunk',
+        id,
+        caption: i === 0 ? cleanCaption : '',
+        chunkIndex: i,
+        totalChunks,
+        data: imageDataUrl.slice(i * chunkSize, (i + 1) * chunkSize),
+        timestampMs,
+      });
+    }
+  }
+
+  async updateDisplayName(nextName: string): Promise<void> {
+    const clean = nextName.trim().slice(0, 32);
+    if (!clean || clean === this.displayName) return;
+    this.displayName = clean;
+    if (this.isLocalMusicBotHost()) {
+      this.musicBotState = { ...this.musicBotState, hostDisplayName: clean };
+      await this.broadcastMusicState();
+    }
+    await this.broadcastPresence();
+    this.emit();
+  }
+
   wipeChatHistory(): number {
     const bytes = this.chatStore.wipe();
     this.emit();
@@ -2055,6 +2188,7 @@ export class NullMeshClient {
           }
         };
       }
+      this.localScreenStartedAtMs = performance.now();
 
       for (const ctx of this.peerCtx.values()) {
         if (videoTrack) {
@@ -2102,6 +2236,7 @@ export class NullMeshClient {
   }
 
   async stopScreenShare(): Promise<void> {
+    this.localScreenStartedAtMs = 0;
     await this.capture.stopScreenShare();
     this.slotGuard.releaseSlot(this.localPeerId);
 
@@ -2202,9 +2337,19 @@ export class NullMeshClient {
         peerId,
         Math.max(1, this.peerCtx.size)
       );
+      const watchedSet = this.remoteWatching.get(peerId);
+      const watchedUpdatedAt = this.remoteWatchingUpdatedAt.get(peerId) ?? 0;
+      const shouldSendVideo = !(
+        this.slotGuard.isHoldingSlot(this.localPeerId) &&
+        watchedSet !== undefined &&
+        watchedUpdatedAt > this.localScreenStartedAtMs + 2500 &&
+        !watchedSet.has(this.localPeerId)
+      );
+
       const prev = ctx.lastAppliedEncoding;
       if (
         prev &&
+        prev.active === shouldSendVideo &&
         prev.maxFramerate === target.maxFramerate &&
         prev.scaleResolutionDownBy === target.scaleResolutionDownBy &&
         Math.abs(prev.maxBitrate - target.maxBitrateBps) < prev.maxBitrate * 0.05
@@ -2216,6 +2361,7 @@ export class NullMeshClient {
       if (!params.encodings || params.encodings.length === 0) {
         params.encodings = [{}];
       }
+      params.encodings[0]!.active = shouldSendVideo;
       params.encodings[0]!.maxBitrate = target.maxBitrateBps;
       params.encodings[0]!.maxFramerate = target.maxFramerate;
       params.encodings[0]!.scaleResolutionDownBy = target.scaleResolutionDownBy;
@@ -2224,6 +2370,7 @@ export class NullMeshClient {
         maxBitrate: target.maxBitrateBps,
         maxFramerate: target.maxFramerate,
         scaleResolutionDownBy: target.scaleResolutionDownBy,
+        active: shouldSendVideo,
       };
     } catch {
       // Ignore browser parameter constraints if track is closing
@@ -2232,12 +2379,14 @@ export class NullMeshClient {
 
   async setMuted(muted: boolean): Promise<void> {
     this.audio.setMuted(muted);
+    this.playSoundCue(muted ? 'mute' : 'unmute');
     await this.broadcastPresence();
     this.emit();
   }
 
   async setDeafened(deafened: boolean): Promise<void> {
     this.audio.setDeafened(deafened);
+    this.playSoundCue(deafened ? 'deafen' : 'undeafen', true);
     this.musicAudio.setLocalVolume(this.musicBotVolumePct, this.musicBotMuted, deafened);
     if (this.musicBotState.active && this.musicBotState.hostPeerId && !this.isLocalMusicBotHost()) {
       this.audio.setRemotePeerVolume(
@@ -2468,6 +2617,8 @@ export class NullMeshClient {
       ...this.musicBotState,
       nowPlaying: track,
       paused: false,
+      startedAtMs: Date.now(),
+      pausedElapsedSec: 0,
     };
     await this.broadcastMusicState();
     await this.postMusicNotice(
@@ -2496,6 +2647,8 @@ export class NullMeshClient {
       nowPlaying: null,
       paused: false,
       queue: [],
+      startedAtMs: null,
+      pausedElapsedSec: 0,
     };
     await this.broadcastMusicState();
     if (wasSkipped) {
@@ -2510,7 +2663,7 @@ export class NullMeshClient {
     switch (cmd.command) {
       case 'help': {
         await this.postMusicNotice(
-          'Commands: !play <song or link> | !skip | !pause | !resume | !queue | !np | !clear | !stop'
+          'Commands: !play <song or link> | !skip | !pause | !resume | !queue | !remove <#> | !clear | !stop'
         );
         return;
       }
@@ -2552,18 +2705,32 @@ export class NullMeshClient {
         return;
       }
       case 'pause': {
-        if (!this.musicBotState.nowPlaying) return;
+        if (!this.musicBotState.nowPlaying || this.musicBotState.paused) return;
         await window.nullmeshAPI.pauseMusicTrack(true);
-        this.musicBotState = { ...this.musicBotState, paused: true };
+        const curElapsed =
+          (this.musicBotState.pausedElapsedSec ?? 0) +
+          (this.musicBotState.startedAtMs
+            ? Math.max(0, (Date.now() - this.musicBotState.startedAtMs) / 1000)
+            : 0);
+        this.musicBotState = {
+          ...this.musicBotState,
+          paused: true,
+          startedAtMs: null,
+          pausedElapsedSec: curElapsed,
+        };
         await this.broadcastMusicState();
         await this.postMusicNotice(`Paused by ${senderName}.`);
         this.emit();
         return;
       }
       case 'resume': {
-        if (!this.musicBotState.nowPlaying) return;
+        if (!this.musicBotState.nowPlaying || !this.musicBotState.paused) return;
         await window.nullmeshAPI.pauseMusicTrack(false);
-        this.musicBotState = { ...this.musicBotState, paused: false };
+        this.musicBotState = {
+          ...this.musicBotState,
+          paused: false,
+          startedAtMs: Date.now(),
+        };
         await this.broadcastMusicState();
         await this.postMusicNotice(`Resumed by ${senderName}.`);
         this.emit();
@@ -2601,6 +2768,24 @@ export class NullMeshClient {
         this.musicBotState = { ...this.musicBotState, queue: [] };
         await this.broadcastMusicState();
         await this.postMusicNotice(`Queue cleared by ${senderName}.`);
+        this.emit();
+        return;
+      }
+      case 'remove': {
+        const idx = cmd.index - 1;
+        if (idx < 0 || idx >= this.musicBotState.queue.length) {
+          await this.postMusicNotice(
+            `Queue item #${cmd.index} does not exist (queue length: ${this.musicBotState.queue.length}).`
+          );
+          return;
+        }
+        const removedTrack = this.musicBotState.queue[idx]!;
+        this.musicBotState = {
+          ...this.musicBotState,
+          queue: this.musicBotState.queue.filter((_, i) => i !== idx),
+        };
+        await this.broadcastMusicState();
+        await this.postMusicNotice(`Removed #${cmd.index}: ${removedTrack.title} · by ${senderName}`);
         this.emit();
         return;
       }
@@ -2791,6 +2976,7 @@ export class NullMeshClient {
     this.bandwidth.removePeer(peerId);
     this.viewerQualitySelections.delete(peerId);
     this.remoteWatching.delete(peerId);
+    this.remoteWatchingUpdatedAt.delete(peerId);
     this.streamVolumes.delete(peerId);
     this.streamMuted.delete(peerId);
     this.hiddenStreamPeers.delete(peerId);
@@ -2803,6 +2989,7 @@ export class NullMeshClient {
     if (this.room) {
       const { removed, mediaEpoch } = this.room.removePeer(peerId);
       if (removed) {
+        this.playSoundCue('peer-leave');
         // Rotate SFrame epoch when a peer leaves for post-compromise forward isolation
         await this.syncSFrameEpoch(mediaEpoch, true);
       }
@@ -3143,7 +3330,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.22',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.23',
       connected: this.connected,
       signalingState: this.signalingState,
       reconnectAttempt: this.reconnectAttempt,
@@ -3267,6 +3454,9 @@ export class NullMeshClient {
     this.replayGuard.clear();
     this.viewerQualitySelections.clear();
     this.remoteWatching.clear();
+    this.remoteWatchingUpdatedAt.clear();
+    this.localScreenStartedAtMs = 0;
+    this.pendingImageChunks.clear();
     this.streamVolumes.clear();
     this.streamMuted.clear();
     this.hiddenStreamPeers.clear();

@@ -16,6 +16,8 @@ export interface MusicBotRoomState {
   queue: MusicTrackInfo[];
   musicTrackId: string | null;
   musicStreamId: string | null;
+  startedAtMs?: number | null;
+  pausedElapsedSec?: number;
 }
 
 export type ParsedMusicCommand =
@@ -27,6 +29,7 @@ export type ParsedMusicCommand =
   | { command: 'queue' }
   | { command: 'nowplaying' }
   | { command: 'clear' }
+  | { command: 'remove'; index: number }
   | { command: 'help' };
 
 export function createInitialMusicBotState(): MusicBotRoomState {
@@ -39,6 +42,8 @@ export function createInitialMusicBotState(): MusicBotRoomState {
     queue: [],
     musicTrackId: null,
     musicStreamId: null,
+    startedAtMs: null,
+    pausedElapsedSec: 0,
   };
 }
 
@@ -90,6 +95,12 @@ export function parseMusicCommand(text: string): ParsedMusicCommand | null {
       return { command: 'nowplaying' };
     case '!clear':
       return { command: 'clear' };
+    case '!remove':
+    case '!rm': {
+      const idx = Number.parseInt(arg, 10);
+      if (!Number.isInteger(idx) || idx < 1 || String(idx) !== arg.trim()) return null;
+      return { command: 'remove', index: idx };
+    }
     case '!help':
     case '!music':
       return { command: 'help' };

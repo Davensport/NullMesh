@@ -29,6 +29,9 @@ export interface LocalPreferences {
   echoCancellation?: boolean;
   autoGainControl?: boolean;
   pttAccelerator?: string;
+  muteAccelerator?: string;
+  deafenAccelerator?: string;
+  soundCuesEnabled?: boolean;
 }
 
 export interface LocalPreferencesLoadResult {
@@ -131,6 +134,14 @@ export function sanitizeLocalPreferences(raw: unknown): LocalPreferences {
 
   const pttAccelerator = sanitizeString(src.pttAccelerator, 64);
   if (pttAccelerator !== undefined) out.pttAccelerator = pttAccelerator;
+
+  const muteAccelerator = sanitizeString(src.muteAccelerator, 64);
+  if (muteAccelerator !== undefined) out.muteAccelerator = muteAccelerator;
+
+  const deafenAccelerator = sanitizeString(src.deafenAccelerator, 64);
+  if (deafenAccelerator !== undefined) out.deafenAccelerator = deafenAccelerator;
+
+  if (typeof src.soundCuesEnabled === 'boolean') out.soundCuesEnabled = src.soundCuesEnabled;
 
   return out;
 }

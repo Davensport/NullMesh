@@ -28,6 +28,14 @@ export interface NullMeshDesktopAPI {
   selectDisplaySource(sourceId: string | null): Promise<void>;
   setPttHotkey(accelerator: string | null): Promise<boolean>;
   onPttStateChange(listener: (pressed: boolean) => void): () => void;
+  setMuteHotkey(accelerator: string | null): Promise<boolean>;
+  setDeafenHotkey(accelerator: string | null): Promise<boolean>;
+  onHotkeyAction(listener: (action: 'toggle-mute' | 'toggle-deafen') => void): () => void;
+  checkForUpdate(): Promise<{
+    updateAvailable: boolean;
+    currentVersion: string;
+    latestVersion: string | null;
+  }>;
   startEmbeddedSignaling(host?: string, port?: number): Promise<EmbeddedSignalingStatus>;
   stopEmbeddedSignaling(): Promise<void>;
   startNativeAudioLoopback(options?: LoopbackStartOptions): Promise<LoopbackStartResult>;
@@ -94,6 +102,17 @@ const api: NullMeshDesktopAPI = {
     ipcRenderer.on('nullmesh:ptt-event', handler);
     return () => ipcRenderer.removeListener('nullmesh:ptt-event', handler);
   },
+  setMuteHotkey: (accelerator) => ipcRenderer.invoke('nullmesh:set-mute-hotkey', accelerator),
+  setDeafenHotkey: (accelerator) => ipcRenderer.invoke('nullmesh:set-deafen-hotkey', accelerator),
+  onHotkeyAction: (listener) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      action: 'toggle-mute' | 'toggle-deafen'
+    ) => listener(action);
+    ipcRenderer.on('nullmesh:hotkey-action', handler);
+    return () => ipcRenderer.removeListener('nullmesh:hotkey-action', handler);
+  },
+  checkForUpdate: () => ipcRenderer.invoke('nullmesh:check-update'),
   startEmbeddedSignaling: (host, port) =>
     ipcRenderer.invoke('nullmesh:start-embedded-signaling', host, port),
   stopEmbeddedSignaling: () => ipcRenderer.invoke('nullmesh:stop-embedded-signaling'),

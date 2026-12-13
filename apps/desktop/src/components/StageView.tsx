@@ -365,7 +365,7 @@ export const StageView: React.FC<StageViewProps> = ({
   onSwitchCodec,
   onReconnect,
 }) => {
-  const [showHud, setShowHud] = useState(true);
+  const [showHud, setShowHud] = useState(false);
   const [showSelfPreview, setShowSelfPreview] = useState(false);
   const [spotlightId, setSpotlightId] = useState<string | null>(null);
   const [hiddenPeerIds, setHiddenPeerIds] = useState<string[]>([]);

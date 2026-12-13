@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import https from 'node:https';
 import path from 'node:path';
 import {
   app,
@@ -58,6 +59,8 @@ let ephemeralSession: Electron.Session | null = null;
 let pendingDisplaySourceId: string | null = null;
 let embeddedSignaling: NullMeshSignalingServer | null = null;
 let registeredPttAccelerator: string | null = null;
+let registeredMuteAccelerator: string | null = null;
+let registeredDeafenAccelerator: string | null = null;
 let pttReleaseTimer: NodeJS.Timeout | null = null;
 let scrubbedOnExit = false;
 const nativeLoopback = new NativeAudioLoopbackManager();
@@ -159,6 +162,14 @@ function registerIpcHandlers(): void {
       globalShortcut.unregister(registeredPttAccelerator);
       registeredPttAccelerator = null;
     }
+    if (registeredMuteAccelerator) {
+      globalShortcut.unregister(registeredMuteAccelerator);
+      registeredMuteAccelerator = null;
+    }
+    if (registeredDeafenAccelerator) {
+      globalShortcut.unregister(registeredDeafenAccelerator);
+      registeredDeafenAccelerator = null;
+    }
     if (!accelerator) return true;
 
     try {
@@ -180,6 +191,93 @@ function registerIpcHandlers(): void {
     } catch {
       return false;
     }
+  });
+
+  const bindToggleHotkey = (
+    current: string | null,
+    accelerator: string | null,
+    action: 'toggle-mute' | 'toggle-deafen'
+  ): { ok: boolean; bound: string | null } => {
+    if (current) {
+      globalShortcut.unregister(current);
+    }
+    const clean = accelerator?.trim() ?? '';
+    if (!clean) {
+      return { ok: true, bound: null };
+    }
+    try {
+      const ok = globalShortcut.register(clean, () => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        mainWindow.webContents.send('nullmesh:hotkey-action', action);
+      });
+      return { ok, bound: ok ? clean : null };
+    } catch {
+      return { ok: false, bound: null };
+    }
+  };
+
+  ipcMain.handle('nullmesh:set-mute-hotkey', (_event, accelerator: string | null) => {
+    const res = bindToggleHotkey(registeredMuteAccelerator, accelerator, 'toggle-mute');
+    registeredMuteAccelerator = res.bound;
+    return res.ok;
+  });
+
+  ipcMain.handle('nullmesh:set-deafen-hotkey', (_event, accelerator: string | null) => {
+    const res = bindToggleHotkey(registeredDeafenAccelerator, accelerator, 'toggle-deafen');
+    registeredDeafenAccelerator = res.bound;
+    return res.ok;
+  });
+
+  ipcMain.handle('nullmesh:check-update', async () => {
+    const currentVersion = desktopPkg.version;
+    const isNewer = (latest: string, current: string): boolean => {
+      const a = latest.split('.').map((n) => Number.parseInt(n, 10) || 0);
+      const b = current.split('.').map((n) => Number.parseInt(n, 10) || 0);
+      for (let i = 0; i < Math.max(a.length, b.length); i++) {
+        const av = a[i] ?? 0;
+        const bv = b[i] ?? 0;
+        if (av !== bv) return av > bv;
+      }
+      return false;
+    };
+
+    const latestVersion = await new Promise<string | null>((resolve) => {
+      const req = https.get(
+        'https://raw.githubusercontent.com/Davensport/NullMesh/main/package.json',
+        { timeout: 4000, headers: { 'Cache-Control': 'no-store' } },
+        (res) => {
+          if (res.statusCode !== 200) {
+            res.resume();
+            resolve(null);
+            return;
+          }
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            if (body.length < 32_768) body += chunk;
+          });
+          res.on('end', () => {
+            try {
+              const parsed = JSON.parse(body) as { version?: unknown };
+              resolve(typeof parsed.version === 'string' ? parsed.version.trim() : null);
+            } catch {
+              resolve(null);
+            }
+          });
+        }
+      );
+      req.on('timeout', () => {
+        req.destroy();
+        resolve(null);
+      });
+      req.on('error', () => resolve(null));
+    });
+
+    return {
+      updateAvailable: Boolean(latestVersion && isNewer(latestVersion, currentVersion)),
+      currentVersion,
+      latestVersion,
+    };
   });
 
   ipcMain.handle(
@@ -341,6 +439,14 @@ function registerIpcHandlers(): void {
     if (registeredPttAccelerator) {
       globalShortcut.unregister(registeredPttAccelerator);
       registeredPttAccelerator = null;
+    }
+    if (registeredMuteAccelerator) {
+      globalShortcut.unregister(registeredMuteAccelerator);
+      registeredMuteAccelerator = null;
+    }
+    if (registeredDeafenAccelerator) {
+      globalShortcut.unregister(registeredDeafenAccelerator);
+      registeredDeafenAccelerator = null;
     }
 
     if (embeddedSignaling) {

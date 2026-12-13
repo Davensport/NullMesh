@@ -22,6 +22,9 @@ import {
   Square,
   Download,
   RefreshCw,
+  Pencil,
+  ListMusic,
+  X,
 } from 'lucide-react';
 import { VIDEO_PRESETS, formatDurationSec, type VideoPresetId } from '@nullmesh/core';
 import type { MeshUiState } from '../webrtc/peerMesh.js';
@@ -54,6 +57,12 @@ interface VoiceSidebarProps {
   onLeave: () => void;
   onPanicWipe: () => void;
   onReconnect?: () => void;
+  onRenameDisplayName?: (name: string) => Promise<void>;
+  updateInfo?: {
+    updateAvailable: boolean;
+    currentVersion: string;
+    latestVersion: string | null;
+  } | null;
 }
 
 export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
@@ -77,10 +86,37 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
   onLeave,
   onPanicWipe,
   onReconnect,
+  onRenameDisplayName,
+  updateInfo,
 }) => {
   const [copied, setCopied] = useState(false);
   const [streamMenuOpen, setStreamMenuOpen] = useState(false);
+  const [editingName, setEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState(state.displayName);
+  const [queueExpanded, setQueueExpanded] = useState(false);
+  const [panicArmed, setPanicArmed] = useState(false);
+  const [musicNowMs, setMusicNowMs] = useState(() => Date.now());
   const streamMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!editingName) {
+      setNameDraft(state.displayName);
+    }
+  }, [state.displayName, editingName]);
+
+  useEffect(() => {
+    if (!panicArmed) return;
+    const t = window.setTimeout(() => setPanicArmed(false), 3500);
+    return () => clearTimeout(t);
+  }, [panicArmed]);
+
+  useEffect(() => {
+    const bot = state.musicBot;
+    if (!bot.active || !bot.nowPlaying || bot.paused || !bot.startedAtMs) return;
+    setMusicNowMs(Date.now());
+    const id = window.setInterval(() => setMusicNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [state.musicBot.active, state.musicBot.nowPlaying, state.musicBot.paused, state.musicBot.startedAtMs]);
 
   useEffect(() => {
     if (!state.localScreenSharing) {
@@ -163,6 +199,27 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
           </button>
         </div>
 
+        {updateInfo?.updateAvailable && updateInfo.latestVersion && (
+          <div
+            style={{
+              marginTop: 8,
+              padding: '5px 8px',
+              borderRadius: 7,
+              background: 'rgba(240, 178, 50, 0.14)',
+              border: '1px solid rgba(240, 178, 50, 0.4)',
+              fontSize: 11,
+              color: '#f6c967',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+            }}
+            title="Close NullMesh and relaunch from your shortcut to update"
+          >
+            <span>Update v{updateInfo.latestVersion} ready</span>
+            <span style={{ opacity: 0.85 }}>Relaunch to pull</span>
+          </div>
+        )}
+
         {isReconnecting && (
           <div
             style={{
@@ -206,7 +263,70 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
           <div className="peer-row">
             <div className="peer-avatar">{state.displayName.slice(0, 2).toUpperCase()}</div>
             <div className="peer-meta">
-              <div className="peer-name">{state.displayName} (You)</div>
+              {editingName ? (
+                <form
+                  style={{ display: 'flex', gap: 4, alignItems: 'center' }}
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const clean = nameDraft.trim();
+                    if (clean && onRenameDisplayName) {
+                      void onRenameDisplayName(clean);
+                    }
+                    setEditingName(false);
+                  }}
+                >
+                  <input
+                    className="text-input"
+                    style={{ padding: '3px 6px', fontSize: 12, minWidth: 0 }}
+                    value={nameDraft}
+                    maxLength={32}
+                    autoFocus
+                    onChange={(e) => setNameDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setEditingName(false);
+                        setNameDraft(state.displayName);
+                      }
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    style={{ padding: '3px 7px', fontSize: 11 }}
+                  >
+                    Save
+                  </button>
+                </form>
+              ) : (
+                <div
+                  className="peer-name"
+                  style={{ display: 'flex', alignItems: 'center', gap: 5 }}
+                >
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {state.displayName} (You)
+                  </span>
+                  {onRenameDisplayName && (
+                    <button
+                      type="button"
+                      title="Rename yourself in this room"
+                      onClick={() => {
+                        setNameDraft(state.displayName);
+                        setEditingName(true);
+                      }}
+                      style={{
+                        background: 'none',
+                        border: 'none',
+                        color: 'var(--text-muted)',
+                        cursor: 'pointer',
+                        padding: 2,
+                        display: 'inline-flex',
+                      }}
+                    >
+                      <Pencil size={11} />
+                    </button>
+                  )}
+                </div>
+              )}
               <div className="peer-sub">
                 <span>{transmissionMode === 'ptt' ? 'PTT' : 'VAD'}</span>
                 <span>·</span>
@@ -293,6 +413,35 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
                   : 'Idle — type !play <song> in chat'}
               </div>
 
+              {np && np.durationSec !== null && np.durationSec > 0 && (() => {
+                const rawElapsed =
+                  (bot.pausedElapsedSec ?? 0) +
+                  (!bot.paused && bot.startedAtMs
+                    ? Math.max(0, (musicNowMs - bot.startedAtMs) / 1000)
+                    : 0);
+                const elapsedSec = Math.min(np.durationSec, Math.floor(rawElapsed));
+                const pct = Math.max(0, Math.min(100, (elapsedSec / np.durationSec) * 100));
+                return (
+                  <div style={{ marginTop: 5 }}>
+                    <div className="music-progress-track">
+                      <div className="music-progress-fill" style={{ width: `${pct}%` }} />
+                    </div>
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        fontSize: 10,
+                        color: 'var(--text-muted)',
+                        marginTop: 2,
+                      }}
+                    >
+                      <span>{formatDurationSec(elapsedSec)}</span>
+                      <span>{formatDurationSec(np.durationSec)}</span>
+                    </div>
+                  </div>
+                );
+              })()}
+
               <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 6 }}>
                 <button
                   type="button"
@@ -314,6 +463,16 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
                 >
                   <SkipForward size={11} />
                 </button>
+                <button
+                  type="button"
+                  className={`btn ${queueExpanded ? 'btn-primary' : 'btn-secondary'}`}
+                  style={{ padding: '3px 7px', fontSize: 11, flex: 1 }}
+                  onClick={() => setQueueExpanded((v) => !v)}
+                  title="Show or edit Music Bot queue"
+                >
+                  <ListMusic size={11} />
+                  Queue ({bot.queue.length})
+                </button>
                 {isHost && (
                   <button
                     type="button"
@@ -326,6 +485,75 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
                   </button>
                 )}
               </div>
+
+              {queueExpanded && (
+                <div className="music-queue-list">
+                  {bot.queue.length === 0 ? (
+                    <div style={{ fontSize: 11, color: 'var(--text-muted)', padding: '2px 0' }}>
+                      Queue empty — type !play &lt;song&gt; in chat
+                    </div>
+                  ) : (
+                    <>
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          marginBottom: 4,
+                        }}
+                      >
+                        <span style={{ fontSize: 10.5, color: 'var(--text-muted)', fontWeight: 700 }}>
+                          UP NEXT
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onMusicQuickCommand('!clear')}
+                          style={{
+                            background: 'none',
+                            border: 'none',
+                            color: '#ff8e92',
+                            cursor: 'pointer',
+                            fontSize: 10.5,
+                            padding: 0,
+                          }}
+                        >
+                          Clear all
+                        </button>
+                      </div>
+                      {bot.queue.map((track, idx) => (
+                        <div key={`${track.id}-${idx}`} className="music-queue-item">
+                          <span
+                            style={{
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                              flex: 1,
+                            }}
+                            title={`${track.title} (requested by ${track.requestedBy})`}
+                          >
+                            {idx + 1}. {track.title}
+                          </span>
+                          <button
+                            type="button"
+                            title="Remove from queue"
+                            onClick={() => onMusicQuickCommand(`!remove ${idx + 1}`)}
+                            style={{
+                              background: 'none',
+                              border: 'none',
+                              color: 'var(--text-muted)',
+                              cursor: 'pointer',
+                              padding: 2,
+                              display: 'inline-flex',
+                            }}
+                          >
+                            <X size={11} />
+                          </button>
+                        </div>
+                      ))}
+                    </>
+                  )}
+                </div>
+              )}
 
               <div className="volume-row" title="Music Bot Volume (independent from mics)">
                 <button
@@ -663,13 +891,20 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
 
         <button
           type="button"
-          className="btn btn-panic"
-          style={{ width: '100%', padding: '9px 12px', fontSize: 12 }}
-          onClick={onPanicWipe}
-          title="Shortcut: Ctrl+Shift+Backspace — Zeroes all keys, RAM chat, and drops all sockets"
+          className={`btn btn-panic ${panicArmed ? 'armed' : ''}`}
+          style={{ width: '100%', padding: '8px 12px', fontSize: 12 }}
+          onClick={() => {
+            if (!panicArmed) {
+              setPanicArmed(true);
+              return;
+            }
+            setPanicArmed(false);
+            onPanicWipe();
+          }}
+          title="Shortcut: Ctrl+Shift+Backspace (instant) — Click twice to wipe all keys, RAM chat & sockets"
         >
           <ShieldAlert size={15} />
-          PANIC WIPE &amp; DROP
+          {panicArmed ? 'Click again to WIPE & DROP' : 'PANIC WIPE & DROP'}
         </button>
       </div>
     </aside>

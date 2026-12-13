@@ -19,11 +19,15 @@ interface MediaSettingsModalProps {
   audioConfig: AudioPipelineConfig;
   micTestEnabled: boolean;
   pttAccelerator: string;
+  muteAccelerator: string;
+  deafenAccelerator: string;
+  soundCuesEnabled: boolean;
   rememberSettings?: boolean;
   onToggleRememberSettings?: (enabled: boolean) => Promise<void> | void;
   onClose: () => void;
   onUpdateAudioConfig: (patch: Partial<AudioPipelineConfig>) => Promise<void>;
   onToggleMicTest: (enabled: boolean) => void;
+  onToggleSoundCues: (enabled: boolean) => void;
   onUpdateMediaPrefs: (opts: {
     preferredCodec?: VideoCodecPreference;
     screenPresetId?: VideoPresetId;
@@ -32,6 +36,8 @@ interface MediaSettingsModalProps {
     maxScreenSlots?: number;
   }) => Promise<void>;
   onUpdatePttHotkey: (accel: string) => Promise<void>;
+  onUpdateMuteHotkey: (accel: string) => Promise<void>;
+  onUpdateDeafenHotkey: (accel: string) => Promise<void>;
   onExportDebugLog?: () => void;
   onStartShareWithSource: (opts: {
     sourceId: string | null;
@@ -63,18 +69,25 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
   audioConfig,
   micTestEnabled,
   pttAccelerator,
+  muteAccelerator,
+  deafenAccelerator,
+  soundCuesEnabled,
   rememberSettings = false,
   onToggleRememberSettings,
   onClose,
   onUpdateAudioConfig,
   onToggleMicTest,
+  onToggleSoundCues,
   onUpdateMediaPrefs,
   onUpdatePttHotkey,
+  onUpdateMuteHotkey,
+  onUpdateDeafenHotkey,
   onExportDebugLog,
   onStartShareWithSource,
 }) => {
   const [debugExported, setDebugExported] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'audio' | 'video'>('audio');
+  const [showAdvancedVideo, setShowAdvancedVideo] = useState(false);
   const [shareTab, setShareTab] = useState<'screen' | 'window'>('screen');
   const [sources, setSources] = useState<DesktopCaptureSourceItem[]>([]);
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
@@ -88,6 +101,20 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
     videoInputs: MediaDeviceInfo[];
   }>({ audioInputs: [], audioOutputs: [], videoInputs: [] });
   const [pttDraft, setPttDraft] = useState(pttAccelerator);
+  const [muteDraft, setMuteDraft] = useState(muteAccelerator);
+  const [deafenDraft, setDeafenDraft] = useState(deafenAccelerator);
+
+  useEffect(() => {
+    setPttDraft(pttAccelerator);
+  }, [pttAccelerator]);
+
+  useEffect(() => {
+    setMuteDraft(muteAccelerator);
+  }, [muteAccelerator]);
+
+  useEffect(() => {
+    setDeafenDraft(deafenAccelerator);
+  }, [deafenAccelerator]);
 
   const loadSourcesAndDevices = async () => {
     try {
@@ -538,6 +565,14 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                     />
                     Auto Gain Control
                   </label>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <input
+                      type="checkbox"
+                      checked={soundCuesEnabled}
+                      onChange={(e) => onToggleSoundCues(e.target.checked)}
+                    />
+                    Sound Effects (Join / Leave / Mute / Chat)
+                  </label>
                 </div>
 
                 <div
@@ -596,7 +631,7 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                 </div>
 
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                  <div className="field-group">
+                  <div className="field-group" style={{ gridColumn: '1 / -1' }}>
                     <label className="field-label">
                       VAD Threshold (
                       {audioConfig.vadThresholdDb <= -64 ? 'Open Mic' : `${audioConfig.vadThresholdDb} dB`}{' '}
@@ -613,27 +648,66 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                     />
                   </div>
 
-                  <div className="field-group">
-                    <label className="field-label">
-                      <Keyboard size={11} style={{ marginRight: 4, verticalAlign: 'middle' }} />
-                      Push-To-Talk Hotkey
-                    </label>
-                    <div className="input-row">
-                      <input
-                        className="text-input"
-                        value={pttDraft}
-                        onChange={(e) => setPttDraft(e.target.value)}
-                        placeholder="CommandOrControl+Shift+Space"
-                      />
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        onClick={() => void onUpdatePttHotkey(pttDraft)}
-                      >
-                        Bind
-                      </button>
+                  {(
+                    [
+                      {
+                        label: 'Push-To-Talk Hotkey',
+                        value: pttDraft,
+                        setValue: setPttDraft,
+                        placeholder: 'CommandOrControl+Shift+Space',
+                        onSave: onUpdatePttHotkey,
+                      },
+                      {
+                        label: 'Global Toggle Mute Hotkey',
+                        value: muteDraft,
+                        setValue: setMuteDraft,
+                        placeholder: 'CommandOrControl+Shift+M',
+                        onSave: onUpdateMuteHotkey,
+                      },
+                      {
+                        label: 'Global Toggle Deafen Hotkey',
+                        value: deafenDraft,
+                        setValue: setDeafenDraft,
+                        placeholder: 'CommandOrControl+Shift+D',
+                        onSave: onUpdateDeafenHotkey,
+                      },
+                    ] as const
+                  ).map((hk) => (
+                    <div key={hk.label} className="field-group">
+                      <label className="field-label">
+                        <Keyboard size={11} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+                        {hk.label}
+                      </label>
+                      <div className="input-row">
+                        <input
+                          className="text-input"
+                          value={hk.value}
+                          onChange={(e) => hk.setValue(e.target.value)}
+                          placeholder={hk.placeholder}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => void hk.onSave(hk.value)}
+                        >
+                          Bind
+                        </button>
+                        {hk.value && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            title="Clear hotkey"
+                            onClick={() => {
+                              hk.setValue('');
+                              void hk.onSave('');
+                            }}
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
+                  ))}
                 </div>
               </div>
             ) : (
@@ -658,14 +732,7 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                   'Default Streaming Preset'
                 )}
 
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: '1fr 1fr 1fr',
-                    gap: 10,
-                    marginTop: 14,
-                  }}
-                >
+                <div style={{ marginTop: 14 }}>
                   <div className="field-group">
                     <label className="field-label">Video Codec Priority</label>
                     <select
@@ -684,37 +751,59 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                     </select>
                   </div>
 
-                  <div className="field-group">
-                    <label className="field-label">Uplink Budget Cap (kbps)</label>
-                    <input
-                      type="number"
-                      className="text-input"
-                      value={state.bandwidthSummary.uplinkCapKbps}
-                      min={2000}
-                      max={150000}
-                      step={1000}
-                      onChange={(e) =>
-                        void onUpdateMediaPrefs({ uplinkCapKbps: Number(e.target.value) })
-                      }
-                    />
-                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ width: '100%', padding: '7px 10px', fontSize: 12, marginTop: 4 }}
+                    onClick={() => setShowAdvancedVideo((v) => !v)}
+                  >
+                    {showAdvancedVideo
+                      ? 'Hide Advanced Bandwidth & Slots'
+                      : 'Show Advanced Bandwidth & Slots'}
+                  </button>
 
-                  <div className="field-group">
-                    <label className="field-label">Concurrent Screen Slots</label>
-                    <select
-                      className="select-input"
-                      value={state.maxScreenSlots}
-                      onChange={(e) =>
-                        void onUpdateMediaPrefs({ maxScreenSlots: Number(e.target.value) })
-                      }
+                  {showAdvancedVideo && (
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: '1fr 1fr',
+                        gap: 10,
+                        marginTop: 10,
+                      }}
                     >
-                      <option value={1}>1 Concurrent Share</option>
-                      <option value={2}>2 Concurrent (Default)</option>
-                      <option value={3}>3 Concurrent Shares</option>
-                      <option value={4}>4 Concurrent Shares</option>
-                      <option value={6}>6 Concurrent (All Peers)</option>
-                    </select>
-                  </div>
+                      <div className="field-group" style={{ marginBottom: 0 }}>
+                        <label className="field-label">Uplink Budget Cap (kbps)</label>
+                        <input
+                          type="number"
+                          className="text-input"
+                          value={state.bandwidthSummary.uplinkCapKbps}
+                          min={2000}
+                          max={150000}
+                          step={1000}
+                          onChange={(e) =>
+                            void onUpdateMediaPrefs({ uplinkCapKbps: Number(e.target.value) })
+                          }
+                        />
+                      </div>
+
+                      <div className="field-group" style={{ marginBottom: 0 }}>
+                        <label className="field-label">Concurrent Screen Slots</label>
+                        <select
+                          className="select-input"
+                          value={state.maxScreenSlots}
+                          onChange={(e) =>
+                            void onUpdateMediaPrefs({ maxScreenSlots: Number(e.target.value) })
+                          }
+                        >
+                          <option value={1}>1 Concurrent Share</option>
+                          <option value={2}>2 Concurrent (Default)</option>
+                          <option value={3}>3 Concurrent Shares</option>
+                          <option value={4}>4 Concurrent Shares</option>
+                          <option value={6}>6 Concurrent (All Peers)</option>
+                        </select>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             )}

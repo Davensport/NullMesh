@@ -22,6 +22,13 @@ export const App: React.FC = () => {
     mode: 'settings' | 'share-picker';
   }>({ open: false, mode: 'settings' });
   const [pttAccelerator, setPttAccelerator] = useState('CommandOrControl+Shift+Space');
+  const [muteAccelerator, setMuteAccelerator] = useState('');
+  const [deafenAccelerator, setDeafenAccelerator] = useState('');
+  const [updateInfo, setUpdateInfo] = useState<{
+    updateAvailable: boolean;
+    currentVersion: string;
+    latestVersion: string | null;
+  } | null>(null);
   const [micTestEnabled, setMicTestEnabled] = useState(false);
   const [musicBotDepsNotice, setMusicBotDepsNotice] = useState<MusicBotDepsNotice | null>(null);
 
@@ -96,6 +103,9 @@ export const App: React.FC = () => {
           echoCancellation: cfg.echoCancellation,
           autoGainControl: cfg.autoGainControl,
           pttAccelerator,
+          muteAccelerator,
+          deafenAccelerator,
+          soundCuesEnabled: client.soundCues.isEnabled(),
           inputDeviceId: cfg.inputDeviceId ?? '',
           outputDeviceId: cfg.outputDeviceId ?? '',
           ...labels,
@@ -109,7 +119,7 @@ export const App: React.FC = () => {
         await window.nullmeshAPI.clearLocalPrefs();
       }
     },
-    [client, pttAccelerator, resolveDeviceLabels]
+    [client, pttAccelerator, muteAccelerator, deafenAccelerator, resolveDeviceLabels]
   );
 
   useEffect(() => {
@@ -156,6 +166,21 @@ export const App: React.FC = () => {
           void window.nullmeshAPI?.setPttHotkey(res.prefs.pttAccelerator);
         }
       }
+      if (res.prefs.muteAccelerator !== undefined) {
+        setMuteAccelerator(res.prefs.muteAccelerator);
+        if (res.prefs.muteAccelerator) {
+          void window.nullmeshAPI?.setMuteHotkey(res.prefs.muteAccelerator);
+        }
+      }
+      if (res.prefs.deafenAccelerator !== undefined) {
+        setDeafenAccelerator(res.prefs.deafenAccelerator);
+        if (res.prefs.deafenAccelerator) {
+          void window.nullmeshAPI?.setDeafenHotkey(res.prefs.deafenAccelerator);
+        }
+      }
+      if (res.prefs.soundCuesEnabled !== undefined) {
+        client.setSoundCuesEnabled(res.prefs.soundCuesEnabled);
+      }
     });
   }, [client]);
 
@@ -171,6 +196,10 @@ export const App: React.FC = () => {
     let unsubDeepLink: (() => void) | undefined;
     if (window.nullmeshAPI?.isElectron) {
       void window.nullmeshAPI.getPlatformInfo().then(setPlatformInfo);
+      void window.nullmeshAPI
+        .checkForUpdate()
+        .then(setUpdateInfo)
+        .catch(() => {});
       unsubDeepLink = window.nullmeshAPI.onDeepLink((inviteUri) => {
         void client.createOrJoinRoom({
           displayName: client.getSnapshot().displayName || 'Peer',
@@ -188,12 +217,22 @@ export const App: React.FC = () => {
     };
   }, [client]);
 
-  // Global PTT listener (Electron globalShortcut + in-window fallback)
+  // Global hotkeys listener (Electron globalShortcut + in-window PTT/Panic fallback)
   useEffect(() => {
     let unsubPtt: (() => void) | undefined;
+    let unsubHotkey: (() => void) | undefined;
     if (window.nullmeshAPI?.isElectron) {
       unsubPtt = window.nullmeshAPI.onPttStateChange((pressed) => {
         client.audio.setPttPressed(pressed);
+      });
+      unsubHotkey = window.nullmeshAPI.onHotkeyAction((action) => {
+        const snap = client.getSnapshot();
+        if (!snap.connected) return;
+        if (action === 'toggle-mute') {
+          void client.setMuted(!snap.localMuted);
+        } else if (action === 'toggle-deafen') {
+          void client.setDeafened(!snap.localDeafened);
+        }
       });
     }
 
@@ -218,6 +257,7 @@ export const App: React.FC = () => {
     window.addEventListener('keyup', onKeyUp);
     return () => {
       unsubPtt?.();
+      unsubHotkey?.();
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
@@ -297,12 +337,30 @@ export const App: React.FC = () => {
     });
   };
 
-  const handleBindPttHotkey = async (accel: string) => {
-    setPttAccelerator(accel);
-    if (window.nullmeshAPI?.isElectron) {
-      await window.nullmeshAPI.setPttHotkey(accel || null);
+  const bindGlobalHotkey = async (
+    kind: 'ptt' | 'mute' | 'deafen',
+    accel: string
+  ) => {
+    const clean = accel.trim();
+    if (kind === 'ptt') {
+      setPttAccelerator(clean);
+      if (window.nullmeshAPI?.isElectron) {
+        await window.nullmeshAPI.setPttHotkey(clean || null);
+      }
+      persistPrefsIfEnabled({ pttAccelerator: clean });
+    } else if (kind === 'mute') {
+      setMuteAccelerator(clean);
+      if (window.nullmeshAPI?.isElectron) {
+        await window.nullmeshAPI.setMuteHotkey(clean || null);
+      }
+      persistPrefsIfEnabled({ muteAccelerator: clean });
+    } else {
+      setDeafenAccelerator(clean);
+      if (window.nullmeshAPI?.isElectron) {
+        await window.nullmeshAPI.setDeafenHotkey(clean || null);
+      }
+      persistPrefsIfEnabled({ deafenAccelerator: clean });
     }
-    persistPrefsIfEnabled({ pttAccelerator: accel });
   };
 
   const handleOneOffExport = async (format: 'txt' | 'json') => {
@@ -351,6 +409,7 @@ export const App: React.FC = () => {
         onToggleRememberSettings={handleToggleRememberSettings}
         onUpdateSavedPrefs={(patch) => persistPrefsIfEnabled(patch)}
         onExportDebugLog={handleExportDebugLog}
+        updateInfo={updateInfo}
         onJoinOrCreate={async (cfg) => {
           if (cfg.inputDeviceId !== undefined) setInitialInputDeviceId(cfg.inputDeviceId);
           if (cfg.outputDeviceId !== undefined) setInitialOutputDeviceId(cfg.outputDeviceId);
@@ -399,6 +458,11 @@ export const App: React.FC = () => {
         onLeave={() => void client.leaveRoom()}
         onPanicWipe={() => void client.panicWipe(false)}
         onReconnect={() => void client.reconnectNow()}
+        onRenameDisplayName={async (name) => {
+          await client.updateDisplayName(name);
+          persistPrefsIfEnabled({ displayName: name.trim().slice(0, 32) });
+        }}
+        updateInfo={updateInfo}
       />
 
       <StageView
@@ -427,6 +491,7 @@ export const App: React.FC = () => {
           capacity={state.chatCapacity}
           musicBotActive={state.musicBot.active}
           onSendMessage={(txt) => client.sendChatMessage(txt)}
+          onSendImage={(dataUrl, caption) => client.sendChatImage(dataUrl, caption)}
           onWipeChat={() => {
             client.wipeChatHistory();
           }}
@@ -442,6 +507,9 @@ export const App: React.FC = () => {
         audioConfig={audioConfig}
         micTestEnabled={micTestEnabled}
         pttAccelerator={pttAccelerator}
+        muteAccelerator={muteAccelerator}
+        deafenAccelerator={deafenAccelerator}
+        soundCuesEnabled={state.soundCuesEnabled}
         onClose={() => {
           client.audio.setMicTestEnabled(false);
           setMicTestEnabled(false);
@@ -452,13 +520,19 @@ export const App: React.FC = () => {
           client.audio.setMicTestEnabled(enabled);
           setMicTestEnabled(enabled);
         }}
+        onToggleSoundCues={(enabled) => {
+          client.setSoundCuesEnabled(enabled);
+          persistPrefsIfEnabled({ soundCuesEnabled: enabled });
+        }}
         rememberSettings={rememberSettings}
         onToggleRememberSettings={(enabled) => void handleToggleRememberSettings(enabled)}
         onUpdateMediaPrefs={async (opts) => {
           await client.updateMediaPreferences(opts);
           persistPrefsIfEnabled(opts);
         }}
-        onUpdatePttHotkey={handleBindPttHotkey}
+        onUpdatePttHotkey={(accel) => bindGlobalHotkey('ptt', accel)}
+        onUpdateMuteHotkey={(accel) => bindGlobalHotkey('mute', accel)}
+        onUpdateDeafenHotkey={(accel) => bindGlobalHotkey('deafen', accel)}
         onExportDebugLog={handleExportDebugLog}
         onStartShareWithSource={async (opts) => {
           setModalState((s) => ({ ...s, open: false }));
