@@ -134,4 +134,31 @@ describe('ZeroizeBuffer & EphemeralChatStore & PanicWipeRegistry', () => {
     expect(wiped).toBeGreaterThan(samplePng.length);
     expect(remainingImgRaw.every((b) => b === 0)).toBe(true);
   });
+
+  it('tracks separate chat and music channels inside EphemeralChatStore', () => {
+    const store = new EphemeralChatStore(10);
+    store.push({ id: '1', senderId: 'p1', senderName: 'Dylan', text: 'yo hop on' });
+    store.push({
+      id: '2',
+      senderId: 'p1',
+      senderName: 'Dylan',
+      text: '!play seven nation army',
+      channel: 'music',
+    });
+    store.push({
+      id: '3',
+      senderId: 'music-bot',
+      senderName: 'Music Bot',
+      text: 'Now Playing: Seven Nation Army',
+      system: true,
+      channel: 'music',
+    });
+
+    const msgs = store.listMessages();
+    expect(msgs.map((m) => m.channel)).toEqual(['chat', 'music', 'music']);
+    expect(msgs.filter((m) => m.channel === 'chat').map((m) => m.text)).toEqual(['yo hop on']);
+    expect(msgs.filter((m) => m.channel === 'music').length).toBe(2);
+
+    store.wipe();
+  });
 });

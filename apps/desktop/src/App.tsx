@@ -595,6 +595,8 @@ export const App: React.FC = () => {
           messages={state.messages}
           capacity={state.chatCapacity}
           musicBotActive={state.musicBot.active}
+          musicBotPaused={state.musicBot.paused}
+          onStartMusicBot={() => void handleStartMusicBot()}
           onSendMessage={(txt) => client.sendChatMessage(txt)}
           onSendImage={(dataUrl, caption) => client.sendChatImage(dataUrl, caption)}
           onWipeChat={() => {

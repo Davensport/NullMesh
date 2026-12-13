@@ -1,11 +1,22 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Send, Trash2, Download, Shield, ImagePlus, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Send,
+  Trash2,
+  Download,
+  Shield,
+  ImagePlus,
+  X,
+  MessageSquare,
+  Music,
+} from 'lucide-react';
 import type { EphemeralChatView } from '@nullmesh/core';
 
 interface EphemeralChatDrawerProps {
   messages: EphemeralChatView[];
   capacity: number;
   musicBotActive?: boolean;
+  musicBotPaused?: boolean;
+  onStartMusicBot?: () => void;
   onSendMessage: (text: string) => Promise<void>;
   onSendImage: (imageDataUrl: string, caption: string) => Promise<void>;
   onWipeChat: () => void;
@@ -55,11 +66,14 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
   messages,
   capacity,
   musicBotActive = false,
+  musicBotPaused = false,
+  onStartMusicBot,
   onSendMessage,
   onSendImage,
   onWipeChat,
   onExportOneOff,
 }) => {
+  const [activeTab, setActiveTab] = useState<'chat' | 'music'>('chat');
   const [draft, setDraft] = useState('');
   const [pendingImage, setPendingImage] = useState<string | null>(null);
   const [imageError, setImageError] = useState<string | null>(null);
@@ -68,11 +82,48 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
   const listRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const chatMessages = useMemo(
+    () => messages.filter((m) => (m.channel ?? 'chat') !== 'music'),
+    [messages]
+  );
+  const musicMessages = useMemo(
+    () => messages.filter((m) => m.channel === 'music'),
+    [messages]
+  );
+
+  const [lastSeenChatCount, setLastSeenChatCount] = useState(() => chatMessages.length);
+  const [lastSeenMusicCount, setLastSeenMusicCount] = useState(() => musicMessages.length);
+
+  useEffect(() => {
+    if (activeTab === 'chat') {
+      setLastSeenChatCount(chatMessages.length);
+    }
+  }, [activeTab, chatMessages.length]);
+
+  useEffect(() => {
+    if (activeTab === 'music') {
+      setLastSeenMusicCount(musicMessages.length);
+    }
+  }, [activeTab, musicMessages.length]);
+
+  useEffect(() => {
+    if (messages.length === 0) {
+      setLastSeenChatCount(0);
+      setLastSeenMusicCount(0);
+    }
+  }, [messages.length]);
+
+  const chatUnread =
+    activeTab === 'chat' ? 0 : Math.max(0, chatMessages.length - lastSeenChatCount);
+  const musicUnread =
+    activeTab === 'music' ? 0 : Math.max(0, musicMessages.length - lastSeenMusicCount);
+  const visibleMessages = activeTab === 'music' ? musicMessages : chatMessages;
+
   useEffect(() => {
     if (listRef.current) {
       listRef.current.scrollTop = listRef.current.scrollHeight;
     }
-  }, [messages.length]);
+  }, [activeTab, visibleMessages.length]);
 
   useEffect(() => {
     if (!lightboxUrl) return;
@@ -119,7 +170,7 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (pendingImage) {
+    if (activeTab === 'chat' && pendingImage) {
       const img = pendingImage;
       const caption = draft;
       setPendingImage(null);
@@ -128,10 +179,12 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
       await onSendImage(img, caption);
       return;
     }
-    if (!draft.trim()) return;
-    const text = draft;
+    const trimmed = draft.trim();
+    if (!trimmed) return;
     setDraft('');
-    await onSendMessage(text);
+    const outbound =
+      activeTab === 'music' && !trimmed.startsWith('!') ? `!play ${trimmed}` : trimmed;
+    await onSendMessage(outbound);
   };
 
   return (
@@ -160,37 +213,135 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
         </span>
       </div>
 
+      <div className="chat-tab-bar">
+        <button
+          type="button"
+          className={`chat-tab-btn ${activeTab === 'chat' ? 'active' : ''}`}
+          onClick={() => {
+            setActiveTab('chat');
+            setLastSeenChatCount(chatMessages.length);
+          }}
+        >
+          <MessageSquare size={13} />
+          <span>Chat</span>
+          {chatUnread > 0 && <span className="chat-tab-badge">{chatUnread}</span>}
+        </button>
+        <button
+          type="button"
+          className={`chat-tab-btn ${activeTab === 'music' ? 'active' : ''}`}
+          onClick={() => {
+            setActiveTab('music');
+            setLastSeenMusicCount(musicMessages.length);
+          }}
+        >
+          <Music size={13} />
+          <span>Music Bot</span>
+          {musicBotActive && (
+            <span
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: '50%',
+                background: 'var(--green)',
+                boxShadow: '0 0 6px var(--green)',
+              }}
+            />
+          )}
+          {musicUnread > 0 && <span className="chat-tab-badge">{musicUnread}</span>}
+        </button>
+      </div>
+
       <div ref={listRef} className="chat-messages">
-        {messages.map((msg) => (
-          <div key={msg.id} className={`chat-msg ${msg.system ? 'system' : ''}`}>
-            <div className="chat-msg-meta">
-              <strong>{msg.senderName}</strong>
-              <span>{new Date(msg.timestampMs).toLocaleTimeString()}</span>
+        {visibleMessages.length === 0 && activeTab === 'music' ? (
+          <div
+            style={{
+              margin: 'auto 0',
+              padding: 16,
+              textAlign: 'center',
+              color: 'var(--text-muted)',
+              fontSize: 12,
+              lineHeight: 1.5,
+            }}
+          >
+            <Music size={22} color="#38bdf8" style={{ marginBottom: 6, opacity: 0.85 }} />
+            <div style={{ color: 'var(--text-secondary)', fontWeight: 600, marginBottom: 4 }}>
+              Music Bot Feed
             </div>
-            {msg.text && <div>{msg.text}</div>}
-            {msg.imageDataUrl && (
-              <img
-                src={msg.imageDataUrl}
-                alt={msg.text || 'Shared image'}
-                className="chat-image-thumb"
-                onClick={() => setLightboxUrl(msg.imageDataUrl ?? null)}
-                title="Click to zoom (RAM-only)"
-              />
+            <div>
+              All song requests, queues, and bot responses live here so squad chat stays clean. Type
+              a song name or YouTube URL below!
+            </div>
+            {!musicBotActive && onStartMusicBot && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ marginTop: 10, padding: '6px 12px', fontSize: 12 }}
+                onClick={onStartMusicBot}
+              >
+                <Music size={13} />
+                Summon Music Bot
+              </button>
             )}
           </div>
-        ))}
+        ) : (
+          visibleMessages.map((msg) => (
+            <div key={msg.id} className={`chat-msg ${msg.system ? 'system' : ''}`}>
+              <div className="chat-msg-meta">
+                <strong>{msg.senderName}</strong>
+                <span>{new Date(msg.timestampMs).toLocaleTimeString()}</span>
+              </div>
+              {msg.text && <div>{msg.text}</div>}
+              {msg.imageDataUrl && (
+                <img
+                  src={msg.imageDataUrl}
+                  alt={msg.text || 'Shared image'}
+                  className="chat-image-thumb"
+                  onClick={() => setLightboxUrl(msg.imageDataUrl ?? null)}
+                  title="Click to zoom (RAM-only)"
+                />
+              )}
+            </div>
+          ))
+        )}
       </div>
 
       <form className="chat-footer" onSubmit={(e) => void handleSubmit(e)}>
-        {musicBotActive && (
-          <div style={{ fontSize: 10.5, color: 'var(--cyan)', marginBottom: 4 }}>
-            Bot commands: !play · !skip · !pause · !resume · !queue · !remove # · !help
+        {activeTab === 'music' && musicBotActive && (
+          <div className="music-quick-chips">
+            <button
+              type="button"
+              className="music-chip"
+              onClick={() => void onSendMessage('!skip')}
+            >
+              !skip
+            </button>
+            <button
+              type="button"
+              className="music-chip"
+              onClick={() => void onSendMessage(musicBotPaused ? '!resume' : '!pause')}
+            >
+              {musicBotPaused ? '!resume' : '!pause'}
+            </button>
+            <button
+              type="button"
+              className="music-chip"
+              onClick={() => void onSendMessage('!queue')}
+            >
+              !queue
+            </button>
+            <button
+              type="button"
+              className="music-chip"
+              onClick={() => void onSendMessage('!help')}
+            >
+              !help
+            </button>
           </div>
         )}
-        {imageError && (
+        {imageError && activeTab === 'chat' && (
           <div style={{ fontSize: 11, color: '#ff8e92', marginBottom: 4 }}>{imageError}</div>
         )}
-        {pendingImage && (
+        {pendingImage && activeTab === 'chat' && (
           <div className="chat-image-preview">
             <img src={pendingImage} alt="Pending attachment" />
             <span style={{ fontSize: 11, color: 'var(--text-secondary)', flex: 1 }}>
@@ -219,24 +370,26 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
           }}
         />
         <div className="input-row">
-          <button
-            type="button"
-            className="btn btn-secondary"
-            style={{ padding: '7px 9px' }}
-            onClick={() => fileInputRef.current?.click()}
-            title="Attach image (or Ctrl+V / drag & drop)"
-          >
-            <ImagePlus size={14} />
-          </button>
+          {activeTab === 'chat' && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ padding: '7px 9px' }}
+              onClick={() => fileInputRef.current?.click()}
+              title="Attach image (or Ctrl+V / drag & drop)"
+            >
+              <ImagePlus size={14} />
+            </button>
+          )}
           <input
             className="text-input"
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             placeholder={
-              pendingImage
-                ? 'Optional caption...'
-                : musicBotActive
-                  ? 'Message, !play <song>, or Ctrl+V image...'
+              activeTab === 'music'
+                ? 'Type song name, YouTube URL, or !command...'
+                : pendingImage
+                  ? 'Optional caption...'
                   : 'Message peers or Ctrl+V image...'
             }
             maxLength={2000}
@@ -244,7 +397,7 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
           <button
             type="submit"
             className="btn btn-primary"
-            disabled={!draft.trim() && !pendingImage}
+            disabled={!draft.trim() && !(activeTab === 'chat' && pendingImage)}
           >
             <Send size={14} />
           </button>

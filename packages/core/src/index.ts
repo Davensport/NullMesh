@@ -12,6 +12,7 @@ export {
   EphemeralChatStore,
   DEFAULT_CHAT_CAPACITY,
   MAX_CHAT_MESSAGE_BYTES,
+  type ChatChannel,
   type EphemeralChatSlot,
   type EphemeralChatView,
   type AppendMessageInput,

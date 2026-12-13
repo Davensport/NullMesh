@@ -2114,22 +2114,21 @@ export class NullMeshClient {
     switch (payload.kind) {
       case 'chat': {
         const senderName = this.room?.getPeer(fromPeerId)?.displayName ?? fromPeerId;
+        const parsedCmd = parseMusicCommand(payload.text);
         this.chatStore.push({
           id: payload.id,
           senderId: fromPeerId,
           senderName,
           text: payload.text,
           timestampMs: payload.timestampMs,
+          channel: parsedCmd ? 'music' : 'chat',
         });
-        if (!payload.text.trim().startsWith('!')) {
+        if (!parsedCmd && !payload.text.trim().startsWith('!')) {
           this.playSoundCue('chat');
         }
         this.emit();
-        if (this.isLocalMusicBotHost()) {
-          const cmd = parseMusicCommand(payload.text);
-          if (cmd) {
-            void this.enqueueMusicTask(() => this.handleMusicCommand(cmd, senderName));
-          }
+        if (this.isLocalMusicBotHost() && parsedCmd) {
+          void this.enqueueMusicTask(() => this.handleMusicCommand(parsedCmd, senderName));
         }
         break;
       }
@@ -2276,6 +2275,7 @@ export class NullMeshClient {
           text: payload.text,
           timestampMs: payload.timestampMs,
           system: true,
+          channel: 'music',
         });
         this.emit();
         break;
@@ -2575,12 +2575,14 @@ export class NullMeshClient {
     if (!trimmed || !this.connected) return;
     const id = randomId('msg');
     const timestampMs = Date.now();
+    const parsedCmd = parseMusicCommand(trimmed);
     this.chatStore.push({
       id,
       senderId: this.localPeerId,
       senderName: this.displayName,
       text: trimmed,
       timestampMs,
+      channel: parsedCmd ? 'music' : 'chat',
     });
     this.emit();
 
@@ -2591,11 +2593,8 @@ export class NullMeshClient {
       timestampMs,
     });
 
-    if (this.isLocalMusicBotHost()) {
-      const cmd = parseMusicCommand(trimmed);
-      if (cmd) {
-        void this.enqueueMusicTask(() => this.handleMusicCommand(cmd, this.displayName));
-      }
+    if (this.isLocalMusicBotHost() && parsedCmd) {
+      void this.enqueueMusicTask(() => this.handleMusicCommand(parsedCmd, this.displayName));
     }
   }
 
@@ -3126,6 +3125,7 @@ export class NullMeshClient {
       text,
       timestampMs,
       system: true,
+      channel: 'music',
     });
     this.emit();
     await this.broadcastDataChannel({
@@ -3874,7 +3874,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.30',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.31',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,

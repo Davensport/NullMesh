@@ -4,12 +4,15 @@ export const DEFAULT_CHAT_CAPACITY = 250;
 export const MAX_CHAT_MESSAGE_BYTES = 4096;
 export const MAX_CHAT_IMAGE_BYTES = 1_200_000;
 
+export type ChatChannel = 'chat' | 'music';
+
 export interface EphemeralChatSlot {
   id: string;
   senderId: string;
   senderName: string;
   timestampMs: number;
   system: boolean;
+  channel: ChatChannel;
   payload: ZeroizeBuffer;
   imagePayload?: ZeroizeBuffer;
 }
@@ -20,6 +23,7 @@ export interface EphemeralChatView {
   senderName: string;
   timestampMs: number;
   system: boolean;
+  channel: ChatChannel;
   text: string;
   byteLength: number;
   imageDataUrl?: string;
@@ -32,6 +36,7 @@ export interface AppendMessageInput {
   text: string;
   timestampMs?: number;
   system?: boolean;
+  channel?: ChatChannel;
   imageDataUrl?: string;
 }
 
@@ -95,6 +100,7 @@ export class EphemeralChatStore implements WipeableStore {
       senderName: input.senderName,
       timestampMs: input.timestampMs ?? Date.now(),
       system: input.system ?? false,
+      channel: input.channel ?? 'chat',
       payload: buf,
       ...(imagePayload ? { imagePayload } : {}),
     };
@@ -122,6 +128,7 @@ export class EphemeralChatStore implements WipeableStore {
       senderName: slot.senderName,
       timestampMs: slot.timestampMs,
       system: slot.system,
+      channel: slot.channel,
       text: input.text,
       byteLength: buf.byteLength + (imagePayload?.byteLength ?? 0),
       ...(input.imageDataUrl !== undefined ? { imageDataUrl: input.imageDataUrl } : {}),
@@ -141,6 +148,7 @@ export class EphemeralChatStore implements WipeableStore {
         senderName: slot.senderName,
         timestampMs: slot.timestampMs,
         system: slot.system,
+        channel: slot.channel,
         text: slot.payload.toUtf8(),
         byteLength: slot.payload.byteLength + (hasImage ? slot.imagePayload!.byteLength : 0),
         ...(hasImage ? { imageDataUrl: slot.imagePayload!.toUtf8() } : {}),
