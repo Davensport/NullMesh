@@ -1,0 +1,102 @@
+@echo off
+setlocal enabledelayedexpansion
+
+set "SCRIPT_DIR=%~dp0"
+for %%I in ("%~dp0..") do set "ROOT_DIR=%%~fI"
+
+pushd "%ROOT_DIR%" || goto :fail_root
+
+set "PATH=%ProgramFiles%\nodejs;%ProgramFiles%\Git\cmd;%LOCALAPPDATA%\Programs\Git\cmd;%PATH%"
+
+where git >nul 2>&1
+if errorlevel 1 (
+  for /d %%D in ("%LOCALAPPDATA%\GitHubDesktop\app-*") do (
+    if exist "%%~fD\resources\app\git\cmd\git.exe" (
+      set "PATH=%%~fD\resources\app\git\cmd;!PATH!"
+    )
+  )
+)
+
+set "NEED_BUILD=0"
+if not exist "%ROOT_DIR%\apps\desktop\dist-electron\main.cjs" set "NEED_BUILD=1"
+if not exist "%ROOT_DIR%\apps\desktop\dist\index.html" set "NEED_BUILD=1"
+if not exist "%ROOT_DIR%\apps\desktop\dist-electron\wasapi-loopback.exe" set "NEED_BUILD=1"
+
+if exist "%ROOT_DIR%\.git" (
+  where git >nul 2>&1
+  if not errorlevel 1 (
+    set "BEFORE_SHA="
+    set "AFTER_SHA="
+    for /f "delims=" %%H in ('git rev-parse HEAD 2^>nul') do set "BEFORE_SHA=%%H"
+    git checkout -- package-lock.json >nul 2>&1
+    echo [NullMesh] Checking for updates from GitHub...
+    git pull --ff-only
+    if not errorlevel 1 (
+      for /f "delims=" %%H in ('git rev-parse HEAD 2^>nul') do set "AFTER_SHA=%%H"
+      if defined BEFORE_SHA if not "!BEFORE_SHA!"=="!AFTER_SHA!" (
+        echo [NullMesh] Updated !BEFORE_SHA:~0,7! -^> !AFTER_SHA:~0,7!, rebuilding...
+        set "NEED_BUILD=1"
+      )
+    ) else (
+      echo [NullMesh] Warning: git pull failed; launching current build.
+    )
+  )
+)
+
+where npm.cmd >nul 2>&1
+if errorlevel 1 goto :fail_node
+
+if not exist "%ROOT_DIR%\node_modules\electron\dist\electron.exe" (
+  echo [NullMesh] Installing dependencies ^(first launch takes ~1 minute^)...
+  call npm.cmd install
+  if errorlevel 1 goto :fail_install
+  if not exist "%ROOT_DIR%\node_modules\electron\dist\electron.exe" (
+    echo [NullMesh] Completing Electron binary install...
+    node "%ROOT_DIR%\node_modules\electron\install.js"
+    if errorlevel 1 goto :fail_install
+  )
+  set "NEED_BUILD=1"
+)
+
+if "!NEED_BUILD!"=="1" (
+  echo [NullMesh] Building NullMesh...
+  call npm.cmd run build
+  if errorlevel 1 goto :fail_build
+)
+
+echo [NullMesh] Launching in zero-trace RAM-only mode...
+call "%SCRIPT_DIR%launch-windows-zerotrace.cmd" %*
+if errorlevel 1 goto :fail_launch
+
+popd
+exit /b 0
+
+:fail_root
+echo [NullMesh] ERROR: Unable to enter directory "%ROOT_DIR%".
+pause
+exit /b 1
+
+:fail_node
+echo [NullMesh] ERROR: Node.js ^(npm.cmd^) was not found in PATH.
+echo Please install Node.js LTS from https://nodejs.org and re-run.
+popd >nul 2>&1
+pause
+exit /b 1
+
+:fail_install
+echo [NullMesh] ERROR: npm install failed. Check your internet connection and retry.
+popd >nul 2>&1
+pause
+exit /b 1
+
+:fail_build
+echo [NullMesh] ERROR: Build failed.
+popd >nul 2>&1
+pause
+exit /b 1
+
+:fail_launch
+echo [NullMesh] ERROR: Failed to launch Electron.
+popd >nul 2>&1
+pause
+exit /b 1
