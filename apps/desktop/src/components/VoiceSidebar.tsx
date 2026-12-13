@@ -14,8 +14,22 @@ import {
   ShieldAlert,
   LogOut,
   Volume2,
+  Music,
+  Play,
+  Pause,
+  SkipForward,
+  Square,
+  Download,
 } from 'lucide-react';
+import { formatDurationSec } from '@nullmesh/core';
 import type { MeshUiState } from '../webrtc/peerMesh.js';
+
+export interface MusicBotDepsNotice {
+  missing: Array<'yt-dlp' | 'ffmpeg'>;
+  canAutoInstall: boolean;
+  installing: boolean;
+  error?: string;
+}
 
 interface VoiceSidebarProps {
   state: MeshUiState;
@@ -26,6 +40,13 @@ interface VoiceSidebarProps {
   onToggleCamera: () => void;
   onOpenSettings: () => void;
   onPeerVolumeChange: (peerId: string, volumePct: number) => void;
+  onStartMusicBot: () => void;
+  onStopMusicBot: () => void;
+  onMusicBotVolumeChange: (volumePct: number) => void;
+  onMusicBotMuteToggle: (muted: boolean) => void;
+  onMusicQuickCommand: (commandText: string) => void;
+  onInstallMusicBotDeps?: () => void;
+  musicBotDepsNotice?: MusicBotDepsNotice | null;
   onLeave: () => void;
   onPanicWipe: () => void;
 }
@@ -39,6 +60,13 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
   onToggleCamera,
   onOpenSettings,
   onPeerVolumeChange,
+  onStartMusicBot,
+  onStopMusicBot,
+  onMusicBotVolumeChange,
+  onMusicBotMuteToggle,
+  onMusicQuickCommand,
+  onInstallMusicBotDeps,
+  musicBotDepsNotice,
   onLeave,
   onPanicWipe,
 }) => {
@@ -138,6 +166,129 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Music Bot Roster Card */}
+        {state.musicBot.active && (() => {
+          const bot = state.musicBot;
+          const isHost = bot.hostPeerId === state.localPeerId;
+          const np = bot.nowPlaying;
+          return (
+            <div
+              className={`peer-card ${np && !bot.paused ? 'speaking' : ''}`}
+              style={{
+                borderColor: 'rgba(56, 189, 248, 0.4)',
+                background: 'rgba(14, 165, 233, 0.08)',
+              }}
+            >
+              <div className="peer-row">
+                <div
+                  className="peer-avatar"
+                  style={{ background: 'rgba(14, 165, 233, 0.25)', color: '#38bdf8' }}
+                >
+                  <Music size={15} />
+                </div>
+                <div className="peer-meta">
+                  <div className="peer-name" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                    <span>Music Bot</span>
+                    <span className="pill pill-cyan">BOT</span>
+                    <span className={`pill ${bot.paused ? 'pill-amber' : np ? 'pill-green' : ''}`}>
+                      {state.musicBotBusy
+                        ? 'SEARCHING'
+                        : bot.paused
+                          ? 'PAUSED'
+                          : np
+                            ? 'PLAYING'
+                            : 'IDLE'}
+                    </span>
+                  </div>
+                  <div className="peer-sub">
+                    <span>Host: {isHost ? 'You' : (bot.hostDisplayName ?? 'Peer')}</span>
+                    {bot.queue.length > 0 && <span>· +{bot.queue.length} queued</span>}
+                  </div>
+                </div>
+              </div>
+
+              <div
+                style={{
+                  fontSize: 11.5,
+                  color: np ? 'var(--text-primary)' : 'var(--text-muted)',
+                  marginTop: 6,
+                  lineHeight: 1.35,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+                title={np ? `${np.title} — ${np.artist}` : 'Type !play <song> in chat'}
+              >
+                {np
+                  ? `${np.title} (${formatDurationSec(np.durationSec)})`
+                  : 'Idle — type !play <song> in chat'}
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ padding: '3px 7px', fontSize: 11 }}
+                  disabled={!np}
+                  onClick={() => onMusicQuickCommand(bot.paused ? '!resume' : '!pause')}
+                  title={bot.paused ? 'Resume playback' : 'Pause playback'}
+                >
+                  {bot.paused ? <Play size={11} /> : <Pause size={11} />}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ padding: '3px 7px', fontSize: 11 }}
+                  disabled={!np && bot.queue.length === 0}
+                  onClick={() => onMusicQuickCommand('!skip')}
+                  title="Skip current track"
+                >
+                  <SkipForward size={11} />
+                </button>
+                {isHost && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ padding: '3px 7px', fontSize: 11 }}
+                    onClick={onStopMusicBot}
+                    title="Dismiss Music Bot"
+                  >
+                    <Square size={10} />
+                  </button>
+                )}
+              </div>
+
+              <div className="volume-row" title="Music Bot Volume (independent from mics)">
+                <button
+                  type="button"
+                  onClick={() => onMusicBotMuteToggle(!state.musicBotMuted)}
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    color: state.musicBotMuted ? '#ff8e92' : 'inherit',
+                    padding: 0,
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                  }}
+                  title={state.musicBotMuted ? 'Unmute Music Bot' : 'Mute Music Bot'}
+                >
+                  {state.musicBotMuted ? <VolumeX size={12} /> : <Volume2 size={12} />}
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={200}
+                  value={state.musicBotMuted ? 0 : state.musicBotVolumePct}
+                  onChange={(e) => onMusicBotVolumeChange(Number(e.target.value))}
+                />
+                <span style={{ width: 34, textAlign: 'right' }}>
+                  {state.musicBotMuted ? '0%' : `${state.musicBotVolumePct}%`}
+                </span>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Remote Peers */}
         {state.peers.map((peer) => {
@@ -276,6 +427,66 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
             {state.localScreenSharing ? 'Stop' : 'Share'}
           </button>
         </div>
+
+        {musicBotDepsNotice && (
+          <div
+            style={{
+              padding: '8px 10px',
+              borderRadius: 8,
+              background: 'rgba(245, 158, 11, 0.12)',
+              border: '1px solid rgba(245, 158, 11, 0.35)',
+              fontSize: 11.5,
+              lineHeight: 1.35,
+            }}
+          >
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>
+              Music Bot host needs: {musicBotDepsNotice.missing.join(' & ')}
+            </div>
+            {musicBotDepsNotice.error && (
+              <div style={{ color: '#ff8e92', marginBottom: 4 }}>{musicBotDepsNotice.error}</div>
+            )}
+            {musicBotDepsNotice.canAutoInstall && onInstallMusicBotDeps ? (
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ width: '100%', padding: '5px 8px', fontSize: 11 }}
+                disabled={musicBotDepsNotice.installing}
+                onClick={onInstallMusicBotDeps}
+              >
+                <Download size={12} />
+                {musicBotDepsNotice.installing
+                  ? 'Installing via winget...'
+                  : '1-Click Install yt-dlp & FFmpeg'}
+              </button>
+            ) : (
+              <div style={{ color: 'var(--text-muted)' }}>
+                Install on host: <code>sudo pacman -S yt-dlp ffmpeg</code>
+              </div>
+            )}
+          </div>
+        )}
+
+        <button
+          type="button"
+          className={`btn ${state.musicBot.active && state.musicBot.hostPeerId === state.localPeerId ? 'btn-primary' : 'btn-secondary'}`}
+          style={{ width: '100%', padding: '7px 10px', fontSize: 12 }}
+          disabled={state.musicBot.active && state.musicBot.hostPeerId !== state.localPeerId}
+          onClick={() => {
+            if (state.musicBot.active && state.musicBot.hostPeerId === state.localPeerId) {
+              onStopMusicBot();
+            } else {
+              onStartMusicBot();
+            }
+          }}
+          title="Host an encrypted RAM-only YouTube Music Bot in this room"
+        >
+          <Music size={14} />
+          {state.musicBot.active
+            ? state.musicBot.hostPeerId === state.localPeerId
+              ? 'Dismiss Music Bot'
+              : `Music Bot (${state.musicBot.hostDisplayName ?? 'Active'})`
+            : 'Add Music Bot'}
+        </button>
 
         <div style={{ display: 'flex', gap: 6 }}>
           <button

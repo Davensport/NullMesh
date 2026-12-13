@@ -12,6 +12,7 @@ import {
   ScreenShareSlotGuard,
   VIDEO_PRESETS,
   ZeroizeBuffer,
+  createInitialMusicBotState,
   decryptEnvelope,
   decryptVideoFrame,
   deriveRendezvousToken,
@@ -19,12 +20,14 @@ import {
   deriveRoomSignalingKey,
   encryptEnvelope,
   encryptVideoFrame,
+  formatDurationSec,
   formatRoomInviteUri,
   generateRoomInvite,
   isPolitePeer,
   isValidDataChannelPayload,
   optimizeOpusSdp,
   orderVideoCodecs,
+  parseMusicCommand,
   parseRoomInviteDetails,
   prioritizeVideoCodecInSdp,
   type AudioProfileId,
@@ -34,7 +37,10 @@ import {
   type EphemeralChatView,
   type IceRouteType,
   type MeshBandwidthSummary,
+  type MusicBotRoomState,
+  type MusicTrackInfo,
   type PanicWipeReport,
+  type ParsedMusicCommand,
   type PeerDataChannelPayload,
   type PeerState,
   type PlatformCaptureInfo,
@@ -43,8 +49,9 @@ import {
   type VideoCodecPreference,
   type VideoPresetId,
 } from '@nullmesh/core';
-import { AudioPipeline, type AudioPipelineConfig } from './audioPipeline.js';
+import { AudioPipeline, type AudioPipelineConfig, type RemoteAudioKind } from './audioPipeline.js';
 import { MediaCaptureManager } from './mediaCapture.js';
+import { MusicBotAudioTrack } from './musicBotAudio.js';
 import SFrameWorker from './sframeWorker.ts?worker&inline';
 import type { SFrameWorkerCommand } from './sframeWorker.js';
 
@@ -90,6 +97,10 @@ export interface MeshUiState {
   screenPresetId: VideoPresetId;
   audioProfileId: AudioProfileId;
   e2eeFramesActive: boolean;
+  musicBot: MusicBotRoomState;
+  musicBotVolumePct: number;
+  musicBotMuted: boolean;
+  musicBotBusy: boolean;
 }
 
 export interface JoinRoomConfig {
@@ -138,10 +149,12 @@ interface PeerConnectionContext {
   cameraSender: RTCRtpSender | null;
   screenSender: RTCRtpSender | null;
   screenAudioSender: RTCRtpSender | null;
+  musicSender: RTCRtpSender | null;
   remoteCameraStream: MediaStream;
   remoteScreenStream: MediaStream;
   remoteAudioStream: MediaStream;
   remoteStreamAudioTrackIds: Set<string>;
+  remoteMusicTrackIds: Set<string>;
   prevOutboundBytes: number;
   prevInboundBytes: number;
   prevStatsTimestampMs: number;
@@ -158,6 +171,7 @@ export class NullMeshClient {
   readonly audio = new AudioPipeline();
   readonly capture = new MediaCaptureManager();
   readonly diagLog = new DiagnosticLogStore(2000);
+  private readonly musicAudio = new MusicBotAudioTrack();
 
   private readonly listeners = new Set<(state: MeshUiState) => void>();
   private readonly registry = new PanicWipeRegistry();
@@ -227,6 +241,13 @@ export class NullMeshClient {
 
   private statsTimer: number | null = null;
   private meterTimer: number | null = null;
+
+  private musicBotState: MusicBotRoomState = createInitialMusicBotState();
+  private musicBotVolumePct = 65;
+  private musicBotMuted = false;
+  private musicBotBusy = false;
+  private unsubscribeMusicEvent: (() => void) | null = null;
+  private musicCommandChain: Promise<void> = Promise.resolve();
 
   constructor() {
     this.registry.registerStore(this.chatStore);
@@ -321,6 +342,13 @@ export class NullMeshClient {
       screenPresetId: this.screenPresetId,
       audioProfileId: this.audioProfileId,
       e2eeFramesActive: this.e2eeFramesActive,
+      musicBot: {
+        ...this.musicBotState,
+        queue: [...this.musicBotState.queue],
+      },
+      musicBotVolumePct: this.musicBotVolumePct,
+      musicBotMuted: this.musicBotMuted,
+      musicBotBusy: this.musicBotBusy,
     };
   }
 
@@ -1008,10 +1036,12 @@ export class NullMeshClient {
       cameraSender: null,
       screenSender: null,
       screenAudioSender: null,
+      musicSender: null,
       remoteCameraStream: new MediaStream(),
       remoteScreenStream: new MediaStream(),
       remoteAudioStream: new MediaStream(),
       remoteStreamAudioTrackIds: new Set<string>(),
+      remoteMusicTrackIds: new Set<string>(),
       prevOutboundBytes: 0,
       prevInboundBytes: 0,
       prevStatsTimestampMs: 0,
@@ -1069,22 +1099,39 @@ export class NullMeshClient {
 
       const stream = ev.streams[0];
       if (ev.track.kind === 'audio') {
+        const isMusicTrack =
+          this.musicBotState.active &&
+          this.musicBotState.hostPeerId === remotePeerId &&
+          ((this.musicBotState.musicTrackId !== null &&
+            ev.track.id === this.musicBotState.musicTrackId) ||
+            (this.musicBotState.musicStreamId !== null &&
+              stream?.id === this.musicBotState.musicStreamId));
         const isStreamAudio =
+          !isMusicTrack &&
           ev.transceiver.mid !== '0' &&
           (ev.transceiver.direction === 'recvonly' ||
             ev.transceiver.currentDirection === 'recvonly' ||
             ctx.remoteAudioStream.getAudioTracks().length > 0);
-        const trackKind: 'voice' | 'stream' = isStreamAudio ? 'stream' : 'voice';
+        const trackKind: RemoteAudioKind = isMusicTrack
+          ? 'music'
+          : isStreamAudio
+            ? 'stream'
+            : 'voice';
         ctx.remoteAudioStream.addTrack(ev.track);
-        if (isStreamAudio) {
+        if (isMusicTrack) {
+          ctx.remoteMusicTrackIds.add(ev.track.id);
+        } else if (isStreamAudio) {
           ctx.remoteStreamAudioTrackIds.add(ev.track.id);
         }
-        const vol = isStreamAudio
-          ? this.getEffectiveStreamVolume(remotePeerId)
-          : (this.room?.getPeer(remotePeerId)?.localVolumePct ?? 100);
+        const vol = isMusicTrack
+          ? this.getEffectiveMusicVolume()
+          : isStreamAudio
+            ? this.getEffectiveStreamVolume(remotePeerId)
+            : (this.room?.getPeer(remotePeerId)?.localVolumePct ?? 100);
         this.audio.attachRemotePeerTrack(remotePeerId, ev.track, vol, trackKind);
         ev.track.onended = () => {
           ctx.remoteAudioStream.removeTrack(ev.track);
+          ctx.remoteMusicTrackIds.delete(ev.track.id);
           ctx.remoteStreamAudioTrackIds.delete(ev.track.id);
           this.audio.detachRemotePeerTrack(remotePeerId, ev.track.id);
           this.emit();
@@ -1163,6 +1210,14 @@ export class NullMeshClient {
         ctx.screenAudioSender = pc.addTransceiver(sysAudio, { direction: 'sendonly', streams: [screenStream] }).sender;
         this.attachSFrameTransform(ctx.screenAudioSender, 'encrypt', 'audio', remotePeerId);
       }
+    }
+
+    // Attach local Music Bot stereo track if hosting the bot
+    const musicTrack = this.musicAudio.getTrack();
+    const musicStream = this.musicAudio.getStream();
+    if (this.isLocalMusicBotHost() && musicTrack && musicStream) {
+      ctx.musicSender = pc.addTransceiver(musicTrack, { direction: 'sendonly', streams: [musicStream] }).sender;
+      this.attachSFrameTransform(ctx.musicSender, 'encrypt', 'audio', remotePeerId);
     }
 
     ctx.readyToNegotiate = true;
@@ -1313,6 +1368,12 @@ export class NullMeshClient {
           broadcasterPeerIds: Array.from(this.localWatchingIds),
         });
       }
+      if (this.isLocalMusicBotHost()) {
+        void this.sendDataChannelMessage(ctx, {
+          kind: 'music-state',
+          state: this.musicBotState,
+        });
+      }
     };
 
     dc.onmessage = async (ev) => {
@@ -1368,6 +1429,12 @@ export class NullMeshClient {
           timestampMs: payload.timestampMs,
         });
         this.emit();
+        if (this.isLocalMusicBotHost()) {
+          const cmd = parseMusicCommand(payload.text);
+          if (cmd) {
+            void this.enqueueMusicTask(() => this.handleMusicCommand(cmd, senderName));
+          }
+        }
         break;
       }
       case 'presence': {
@@ -1428,6 +1495,40 @@ export class NullMeshClient {
       }
       case 'watching-streams': {
         this.remoteWatching.set(fromPeerId, new Set(payload.broadcasterPeerIds));
+        this.emit();
+        break;
+      }
+      case 'music-state': {
+        this.musicBotState = payload.state;
+        const ctx = this.peerCtx.get(fromPeerId);
+        if (ctx && payload.state.active && payload.state.musicTrackId) {
+          const trackId = payload.state.musicTrackId;
+          const matchingTrack = ctx.remoteAudioStream
+            .getAudioTracks()
+            .find((t) => t.id === trackId);
+          if (matchingTrack) {
+            ctx.remoteStreamAudioTrackIds.delete(trackId);
+            ctx.remoteMusicTrackIds.add(trackId);
+            this.audio.reclassifyRemoteTrack(
+              fromPeerId,
+              trackId,
+              'music',
+              this.getEffectiveMusicVolume()
+            );
+          }
+        }
+        this.emit();
+        break;
+      }
+      case 'music-notice': {
+        this.chatStore.push({
+          id: payload.id,
+          senderId: 'music-bot',
+          senderName: 'Music Bot',
+          text: payload.text,
+          timestampMs: payload.timestampMs,
+          system: true,
+        });
         this.emit();
         break;
       }
@@ -1617,6 +1718,13 @@ export class NullMeshClient {
       text: trimmed,
       timestampMs,
     });
+
+    if (this.isLocalMusicBotHost()) {
+      const cmd = parseMusicCommand(trimmed);
+      if (cmd) {
+        void this.enqueueMusicTask(() => this.handleMusicCommand(cmd, this.displayName));
+      }
+    }
   }
 
   wipeChatHistory(): number {
@@ -1852,8 +1960,377 @@ export class NullMeshClient {
 
   async setDeafened(deafened: boolean): Promise<void> {
     this.audio.setDeafened(deafened);
+    this.musicAudio.setLocalVolume(this.musicBotVolumePct, this.musicBotMuted, deafened);
+    if (this.musicBotState.active && this.musicBotState.hostPeerId && !this.isLocalMusicBotHost()) {
+      this.audio.setRemotePeerVolume(
+        this.musicBotState.hostPeerId,
+        this.getEffectiveMusicVolume(),
+        'music'
+      );
+    }
     await this.broadcastPresence();
     this.emit();
+  }
+
+  private isLocalMusicBotHost(): boolean {
+    return this.musicBotState.active && this.musicBotState.hostPeerId === this.localPeerId;
+  }
+
+  private getEffectiveMusicVolume(): number {
+    if (this.musicBotMuted || this.audio.isDeafened()) {
+      return 0;
+    }
+    return this.musicBotVolumePct;
+  }
+
+  setMusicBotVolume(volumePct: number): void {
+    const clamped = Math.max(0, Math.min(200, Math.round(volumePct)));
+    this.musicBotVolumePct = clamped;
+    if (clamped > 0) {
+      this.musicBotMuted = false;
+    }
+    this.musicAudio.setLocalVolume(
+      this.musicBotVolumePct,
+      this.musicBotMuted,
+      this.audio.isDeafened()
+    );
+    if (this.musicBotState.active && this.musicBotState.hostPeerId && !this.isLocalMusicBotHost()) {
+      this.audio.setRemotePeerVolume(
+        this.musicBotState.hostPeerId,
+        this.getEffectiveMusicVolume(),
+        'music'
+      );
+    }
+    this.emit();
+  }
+
+  setMusicBotMuted(muted: boolean): void {
+    this.musicBotMuted = muted;
+    this.musicAudio.setLocalVolume(
+      this.musicBotVolumePct,
+      this.musicBotMuted,
+      this.audio.isDeafened()
+    );
+    if (this.musicBotState.active && this.musicBotState.hostPeerId && !this.isLocalMusicBotHost()) {
+      this.audio.setRemotePeerVolume(
+        this.musicBotState.hostPeerId,
+        this.getEffectiveMusicVolume(),
+        'music'
+      );
+    }
+    this.emit();
+  }
+
+  async sendMusicQuickCommand(commandText: string): Promise<void> {
+    await this.sendChatMessage(commandText);
+  }
+
+  async startMusicBot(): Promise<{
+    ok: boolean;
+    error?: string;
+    depsMissing?: Array<'yt-dlp' | 'ffmpeg'>;
+  }> {
+    if (!window.nullmeshAPI?.isElectron) {
+      return { ok: false, error: 'YouTube Music Bot requires the NullMesh desktop app.' };
+    }
+    if (this.musicBotState.active && !this.isLocalMusicBotHost()) {
+      return {
+        ok: false,
+        error: `${this.musicBotState.hostDisplayName ?? 'Another peer'} is already hosting Music Bot.`,
+      };
+    }
+    if (this.isLocalMusicBotHost()) {
+      return { ok: true };
+    }
+
+    const deps = await window.nullmeshAPI.checkMusicBotDeps();
+    if (!deps.ready) {
+      return {
+        ok: false,
+        depsMissing: deps.missing,
+        error: `Missing ${deps.missing.join(' and ')} on this PC.`,
+      };
+    }
+
+    const { track, stream } = await this.musicAudio.start({
+      volumePct: this.musicBotVolumePct,
+      muted: this.musicBotMuted,
+      deafened: this.audio.isDeafened(),
+      outputDeviceId: this.audio.getConfig().outputDeviceId,
+    });
+
+    this.unsubscribeMusicEvent?.();
+    this.unsubscribeMusicEvent = window.nullmeshAPI.onMusicEvent((ev) => {
+      if (ev.type === 'flush') {
+        this.musicAudio.flushBuffer();
+        return;
+      }
+      if (!this.isLocalMusicBotHost()) return;
+      if (ev.type === 'track-ended') {
+        void this.enqueueMusicTask(() => this.advanceMusicQueue(false));
+      } else if (ev.type === 'error') {
+        void this.enqueueMusicTask(async () => {
+          await this.postMusicNotice(`Music Bot error: ${ev.message}`);
+          await this.advanceMusicQueue(false);
+        });
+      }
+    });
+
+    this.musicBotState = {
+      active: true,
+      hostPeerId: this.localPeerId,
+      hostDisplayName: this.displayName,
+      paused: false,
+      nowPlaying: null,
+      queue: [],
+      musicTrackId: track.id,
+      musicStreamId: stream.id,
+    };
+
+    for (const ctx of this.peerCtx.values()) {
+      if (ctx.musicSender) {
+        await ctx.musicSender.replaceTrack(track);
+      } else {
+        ctx.musicSender = ctx.pc.addTransceiver(track, {
+          direction: 'sendonly',
+          streams: [stream],
+        }).sender;
+        this.attachSFrameTransform(ctx.musicSender, 'encrypt', 'audio', ctx.peerId);
+      }
+    }
+
+    await this.broadcastMusicState();
+    await this.postMusicNotice(
+      'YouTube Music Bot joined! Type !play <song or link> in chat (!help for commands).'
+    );
+    this.emit();
+    return { ok: true };
+  }
+
+  async stopMusicBot(announce = true): Promise<void> {
+    if (this.unsubscribeMusicEvent) {
+      this.unsubscribeMusicEvent();
+      this.unsubscribeMusicEvent = null;
+    }
+    if (window.nullmeshAPI?.isElectron) {
+      await window.nullmeshAPI.stopMusicTrack().catch(() => {});
+    }
+    await this.musicAudio.stop();
+
+    for (const ctx of this.peerCtx.values()) {
+      if (ctx.musicSender) {
+        try {
+          ctx.pc.removeTrack(ctx.musicSender);
+        } catch {
+          // ignore
+        }
+        ctx.musicSender = null;
+      }
+    }
+
+    const wasHost = this.isLocalMusicBotHost();
+    this.musicBotState = createInitialMusicBotState();
+    this.musicBotBusy = false;
+
+    if (wasHost) {
+      await this.broadcastMusicState();
+      if (announce) {
+        await this.postMusicNotice('Music Bot left the voice channel.');
+      }
+    }
+    this.emit();
+  }
+
+  private enqueueMusicTask(fn: () => Promise<void>): Promise<void> {
+    this.musicCommandChain = this.musicCommandChain.then(fn).catch((err) => {
+      this.diagLog.log('error', 'Music Bot command failed', {
+        message: err instanceof Error ? err.message : String(err),
+      });
+    });
+    return this.musicCommandChain;
+  }
+
+  private async broadcastMusicState(): Promise<void> {
+    await this.broadcastDataChannel({
+      kind: 'music-state',
+      state: this.musicBotState,
+    });
+  }
+
+  private async postMusicNotice(text: string): Promise<void> {
+    const id = randomId('bot');
+    const timestampMs = Date.now();
+    this.chatStore.push({
+      id,
+      senderId: 'music-bot',
+      senderName: 'Music Bot',
+      text,
+      timestampMs,
+      system: true,
+    });
+    this.emit();
+    await this.broadcastDataChannel({
+      kind: 'music-notice',
+      id,
+      text,
+      timestampMs,
+    });
+  }
+
+  private async startPlayingTrack(track: MusicTrackInfo): Promise<void> {
+    if (!window.nullmeshAPI?.isElectron || !this.isLocalMusicBotHost()) return;
+    this.musicAudio.flushBuffer();
+    const res = await window.nullmeshAPI.playMusicTrack(track.url);
+    if (!res.ok) {
+      await this.postMusicNotice(`Failed to stream "${track.title}": ${res.error ?? 'Unknown error'}`);
+      await this.advanceMusicQueue(false);
+      return;
+    }
+    this.musicBotState = {
+      ...this.musicBotState,
+      nowPlaying: track,
+      paused: false,
+    };
+    await this.broadcastMusicState();
+    await this.postMusicNotice(
+      `Now Playing: ${track.title} (${formatDurationSec(track.durationSec)}) · requested by ${track.requestedBy}`
+    );
+    this.emit();
+  }
+
+  private async advanceMusicQueue(wasSkipped: boolean): Promise<void> {
+    if (!this.isLocalMusicBotHost()) return;
+    const next = this.musicBotState.queue[0];
+    if (next) {
+      this.musicBotState = {
+        ...this.musicBotState,
+        queue: this.musicBotState.queue.slice(1),
+      };
+      await this.startPlayingTrack(next);
+      return;
+    }
+    if (window.nullmeshAPI?.isElectron) {
+      await window.nullmeshAPI.stopMusicTrack().catch(() => {});
+    }
+    this.musicAudio.flushBuffer();
+    this.musicBotState = {
+      ...this.musicBotState,
+      nowPlaying: null,
+      paused: false,
+      queue: [],
+    };
+    await this.broadcastMusicState();
+    if (wasSkipped) {
+      await this.postMusicNotice('Skipped — queue is now empty.');
+    }
+    this.emit();
+  }
+
+  private async handleMusicCommand(cmd: ParsedMusicCommand, senderName: string): Promise<void> {
+    if (!this.isLocalMusicBotHost() || !window.nullmeshAPI?.isElectron) return;
+
+    switch (cmd.command) {
+      case 'help': {
+        await this.postMusicNotice(
+          'Commands: !play <song or link> | !skip | !pause | !resume | !queue | !np | !clear | !stop'
+        );
+        return;
+      }
+      case 'play': {
+        this.musicBotBusy = true;
+        this.emit();
+        try {
+          const track = await window.nullmeshAPI.resolveMusicTrack(cmd.query, senderName);
+          if (!this.isLocalMusicBotHost()) return;
+          if (!this.musicBotState.nowPlaying) {
+            await this.startPlayingTrack(track);
+          } else {
+            this.musicBotState = {
+              ...this.musicBotState,
+              queue: [...this.musicBotState.queue, track],
+            };
+            await this.broadcastMusicState();
+            await this.postMusicNotice(
+              `Queued #${this.musicBotState.queue.length}: ${track.title} (${formatDurationSec(track.durationSec)}) · requested by ${senderName}`
+            );
+            this.emit();
+          }
+        } catch (err) {
+          await this.postMusicNotice(
+            `Could not find "${cmd.query}": ${err instanceof Error ? err.message : 'Search failed'}`
+          );
+        } finally {
+          this.musicBotBusy = false;
+          this.emit();
+        }
+        return;
+      }
+      case 'skip': {
+        if (!this.musicBotState.nowPlaying && this.musicBotState.queue.length === 0) {
+          await this.postMusicNotice('Nothing is playing right now.');
+          return;
+        }
+        await this.advanceMusicQueue(true);
+        return;
+      }
+      case 'pause': {
+        if (!this.musicBotState.nowPlaying) return;
+        await window.nullmeshAPI.pauseMusicTrack(true);
+        this.musicBotState = { ...this.musicBotState, paused: true };
+        await this.broadcastMusicState();
+        await this.postMusicNotice(`Paused by ${senderName}.`);
+        this.emit();
+        return;
+      }
+      case 'resume': {
+        if (!this.musicBotState.nowPlaying) return;
+        await window.nullmeshAPI.pauseMusicTrack(false);
+        this.musicBotState = { ...this.musicBotState, paused: false };
+        await this.broadcastMusicState();
+        await this.postMusicNotice(`Resumed by ${senderName}.`);
+        this.emit();
+        return;
+      }
+      case 'nowplaying': {
+        const np = this.musicBotState.nowPlaying;
+        if (!np) {
+          await this.postMusicNotice('Nothing is playing right now. Type !play <song> to start.');
+        } else {
+          await this.postMusicNotice(
+            `Now Playing: ${np.title} (${formatDurationSec(np.durationSec)})${this.musicBotState.paused ? ' [PAUSED]' : ''} · requested by ${np.requestedBy}`
+          );
+        }
+        return;
+      }
+      case 'queue': {
+        const np = this.musicBotState.nowPlaying;
+        const q = this.musicBotState.queue;
+        if (!np && q.length === 0) {
+          await this.postMusicNotice('Queue is empty. Type !play <song> to add music.');
+          return;
+        }
+        const preview = q
+          .slice(0, 5)
+          .map((t, idx) => `${idx + 1}. ${t.title} (${formatDurationSec(t.durationSec)})`)
+          .join(' | ');
+        const more = q.length > 5 ? ` (+${q.length - 5} more)` : '';
+        await this.postMusicNotice(
+          `Playing: ${np ? np.title : 'Idle'}${q.length > 0 ? ` — Up Next: ${preview}${more}` : ' — Queue empty'}`
+        );
+        return;
+      }
+      case 'clear': {
+        this.musicBotState = { ...this.musicBotState, queue: [] };
+        await this.broadcastMusicState();
+        await this.postMusicNotice(`Queue cleared by ${senderName}.`);
+        this.emit();
+        return;
+      }
+      case 'stop': {
+        await this.stopMusicBot(true);
+        return;
+      }
+    }
   }
 
   private getEffectiveStreamVolume(peerId: string): number {
@@ -1918,6 +2395,9 @@ export class NullMeshClient {
 
   async updateAudioConfig(patch: Partial<AudioPipelineConfig>): Promise<void> {
     const { track, trackReplaced } = await this.audio.updateConfig(patch);
+    if (patch.outputDeviceId !== undefined) {
+      void this.musicAudio.setOutputDevice(patch.outputDeviceId);
+    }
     if (trackReplaced && track) {
       for (const ctx of this.peerCtx.values()) {
         if (ctx.audioSender) {
@@ -2023,6 +2503,10 @@ export class NullMeshClient {
     this.streamMuted.delete(peerId);
     this.hiddenStreamPeers.delete(peerId);
     this.localWatchingIds.delete(peerId);
+    if (this.musicBotState.active && this.musicBotState.hostPeerId === peerId) {
+      this.musicBotState = createInitialMusicBotState();
+      this.musicBotBusy = false;
+    }
 
     if (this.room) {
       const { removed, mediaEpoch } = this.room.removePeer(peerId);
@@ -2356,7 +2840,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.16',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.17',
       connected: this.connected,
       localPeerId: this.localPeerId,
       displayName: this.displayName,
@@ -2387,6 +2871,16 @@ export class NullMeshClient {
   async leaveRoom(): Promise<void> {
     this.stopTimers();
     this.signalQueue = Promise.resolve();
+    if (this.unsubscribeMusicEvent) {
+      this.unsubscribeMusicEvent();
+      this.unsubscribeMusicEvent = null;
+    }
+    if (window.nullmeshAPI?.isElectron) {
+      await window.nullmeshAPI.stopMusicTrack().catch(() => {});
+    }
+    await this.musicAudio.stop();
+    this.musicBotState = createInitialMusicBotState();
+    this.musicBotBusy = false;
     if (this.connected || this.peerCtx.size > 0) {
       this.diagLog.log('lifecycle', 'Leaving room', {
         localPeerId: this.localPeerId,

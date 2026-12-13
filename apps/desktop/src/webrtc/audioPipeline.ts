@@ -11,11 +11,13 @@ export interface AudioPipelineConfig {
   vadThresholdDb: number; // -65 .. -15 dB (-65 = open mic)
 }
 
+export type RemoteAudioKind = 'voice' | 'stream' | 'music';
+
 interface RemoteAudioGraph {
   key: string;
   peerId: string;
   trackId: string;
-  kind: 'voice' | 'stream';
+  kind: RemoteAudioKind;
   source: MediaStreamAudioSourceNode;
   gain: GainNode;
   analyser: AnalyserNode;
@@ -376,7 +378,7 @@ export class AudioPipeline {
     remoteTrackCount: number;
     remotePlaybackModes: Array<{
       peerId: string;
-      kind: 'voice' | 'stream';
+      kind: RemoteAudioKind;
       mode: 'native-audio' | 'webaudio-boost';
       volumePct: number;
       muted: boolean;
@@ -447,7 +449,7 @@ export class AudioPipeline {
     peerId: string,
     track: MediaStreamTrack,
     volumePct = 100,
-    kind: 'voice' | 'stream' = 'voice'
+    kind: RemoteAudioKind = 'voice'
   ): void {
     const key = `${peerId}:${track.id}`;
     this.detachGraphKey(key);
@@ -504,7 +506,7 @@ export class AudioPipeline {
     peerId: string,
     stream: MediaStream,
     volumePct = 100,
-    kind: 'voice' | 'stream' = 'voice'
+    kind: RemoteAudioKind = 'voice'
   ): void {
     this.detachRemotePeerAudio(peerId);
     for (const track of stream.getAudioTracks()) {
@@ -512,10 +514,23 @@ export class AudioPipeline {
     }
   }
 
+  reclassifyRemoteTrack(
+    peerId: string,
+    trackId: string,
+    kind: RemoteAudioKind,
+    volumePct: number
+  ): void {
+    const graph = this.remotePeers.get(`${peerId}:${trackId}`);
+    if (!graph) return;
+    graph.kind = kind;
+    graph.volumePct = volumePct;
+    this.applyRemoteGraphRouting(graph);
+  }
+
   setRemotePeerVolume(
     peerId: string,
     volumePct: number,
-    kind: 'voice' | 'stream' = 'voice'
+    kind: RemoteAudioKind = 'voice'
   ): void {
     for (const graph of this.remotePeers.values()) {
       if (graph.peerId === peerId && graph.kind === kind) {

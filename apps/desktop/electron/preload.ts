@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { PlatformCaptureInfo } from '@nullmesh/core';
+import type { PlatformCaptureInfo, MusicTrackInfo } from '@nullmesh/core';
 import type { DesktopCaptureSourceItem } from './platformCapture.js';
 import type {
   LoopbackStartOptions,
@@ -7,6 +7,7 @@ import type {
 } from './nativeAudioLoopback.js';
 import type { PipeWireAudioApp } from './pipewireExclusion.js';
 import type { PublicTunnelResult } from './publicTunnel.js';
+import type { MusicBotDepsStatus, MusicBotRuntimeEvent } from './musicBot.js';
 import type {
   LocalPreferences,
   LocalPreferencesLoadResult,
@@ -41,6 +42,14 @@ export interface NullMeshDesktopAPI {
   writeClipboardText(text: string): Promise<boolean>;
   onDeepLink(listener: (inviteUri: string) => void): () => void;
   onLoopbackPcm(listener: (pcm: Uint8Array) => void): () => void;
+  checkMusicBotDeps(): Promise<MusicBotDepsStatus>;
+  installMusicBotDeps(): Promise<MusicBotDepsStatus>;
+  resolveMusicTrack(query: string, requestedBy: string): Promise<MusicTrackInfo>;
+  playMusicTrack(url: string): Promise<{ ok: boolean; playId: number; error?: string }>;
+  pauseMusicTrack(paused: boolean): Promise<void>;
+  stopMusicTrack(): Promise<void>;
+  onMusicPcm(listener: (pcm: Uint8Array) => void): () => void;
+  onMusicEvent(listener: (event: MusicBotRuntimeEvent) => void): () => void;
   oneOffExport(payload: {
     suggestedFilename: string;
     content: string;
@@ -108,6 +117,23 @@ const api: NullMeshDesktopAPI = {
     const handler = (_event: Electron.IpcRendererEvent, pcm: Uint8Array) => listener(pcm);
     ipcRenderer.on('nullmesh:loopback-pcm', handler);
     return () => ipcRenderer.removeListener('nullmesh:loopback-pcm', handler);
+  },
+  checkMusicBotDeps: () => ipcRenderer.invoke('nullmesh:music-check-deps'),
+  installMusicBotDeps: () => ipcRenderer.invoke('nullmesh:music-install-deps'),
+  resolveMusicTrack: (query, requestedBy) =>
+    ipcRenderer.invoke('nullmesh:music-resolve', query, requestedBy),
+  playMusicTrack: (url) => ipcRenderer.invoke('nullmesh:music-play', url),
+  pauseMusicTrack: (paused) => ipcRenderer.invoke('nullmesh:music-pause', paused),
+  stopMusicTrack: () => ipcRenderer.invoke('nullmesh:music-stop'),
+  onMusicPcm: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, pcm: Uint8Array) => listener(pcm);
+    ipcRenderer.on('nullmesh:music-pcm', handler);
+    return () => ipcRenderer.removeListener('nullmesh:music-pcm', handler);
+  },
+  onMusicEvent: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, ev: MusicBotRuntimeEvent) => listener(ev);
+    ipcRenderer.on('nullmesh:music-event', handler);
+    return () => ipcRenderer.removeListener('nullmesh:music-event', handler);
   },
   oneOffExport: (payload) => ipcRenderer.invoke('nullmesh:one-off-export', payload),
   panicWipe: (quitAfterWipe = false) => ipcRenderer.invoke('nullmesh:panic-wipe', quitAfterWipe),

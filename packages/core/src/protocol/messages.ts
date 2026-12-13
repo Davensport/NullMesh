@@ -1,6 +1,7 @@
 import type { EncryptedEnvelope } from '../crypto/e2ee.js';
 import type { VideoPresetId } from '../media/codecNegotiator.js';
 import type { ScreenShareSlotClaim } from '../media/slotGuard.js';
+import type { MusicBotRoomState } from '../media/musicBotCommands.js';
 
 /**
  * Plaintext signaling payloads BEFORE encryption with the room's AES-256-GCM
@@ -128,6 +129,16 @@ export type PeerDataChannelPayload =
   | {
       kind: 'watching-streams';
       broadcasterPeerIds: string[];
+    }
+  | {
+      kind: 'music-state';
+      state: MusicBotRoomState;
+    }
+  | {
+      kind: 'music-notice';
+      id: string;
+      text: string;
+      timestampMs: number;
     };
 
 export function isValidRoomToken(token: unknown): token is string {
@@ -175,6 +186,22 @@ export function isValidDataChannelPayload(msg: unknown): msg is PeerDataChannelP
       return (
         Array.isArray(candidate.broadcasterPeerIds) &&
         candidate.broadcasterPeerIds.every((id) => typeof id === 'string')
+      );
+    case 'music-state': {
+      const st = candidate.state as Record<string, unknown> | undefined;
+      return Boolean(
+        st &&
+          typeof st === 'object' &&
+          typeof st.active === 'boolean' &&
+          typeof st.paused === 'boolean' &&
+          Array.isArray(st.queue)
+      );
+    }
+    case 'music-notice':
+      return (
+        typeof candidate.id === 'string' &&
+        typeof candidate.text === 'string' &&
+        typeof candidate.timestampMs === 'number'
       );
     default:
       return false;

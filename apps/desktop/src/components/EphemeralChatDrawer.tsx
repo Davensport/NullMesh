@@ -5,6 +5,7 @@ import type { EphemeralChatView } from '@nullmesh/core';
 interface EphemeralChatDrawerProps {
   messages: EphemeralChatView[];
   capacity: number;
+  musicBotActive?: boolean;
   onSendMessage: (text: string) => Promise<void>;
   onWipeChat: () => void;
   onExportOneOff: (format: 'txt' | 'json') => Promise<void>;
@@ -13,6 +14,7 @@ interface EphemeralChatDrawerProps {
 export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
   messages,
   capacity,
+  musicBotActive = false,
   onSendMessage,
   onWipeChat,
   onExportOneOff,
@@ -62,12 +64,21 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
       </div>
 
       <form className="chat-footer" onSubmit={(e) => void handleSubmit(e)}>
+        {musicBotActive && (
+          <div style={{ fontSize: 10.5, color: 'var(--cyan)', marginBottom: 4 }}>
+            Bot commands: !play · !skip · !pause · !resume · !queue · !help
+          </div>
+        )}
         <div className="input-row">
           <input
             className="text-input"
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
-            placeholder="Message peers (encrypted P2P, zero disk)..."
+            placeholder={
+              musicBotActive
+                ? 'Message peers or type !play <song>...'
+                : 'Message peers (encrypted P2P, zero disk)...'
+            }
             maxLength={2000}
           />
           <button type="submit" className="btn btn-primary" disabled={!draft.trim()}>

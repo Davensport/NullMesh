@@ -4,7 +4,7 @@ import type { LocalPreferences } from '../electron/localPreferences.js';
 import { NullMeshClient, type MeshUiState } from './webrtc/peerMesh.js';
 import type { AudioPipelineConfig } from './webrtc/audioPipeline.js';
 import { RoomGate } from './components/RoomGate.js';
-import { VoiceSidebar } from './components/VoiceSidebar.js';
+import { VoiceSidebar, type MusicBotDepsNotice } from './components/VoiceSidebar.js';
 import { StageView } from './components/StageView.js';
 import { EphemeralChatDrawer } from './components/EphemeralChatDrawer.js';
 import { MediaSettingsModal } from './components/MediaSettingsModal.js';
@@ -23,6 +23,7 @@ export const App: React.FC = () => {
   }>({ open: false, mode: 'settings' });
   const [pttAccelerator, setPttAccelerator] = useState('CommandOrControl+Shift+Space');
   const [micTestEnabled, setMicTestEnabled] = useState(false);
+  const [musicBotDepsNotice, setMusicBotDepsNotice] = useState<MusicBotDepsNotice | null>(null);
 
   const [initialInputDeviceId, setInitialInputDeviceId] = useState(
     () => audioConfig.inputDeviceId ?? ''
@@ -222,6 +223,56 @@ export const App: React.FC = () => {
     };
   }, [client, audioConfig.transmissionMode]);
 
+  useEffect(() => {
+    if (!state.connected || state.musicBot.active) {
+      setMusicBotDepsNotice(null);
+    }
+  }, [state.connected, state.musicBot.active]);
+
+  const handleStartMusicBot = useCallback(async () => {
+    const res = await client.startMusicBot();
+    if (!res.ok) {
+      if (res.depsMissing && res.depsMissing.length > 0) {
+        const deps = window.nullmeshAPI?.isElectron
+          ? await window.nullmeshAPI.checkMusicBotDeps().catch(() => null)
+          : null;
+        setMusicBotDepsNotice({
+          missing: res.depsMissing,
+          canAutoInstall: deps?.canAutoInstall ?? false,
+          installing: false,
+        });
+      } else if (res.error) {
+        setMusicBotDepsNotice({
+          missing: [],
+          canAutoInstall: false,
+          installing: false,
+          error: res.error,
+        });
+      }
+    } else {
+      setMusicBotDepsNotice(null);
+    }
+  }, [client]);
+
+  const handleInstallMusicBotDeps = useCallback(async () => {
+    if (!window.nullmeshAPI?.isElectron) return;
+    setMusicBotDepsNotice((prev) =>
+      prev ? { ...prev, installing: true, error: undefined } : prev
+    );
+    const deps = await window.nullmeshAPI.installMusicBotDeps();
+    if (deps.ready) {
+      setMusicBotDepsNotice(null);
+      await handleStartMusicBot();
+    } else {
+      setMusicBotDepsNotice({
+        missing: deps.missing,
+        canAutoInstall: deps.canAutoInstall,
+        installing: false,
+        error: `Still missing: ${deps.missing.join(', ')}`,
+      });
+    }
+  }, [handleStartMusicBot]);
+
   const handleUpdateAudioConfig = async (patch: Partial<AudioPipelineConfig>) => {
     await client.updateAudioConfig(patch);
     const updated = client.audio.getConfig();
@@ -339,6 +390,13 @@ export const App: React.FC = () => {
         onToggleCamera={() => void client.toggleCamera()}
         onOpenSettings={() => setModalState({ open: true, mode: 'settings' })}
         onPeerVolumeChange={(pid, vol) => client.setPeerVolume(pid, vol)}
+        onStartMusicBot={() => void handleStartMusicBot()}
+        onStopMusicBot={() => void client.stopMusicBot(true)}
+        onMusicBotVolumeChange={(vol) => client.setMusicBotVolume(vol)}
+        onMusicBotMuteToggle={(muted) => client.setMusicBotMuted(muted)}
+        onMusicQuickCommand={(cmdText) => void client.sendMusicQuickCommand(cmdText)}
+        onInstallMusicBotDeps={() => void handleInstallMusicBotDeps()}
+        musicBotDepsNotice={musicBotDepsNotice}
         onLeave={() => void client.leaveRoom()}
         onPanicWipe={() => void client.panicWipe(false)}
       />
@@ -362,6 +420,7 @@ export const App: React.FC = () => {
         <EphemeralChatDrawer
           messages={state.messages}
           capacity={state.chatCapacity}
+          musicBotActive={state.musicBot.active}
           onSendMessage={(txt) => client.sendChatMessage(txt)}
           onWipeChat={() => {
             client.wipeChatHistory();

@@ -29,6 +29,7 @@ import {
   type LoopbackStartOptions,
 } from './nativeAudioLoopback.js';
 import { PublicTunnelManager } from './publicTunnel.js';
+import { MusicBotManager } from './musicBot.js';
 import {
   loadLocalPreferences,
   saveLocalPreferences,
@@ -61,6 +62,7 @@ let pttReleaseTimer: NodeJS.Timeout | null = null;
 let scrubbedOnExit = false;
 const nativeLoopback = new NativeAudioLoopbackManager();
 const publicTunnel = new PublicTunnelManager();
+const musicBot = new MusicBotManager();
 
 function performFinalScrubSync(): { scrubbedFiles: number; scrubbedBytes: number } {
   if (scrubbedOnExit) {
@@ -68,6 +70,7 @@ function performFinalScrubSync(): { scrubbedFiles: number; scrubbedBytes: number
   }
   scrubbedOnExit = true;
   nativeLoopback.stop();
+  musicBot.stop();
   publicTunnel.stop();
   globalShortcut.unregisterAll();
   const res = scrubAndRemoveDirSync(runtimeDir.dir);
@@ -253,6 +256,33 @@ function registerIpcHandlers(): void {
     nativeLoopback.stop();
   });
 
+  ipcMain.handle('nullmesh:music-check-deps', () => {
+    return musicBot.checkDependencies();
+  });
+
+  ipcMain.handle('nullmesh:music-install-deps', async () => {
+    return musicBot.installDependenciesWindows();
+  });
+
+  ipcMain.handle('nullmesh:music-resolve', async (_event, query: string, requestedBy: string) => {
+    return musicBot.resolveTrack(query, requestedBy);
+  });
+
+  ipcMain.handle('nullmesh:music-play', async (_event, url: string) => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return { ok: false, playId: 0, error: 'No active window' };
+    }
+    return musicBot.playTrack(url, mainWindow.webContents);
+  });
+
+  ipcMain.handle('nullmesh:music-pause', (_event, paused: boolean) => {
+    musicBot.setPaused(paused, mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined);
+  });
+
+  ipcMain.handle('nullmesh:music-stop', () => {
+    musicBot.stop(mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined);
+  });
+
   ipcMain.handle('nullmesh:start-public-tunnel', async (_event, port = 8443) => {
     return publicTunnel.start(port);
   });
@@ -302,6 +332,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('nullmesh:panic-wipe', async (_event, quitAfterWipe = false) => {
     nativeLoopback.stop();
+    musicBot.stop(mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined);
     publicTunnel.stop();
     if (pttReleaseTimer) {
       clearTimeout(pttReleaseTimer);
@@ -370,6 +401,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', async () => {
   nativeLoopback.stop();
+  musicBot.stop();
   publicTunnel.stop();
   if (embeddedSignaling) {
     await embeddedSignaling.destroy();

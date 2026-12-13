@@ -110,6 +110,15 @@ export {
 } from './media/captureAbstraction.js';
 
 export {
+  createInitialMusicBotState,
+  formatDurationSec,
+  parseMusicCommand,
+  type MusicTrackInfo,
+  type MusicBotRoomState,
+  type ParsedMusicCommand,
+} from './media/musicBotCommands.js';
+
+export {
   isValidRoomToken,
   isValidPeerId,
   isValidDataChannelPayload,
