@@ -50,6 +50,13 @@ export {
 } from './crypto/sframe.js';
 
 export {
+  encryptVideoFrame,
+  decryptVideoFrame,
+  isAv1Bitstream,
+  isAnnexBBitstream,
+} from './crypto/videoFraming.js';
+
+export {
   MAX_ROOM_PEERS,
   MIN_SCREEN_SLOTS,
   MAX_SCREEN_SLOTS,

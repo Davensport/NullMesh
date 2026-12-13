@@ -1,5 +1,9 @@
 /// <reference lib="webworker" />
-import { SFrameCryptoEngine } from '@nullmesh/core';
+import {
+  SFrameCryptoEngine,
+  decryptVideoFrame,
+  encryptVideoFrame,
+} from '@nullmesh/core';
 
 export type SFrameWorkerCommand =
   | {
@@ -122,7 +126,10 @@ const handleRtcTransform = (event: unknown) => {
           return;
         }
         try {
-          const encrypted = await engine.encryptFrame(bytes, scopedSenderId, headerLen);
+          const encrypted =
+            options.kind === 'video'
+              ? await encryptVideoFrame(engine, bytes, scopedSenderId)
+              : await engine.encryptFrame(bytes, scopedSenderId, headerLen);
           const outBuf = new ArrayBuffer(encrypted.byteLength);
           new Uint8Array(outBuf).set(encrypted);
           frame.data = outBuf;
@@ -146,7 +153,10 @@ const handleRtcTransform = (event: unknown) => {
           await keyQueue;
         }
         try {
-          const { frame: plain } = await engine.decryptFrame(bytes, scopedSenderId, headerLen);
+          const plain =
+            options.kind === 'video'
+              ? await decryptVideoFrame(engine, bytes, scopedSenderId)
+              : (await engine.decryptFrame(bytes, scopedSenderId, headerLen)).frame;
           const outBuf = new ArrayBuffer(plain.byteLength);
           new Uint8Array(outBuf).set(plain);
           plain.fill(0);

@@ -13,10 +13,12 @@ import {
   VIDEO_PRESETS,
   ZeroizeBuffer,
   decryptEnvelope,
+  decryptVideoFrame,
   deriveRendezvousToken,
   deriveRoomMediaKeyMaterial,
   deriveRoomSignalingKey,
   encryptEnvelope,
+  encryptVideoFrame,
   formatRoomInviteUri,
   generateRoomInvite,
   isPolitePeer,
@@ -1025,10 +1027,19 @@ export class NullMeshClient {
           this.audio.detachRemotePeerTrack(remotePeerId, ev.track.id);
         };
       } else {
+        for (const t of ctx.remoteScreenStream.getTracks()) {
+          if (t.readyState === 'ended') ctx.remoteScreenStream.removeTrack(t);
+        }
+        for (const t of ctx.remoteCameraStream.getTracks()) {
+          if (t.readyState === 'ended') ctx.remoteCameraStream.removeTrack(t);
+        }
+        const peer = this.room?.getPeer(remotePeerId);
+        const labelLower = ev.track.label.toLowerCase();
         const isScreenTrack =
-          this.room?.getPeer(remotePeerId)?.screenSharing ||
-          ev.track.label.toLowerCase().includes('screen') ||
-          ev.track.label.toLowerCase().includes('window') ||
+          Boolean(peer?.screenSharing) ||
+          !peer?.cameraActive ||
+          labelLower.includes('screen') ||
+          labelLower.includes('window') ||
           (stream && stream.id !== ctx.remoteCameraStream.id && ctx.remoteCameraStream.getVideoTracks().length > 0);
 
         if (isScreenTrack) {
@@ -1075,6 +1086,7 @@ export class NullMeshClient {
       ctx.cameraSender = pc.addTrack(camTrack, camStream);
       this.applyCodecPreferences(ctx.cameraSender);
       this.attachSFrameTransform(ctx.cameraSender, 'encrypt', 'video', remotePeerId);
+      this.attachTransceiverReceiverDecrypt(pc, ctx.cameraSender, 'video', remotePeerId);
     }
 
     // Attach screen share if active
@@ -1084,10 +1096,12 @@ export class NullMeshClient {
       ctx.screenSender = pc.addTrack(screenTrack, screenStream);
       this.applyCodecPreferences(ctx.screenSender);
       this.attachSFrameTransform(ctx.screenSender, 'encrypt', 'video', remotePeerId);
+      this.attachTransceiverReceiverDecrypt(pc, ctx.screenSender, 'video', remotePeerId);
       const sysAudio = screenStream.getAudioTracks()[0];
       if (sysAudio) {
         ctx.screenAudioSender = pc.addTrack(sysAudio, screenStream);
         this.attachSFrameTransform(ctx.screenAudioSender, 'encrypt', 'audio', remotePeerId);
+        this.attachTransceiverReceiverDecrypt(pc, ctx.screenAudioSender, 'audio', remotePeerId);
       }
     }
 
@@ -1429,7 +1443,10 @@ export class NullMeshClient {
               return;
             }
             try {
-              const encrypted = await engine.encryptFrame(bytes, scopedSenderId, headerLen);
+              const encrypted =
+                kind === 'video'
+                  ? await encryptVideoFrame(engine, bytes, scopedSenderId)
+                  : await engine.encryptFrame(bytes, scopedSenderId, headerLen);
               const outBuf = new ArrayBuffer(encrypted.byteLength);
               new Uint8Array(outBuf).set(encrypted);
               frame.data = outBuf;
@@ -1446,7 +1463,10 @@ export class NullMeshClient {
             }
           } else {
             try {
-              const { frame: plain } = await engine.decryptFrame(bytes, scopedSenderId, headerLen);
+              const plain =
+                kind === 'video'
+                  ? await decryptVideoFrame(engine, bytes, scopedSenderId)
+                  : (await engine.decryptFrame(bytes, scopedSenderId, headerLen)).frame;
               const outBuf = new ArrayBuffer(plain.byteLength);
               new Uint8Array(outBuf).set(plain);
               plain.fill(0);
@@ -1595,6 +1615,7 @@ export class NullMeshClient {
             ctx.screenSender = ctx.pc.addTrack(videoTrack, stream);
             this.applyCodecPreferences(ctx.screenSender);
             this.attachSFrameTransform(ctx.screenSender, 'encrypt', 'video', ctx.peerId);
+            this.attachTransceiverReceiverDecrypt(ctx.pc, ctx.screenSender, 'video', ctx.peerId);
           }
           await this.applySenderBitrateForPeer(ctx.peerId);
         }
@@ -1605,6 +1626,7 @@ export class NullMeshClient {
           } else {
             ctx.screenAudioSender = ctx.pc.addTrack(sysAudio, stream);
             this.attachSFrameTransform(ctx.screenAudioSender, 'encrypt', 'audio', ctx.peerId);
+            this.attachTransceiverReceiverDecrypt(ctx.pc, ctx.screenAudioSender, 'audio', ctx.peerId);
           }
         }
       }
@@ -1671,6 +1693,7 @@ export class NullMeshClient {
           ctx.cameraSender = ctx.pc.addTrack(track, stream);
           this.applyCodecPreferences(ctx.cameraSender);
           this.attachSFrameTransform(ctx.cameraSender, 'encrypt', 'video', ctx.peerId);
+          this.attachTransceiverReceiverDecrypt(ctx.pc, ctx.cameraSender, 'video', ctx.peerId);
         }
       }
     }
@@ -1907,10 +1930,17 @@ export class NullMeshClient {
         let rttMs = 0;
         let packetsLost = 0;
         let packetsTotal = 0;
-        let actualWidth: number | undefined;
-        let actualHeight: number | undefined;
-        let actualFps: number | undefined;
-        let codecName: string | undefined;
+        let outWidth: number | undefined;
+        let outHeight: number | undefined;
+        let outFps: number | undefined;
+        let outCodec: string | undefined;
+        let inWidth: number | undefined;
+        let inHeight: number | undefined;
+        let inFps: number | undefined;
+        let inCodec: string | undefined;
+        let videoTxFrames = 0;
+        let videoRxFrames = 0;
+        let videoFramesDecoded = 0;
         let encoderImpl: string | undefined;
         let iceRoute: IceRouteType = 'unknown';
         let audioTxPackets = 0;
@@ -1961,11 +1991,12 @@ export class NullMeshClient {
               if (c) audioCodecFmtp = `${c.mime}${c.fmtp ? ` (${c.fmtp})` : ''}`;
             }
             if (report.kind === 'video') {
-              actualWidth = report.frameWidth ?? actualWidth;
-              actualHeight = report.frameHeight ?? actualHeight;
-              actualFps = report.framesPerSecond ?? actualFps;
+              outWidth = report.frameWidth ?? outWidth;
+              outHeight = report.frameHeight ?? outHeight;
+              outFps = report.framesPerSecond ?? outFps;
+              videoTxFrames += Number(report.framesEncoded ?? 0);
               encoderImpl = report.encoderImplementation ?? encoderImpl;
-              codecName = codecs.get(report.codecId)?.mime.replace('video/', '').toUpperCase() ?? codecName;
+              outCodec = codecs.get(report.codecId)?.mime.replace('video/', '').toUpperCase() ?? outCodec;
             }
           }
           if (report.type === 'inbound-rtp') {
@@ -1984,15 +2015,22 @@ export class NullMeshClient {
               }
             }
             if (report.kind === 'video') {
-              actualWidth = actualWidth ?? report.frameWidth;
-              actualHeight = actualHeight ?? report.frameHeight;
-              actualFps = actualFps ?? report.framesPerSecond;
-              codecName = codecName ?? codecs.get(report.codecId)?.mime.replace('video/', '').toUpperCase();
+              inWidth = report.frameWidth ?? inWidth;
+              inHeight = report.frameHeight ?? inHeight;
+              inFps = report.framesPerSecond ?? inFps;
+              videoRxFrames += Number(report.framesReceived ?? 0);
+              videoFramesDecoded += Number(report.framesDecoded ?? 0);
+              inCodec = codecs.get(report.codecId)?.mime.replace('video/', '').toUpperCase() ?? inCodec;
             }
             packetsLost += Math.max(0, Number(report.packetsLost ?? 0));
             packetsTotal += Math.max(0, Number(report.packetsReceived ?? 0));
           }
         });
+
+        const actualWidth = inWidth ?? outWidth;
+        const actualHeight = inHeight ?? outHeight;
+        const actualFps = inFps ?? outFps;
+        const codecName = inCodec ?? outCodec;
 
         const dtSec =
           ctx.prevStatsTimestampMs > 0 ? Math.max(0.25, (now - ctx.prevStatsTimestampMs) / 1000) : 1;
@@ -2050,6 +2088,11 @@ export class NullMeshClient {
             audioConcealedSamples,
             audioTotalSamples,
             audioCodecFmtp,
+            videoTxFrames,
+            videoRxFrames,
+            videoFramesDecoded,
+            videoInCodec: inCodec ?? null,
+            videoOutCodec: outCodec ?? null,
             localMicDb: this.audio.getLocalLevelDb(),
             localSpeaking: this.audio.isSpeaking(),
             vadThresholdDb: this.audio.getConfig().vadThresholdDb,
@@ -2069,7 +2112,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.7',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.8',
       connected: this.connected,
       localPeerId: this.localPeerId,
       displayName: this.displayName,

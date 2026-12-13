@@ -23,11 +23,34 @@ const VideoSurface: React.FC<VideoTileProps> = ({ stream, muted = false, classNa
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    el.srcObject = stream;
-    void el.play().catch(() => {
-      // Ignore autoplay pause
-    });
+
+    const attachAndPlay = () => {
+      el.srcObject = stream;
+      void el.play().catch(() => {
+        // Ignore autoplay pause
+      });
+    };
+
+    attachAndPlay();
+
+    const bindTrackEvents = (track: MediaStreamTrack) => {
+      track.addEventListener('unmute', attachAndPlay);
+    };
+    const tracks = stream.getVideoTracks();
+    for (const t of tracks) {
+      bindTrackEvents(t);
+    }
+    const onAddTrack = (ev: MediaStreamTrackEvent) => {
+      bindTrackEvents(ev.track);
+      attachAndPlay();
+    };
+    stream.addEventListener('addtrack', onAddTrack);
+
     return () => {
+      stream.removeEventListener('addtrack', onAddTrack);
+      for (const t of stream.getVideoTracks()) {
+        t.removeEventListener('unmute', attachAndPlay);
+      }
       el.srcObject = null;
     };
   }, [stream]);

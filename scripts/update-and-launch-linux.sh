@@ -16,11 +16,16 @@ fi
 
 if [[ -d "${ROOT_DIR}/.git" ]] && command -v git >/dev/null 2>&1; then
   BEFORE_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
-  if git pull --ff-only >/dev/null 2>&1; then
+  git checkout -- package-lock.json 2>/dev/null || true
+  echo "[NullMesh] Checking for updates from GitHub..."
+  if git pull --ff-only; then
     AFTER_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
     if [[ -n "${BEFORE_SHA}" && "${BEFORE_SHA}" != "${AFTER_SHA}" ]]; then
+      echo "[NullMesh] Updated ${BEFORE_SHA:0:7} -> ${AFTER_SHA:0:7}, rebuilding..."
       NEED_BUILD=1
     fi
+  else
+    echo "[NullMesh] Warning: git pull failed; launching current build."
   fi
 fi
 

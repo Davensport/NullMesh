@@ -4,10 +4,12 @@ import {
   ReplayGuard,
   SFrameCryptoEngine,
   decryptEnvelope,
+  decryptVideoFrame,
   deriveRendezvousToken,
   deriveRoomMediaKeyMaterial,
   deriveRoomSignalingKey,
   encryptEnvelope,
+  encryptVideoFrame,
   formatRoomInviteUri,
   generateRoomInvite,
   parseRoomInvite,
@@ -171,6 +173,52 @@ describe('E2EE Room Secrets, ECDH P-256 Pairwise Keys, ReplayGuard, and SFrame',
     // Audio has its own scope AND 512 window -> decrypts cleanly
     const decAudio = await receiver.decryptFrame(earlyAudio, 'peer-1:audio', 0);
     expect(decAudio.frame).toEqual(new Uint8Array([1, 2, 3]));
+
+    sender.destroy();
+    receiver.destroy();
+    epoch1.keyBytes.zeroize();
+    epoch1.baseSalt.zeroize();
+    invite.secret.zeroize();
+  });
+
+  it('round-trips AV1 keyframes (with stripped Temporal Delimiter), AV1 delta frames, H.264 Annex-B, and VP9 via video SFrame framing', async () => {
+    const invite = await generateRoomInvite();
+    const epoch1 = await deriveRoomMediaKeyMaterial(invite.secret, 1);
+    const sender = new SFrameCryptoEngine();
+    const receiver = new SFrameCryptoEngine();
+
+    await sender.setEpochKey(1, epoch1.keyBytes.view(), epoch1.baseSalt.view(), true);
+    await receiver.setEpochKey(1, epoch1.keyBytes.view(), epoch1.baseSalt.view(), true);
+
+    // 1. AV1 Keyframe: OBU_TEMPORAL_DELIMITER (0x12 0x00) + OBU_SEQUENCE_HEADER (0x0a 0x04 ...) + OBU_FRAME (0x32 0x05 ...)
+    const seqHdr = [0x0a, 0x04, 0x11, 0x22, 0x33, 0x44];
+    const frameObu = [0x32, 0x05, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+    const av1Key = new Uint8Array([0x12, 0x00, ...seqHdr, ...frameObu]);
+    const encAv1Key = await encryptVideoFrame(sender, av1Key, 'peer-1:video');
+    expect(encAv1Key[0]).toBe(0x0a); // Starts with unencrypted Sequence Header (TD stripped)
+    const decAv1Key = await decryptVideoFrame(receiver, encAv1Key, 'peer-1:video');
+    expect(decAv1Key).toEqual(new Uint8Array([...seqHdr, ...frameObu]));
+
+    // 2. AV1 Delta frame: single OBU_FRAME
+    const av1Delta = new Uint8Array([0x32, 0x04, 10, 20, 30, 40]);
+    const encAv1Delta = await encryptVideoFrame(sender, av1Delta, 'peer-1:video');
+    expect((encAv1Delta[0]! >> 3) & 0x0f).toBe(6); // Valid OBU_FRAME wrapper
+    const decAv1Delta = await decryptVideoFrame(receiver, encAv1Delta, 'peer-1:video');
+    expect(decAv1Delta).toEqual(av1Delta);
+
+    // 3. H.264 Annex-B containing 00 00 01 emulation sequences
+    const h264Frame = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65, 0x00, 0x00, 0x01, 0x99, 0x00, 0x00, 0x00]);
+    const encH264 = await encryptVideoFrame(sender, h264Frame, 'peer-1:video');
+    expect(encH264.subarray(0, 5)).toEqual(new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65]));
+    const decH264 = await decryptVideoFrame(receiver, encH264, 'peer-1:video');
+    expect(decH264).toEqual(h264Frame);
+
+    // 4. VP9 frame (bit 7 = 1)
+    const vp9Frame = new Uint8Array([0x82, 0x49, 0x83, 0x42, 0x00, 0x13, 0xf0]);
+    const encVp9 = await encryptVideoFrame(sender, vp9Frame, 'peer-1:video');
+    expect(encVp9[0]).toBe(0x80);
+    const decVp9 = await decryptVideoFrame(receiver, encVp9, 'peer-1:video');
+    expect(decVp9).toEqual(vp9Frame);
 
     sender.destroy();
     receiver.destroy();
