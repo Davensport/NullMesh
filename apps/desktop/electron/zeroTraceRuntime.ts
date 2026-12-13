@@ -202,6 +202,8 @@ export function getZeroTraceChromiumSwitches(
     switches.push({ flag: 'ignore-gpu-blocklist' });
   } else if (platform === 'win32') {
     enableFeatures.push(
+      'D3D12VideoEncodeAccelerator',
+      'WebRtcAV1HWEncode',
       'MediaFoundationH264CbpEncoding',
       'MediaFoundationAV1Encoding',
       'WebRtcAllowWgcDesktopCapturer',

@@ -5630,7 +5630,7 @@ export class NullMeshClient {
             codecName,
             encoderImpl,
             isHardwareEncoder: encoderImpl
-              ? /nvenc|amf|vaapi|qsv|mediafoundation|external/i.test(encoderImpl)
+              ? /nvenc|amf|vaapi|qsv|mediafoundation|d3d12|videotoolbox|external/i.test(encoderImpl)
               : undefined,
             iceRoute,
           },
@@ -5682,7 +5682,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.49',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.50',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,

@@ -190,9 +190,9 @@ function h264ProfileRank(fmtp?: string): number {
   const lower = fmtp.toLowerCase();
   const modePenalty = lower.includes('packetization-mode=0') ? 10 : 0;
   let profileRank = 5;
-  if (lower.includes('profile-level-id=42e0')) profileRank = 0;
-  else if (lower.includes('profile-level-id=4d00')) profileRank = 1;
-  else if (lower.includes('profile-level-id=6400')) profileRank = 2;
+  if (lower.includes('profile-level-id=4d00')) profileRank = 0;
+  else if (lower.includes('profile-level-id=6400')) profileRank = 1;
+  else if (lower.includes('profile-level-id=42e0')) profileRank = 2;
   else if (lower.includes('profile-level-id=4200')) profileRank = 3;
   return modePenalty + profileRank;
 }

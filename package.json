@@ -1,6 +1,6 @@
 {
   "name": "nullmesh",
-  "version": "0.1.49",
+  "version": "0.1.50",
   "private": true,
   "description": "Peer-to-peer, end-to-end encrypted, zero-trace voice, video, screen-share, and text chat for 5-6 concurrent peers.",
   "workspaces": [
@@ -13,7 +13,7 @@
     "typecheck": "npm --workspace=@nullmesh/core run typecheck && npm --workspace=@nullmesh/signaling run typecheck && npm --workspace=@nullmesh/desktop run typecheck",
     "build": "npm --workspace=@nullmesh/core run build && npm --workspace=@nullmesh/signaling run build && npm --workspace=@nullmesh/desktop run build",
     "start:signaling": "npm --workspace=@nullmesh/signaling run start",
-    "start:desktop": "electron apps/desktop/dist-electron/main.cjs --disk-cache-size=0 --media-cache-size=0 --disable-gpu-shader-disk-cache --disable-breakpad --disable-crash-reporter --ignore-gpu-blocklist --enable-features=MediaFoundationAV1Encoding,WebRtcAllowWgcDesktopCapturer,PlatformHEVCEncoderSupport",
+    "start:desktop": "electron apps/desktop/dist-electron/main.cjs --disk-cache-size=0 --media-cache-size=0 --disable-gpu-shader-disk-cache --disable-breakpad --disable-crash-reporter --ignore-gpu-blocklist --enable-features=D3D12VideoEncodeAccelerator,WebRtcAV1HWEncode,MediaFoundationAV1Encoding,MediaFoundationH264CbpEncoding,WebRtcAllowWgcDesktopCapturer,WebRtcAllowWgcZeroHz,PlatformHEVCDecoderSupport",
     "dev:desktop": "npm --workspace=@nullmesh/desktop run dev",
     "dev:web": "npm --workspace=@nullmesh/desktop run dev:web"
   },

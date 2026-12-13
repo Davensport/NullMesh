@@ -22,6 +22,8 @@ describe('Electron Zero-Trace Runtime Helper', () => {
 
     const winSwitches = getZeroTraceChromiumSwitches('win32', {});
     const winFeat = winSwitches.find((s) => s.flag === 'enable-features')?.value ?? '';
+    expect(winFeat).toContain('D3D12VideoEncodeAccelerator');
+    expect(winFeat).toContain('WebRtcAV1HWEncode');
     expect(winFeat).toContain('MediaFoundationH264CbpEncoding');
     expect(winFeat).toContain('MediaFoundationAV1Encoding');
     expect(winFeat).toContain('WebRtcAllowWgcDesktopCapturer');

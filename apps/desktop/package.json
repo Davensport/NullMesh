@@ -1,6 +1,6 @@
 {
   "name": "@nullmesh/desktop",
-  "version": "0.1.49",
+  "version": "0.1.50",
   "private": true,
   "type": "module",
   "main": "dist-electron/main.cjs",
@@ -23,7 +23,7 @@
     "@types/react": "^18.3.17",
     "@types/react-dom": "^18.3.5",
     "@vitejs/plugin-react": "^4.3.4",
-    "electron": "^33.2.1",
+    "electron": "^45.7.0",
     "vite": "^6.0.6"
   }
 }

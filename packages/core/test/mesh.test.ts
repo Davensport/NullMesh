@@ -368,9 +368,9 @@ describe('RoomController, ScreenShareSlotGuard, Codec & Bandwidth Controller', (
       'h264'
     );
     expect(ordered.map((c) => c.sdpFmtpLine ?? c.mimeType)).toEqual([
-      'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f',
       'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f',
       'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f',
+      'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f',
       'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f',
       'level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f',
       'video/AV1',
@@ -414,12 +414,12 @@ describe('RoomController, ScreenShareSlotGuard, Codec & Bandwidth Controller', (
     const mLine = rewritten.split('\r\n').find((l) => l.startsWith('m=video '))!;
     const pts = mLine.split(' ').slice(3);
     expect(pts).toEqual([
-      '106',
-      '107',
       '127',
       '125',
       '112',
       '113',
+      '106',
+      '107',
       '102',
       '103',
       '108',
