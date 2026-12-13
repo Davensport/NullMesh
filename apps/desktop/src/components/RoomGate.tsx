@@ -40,6 +40,7 @@ import {
   type VideoPresetId,
 } from '@nullmesh/core';
 import type { JoinRoomConfig } from '../webrtc/peerMesh.js';
+import { detectHardwareAv1Support } from '../webrtc/codecHardwareDetect.js';
 import type { LocalPreferences } from '../../electron/localPreferences.js';
 import type { SavedPermanentRoom } from '../../electron/roomVault.js';
 
@@ -275,12 +276,16 @@ export const RoomGate: React.FC<RoomGateProps> = ({
   const [turnCredential, setTurnCredential] = useState('');
   const [maxScreenSlots, setMaxScreenSlots] = useState<number>(6);
   const [preferredCodec, setPreferredCodec] = useState<VideoCodecPreference>('h264');
+  const [av1HwSupported, setAv1HwSupported] = useState(false);
   const [screenPresetId, setScreenPresetId] = useState<VideoPresetId>('1440p60-high');
   const [audioProfileId, setAudioProfileId] = useState<AudioProfileId>('voice-clean');
   const [uplinkCapKbps, setUplinkCapKbps] = useState(25000);
   const hydratedPrefsRef = useRef(false);
+  const userChoseCodecRef = useRef(false);
   const savedPrefsRef = useRef<LocalPreferences | undefined>(savedPrefs);
   savedPrefsRef.current = savedPrefs;
+  const rememberSettingsRef = useRef(rememberSettings);
+  rememberSettingsRef.current = rememberSettings;
 
   useEffect(() => {
     if (!rememberSettings || !savedPrefs || hydratedPrefsRef.current) return;
@@ -288,12 +293,33 @@ export const RoomGate: React.FC<RoomGateProps> = ({
     if (savedPrefs.displayName !== undefined) setDisplayName(savedPrefs.displayName);
     if (savedPrefs.inputDeviceId !== undefined) setInputDeviceId(savedPrefs.inputDeviceId);
     if (savedPrefs.outputDeviceId !== undefined) setOutputDeviceId(savedPrefs.outputDeviceId);
-    if (savedPrefs.preferredCodec) setPreferredCodec(savedPrefs.preferredCodec);
+    if (savedPrefs.preferredCodec) {
+      userChoseCodecRef.current = true;
+      setPreferredCodec(savedPrefs.preferredCodec);
+    }
     if (savedPrefs.screenPresetId) setScreenPresetId(savedPrefs.screenPresetId);
     if (savedPrefs.audioProfileId) setAudioProfileId(savedPrefs.audioProfileId);
     if (savedPrefs.maxScreenSlots !== undefined) setMaxScreenSlots(savedPrefs.maxScreenSlots);
     if (savedPrefs.uplinkCapKbps !== undefined) setUplinkCapKbps(savedPrefs.uplinkCapKbps);
   }, [rememberSettings, savedPrefs]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void detectHardwareAv1Support().then((supported) => {
+      if (cancelled) return;
+      setAv1HwSupported(supported);
+      if (
+        supported &&
+        !userChoseCodecRef.current &&
+        !(rememberSettingsRef.current && savedPrefsRef.current?.preferredCodec)
+      ) {
+        setPreferredCodec('av1');
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     const inputs = audioDevices.inputs.filter(
@@ -712,12 +738,22 @@ export const RoomGate: React.FC<RoomGateProps> = ({
               </div>
               <div className="status-row">
                 <span>Primary Encoder</span>
-                <span className={`pill ${preferredCodec === 'h264' ? 'pill-green' : ''}`}>
+                <span
+                  className={`pill ${
+                    preferredCodec === 'h264' || (preferredCodec === 'av1' && av1HwSupported)
+                      ? 'pill-green'
+                      : ''
+                  }`}
+                >
                   <Cpu size={11} style={{ marginRight: 4, verticalAlign: 'middle' }} />
                   {preferredCodec === 'h264'
                     ? 'H.264 (GPU Hardware)'
                     : preferredCodec === 'av1'
-                      ? `AV1 (${topEncoder?.codec === 'av1' && topEncoder.hardware ? topEncoder.implementation : 'WebRTC'})`
+                      ? av1HwSupported
+                        ? 'AV1 (GPU Hardware)'
+                        : topEncoder?.codec === 'av1' && topEncoder.hardware
+                          ? `AV1 (${topEncoder.implementation})`
+                          : 'AV1 (Software / WebRTC)'
                       : preferredCodec.toUpperCase()}
                 </span>
               </div>
@@ -963,12 +999,22 @@ export const RoomGate: React.FC<RoomGateProps> = ({
                         value={preferredCodec}
                         onChange={(e) => {
                           const next = e.target.value as VideoCodecPreference;
+                          userChoseCodecRef.current = true;
                           setPreferredCodec(next);
                           notifySavedPrefs({ preferredCodec: next });
                         }}
                       >
-                        <option value="h264">H.264 (Recommended · GPU Hardware)</option>
-                        <option value="av1">AV1 (Experimental · Often CPU on Windows)</option>
+                        {av1HwSupported ? (
+                          <>
+                            <option value="av1">AV1 (Recommended · GPU Hardware)</option>
+                            <option value="h264">H.264 (GPU Hardware Fallback)</option>
+                          </>
+                        ) : (
+                          <>
+                            <option value="h264">H.264 (Recommended · GPU Hardware)</option>
+                            <option value="av1">AV1 (CPU Software on this GPU)</option>
+                          </>
+                        )}
                         <option value="hevc">HEVC / H.265</option>
                         <option value="vp9">VP9</option>
                       </select>

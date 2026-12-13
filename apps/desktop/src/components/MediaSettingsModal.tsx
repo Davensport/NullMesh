@@ -9,6 +9,7 @@ import type {
 import type { DesktopCaptureSourceItem } from '../../electron/platformCapture.js';
 import type { PipeWireAudioApp } from '../../electron/pipewireExclusion.js';
 import type { AudioPipelineConfig } from '../webrtc/audioPipeline.js';
+import { detectHardwareAv1Support } from '../webrtc/codecHardwareDetect.js';
 import type { MeshUiState } from '../webrtc/peerMesh.js';
 
 interface MediaSettingsModalProps {
@@ -92,6 +93,7 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
   onStartShareWithSource,
 }) => {
   const [debugExported, setDebugExported] = useState(false);
+  const [av1HwSupported, setAv1HwSupported] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'audio' | 'video'>('audio');
   const [showAdvancedVideo, setShowAdvancedVideo] = useState(false);
   const [shareTab, setShareTab] = useState<'screen' | 'window'>('screen');
@@ -126,6 +128,18 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
   useEffect(() => {
     setDebugLogDraft(debugLogAccelerator);
   }, [debugLogAccelerator]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void detectHardwareAv1Support().then((supported) => {
+      if (!cancelled) {
+        setAv1HwSupported(supported);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const loadSourcesAndDevices = async () => {
     try {
@@ -890,8 +904,17 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                         })
                       }
                     >
-                      <option value="h264">H.264 (Recommended · GPU Hardware)</option>
-                      <option value="av1">AV1 (Experimental · Often CPU on Windows)</option>
+                      {av1HwSupported ? (
+                        <>
+                          <option value="av1">AV1 (Recommended · GPU Hardware)</option>
+                          <option value="h264">H.264 (GPU Hardware Fallback)</option>
+                        </>
+                      ) : (
+                        <>
+                          <option value="h264">H.264 (Recommended · GPU Hardware)</option>
+                          <option value="av1">AV1 (CPU Software on this GPU)</option>
+                        </>
+                      )}
                       <option value="hevc">HEVC / H.265</option>
                       <option value="vp9">VP9</option>
                     </select>

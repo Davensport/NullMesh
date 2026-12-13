@@ -73,6 +73,7 @@ import { SoundCuePlayer, type SoundCueType } from './soundCues.js';
 import { SoundboardPlayer } from './soundboard.js';
 import { NostrSignalingTransport } from './nostrSignaling.js';
 import { doesMessageMentionUser } from './chatMentions.js';
+import { detectDefaultVideoCodec } from './codecHardwareDetect.js';
 import SFrameWorker from './sframeWorker.ts?worker&inline';
 import type { SFrameWorkerCommand } from './sframeWorker.js';
 
@@ -1118,7 +1119,7 @@ export class NullMeshClient {
       config.displayName.trim() || `Peer-${this.localPeerId.slice(-4).toUpperCase()}`;
     this.signalingUrl = config.signalingUrl.trim();
     this.iceServers = config.iceServers;
-    this.preferredCodec = config.preferredCodec ?? 'h264';
+    this.preferredCodec = config.preferredCodec ?? (await detectDefaultVideoCodec());
     this.screenPresetId = config.screenPresetId ?? '1440p60-high';
     this.audioProfileId = config.audioProfileId ?? 'voice-clean';
     this.slotGuard.setMaxSlots(config.maxScreenSlots ?? 2);
@@ -5682,7 +5683,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.50',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.51',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,
