@@ -1,22 +1,25 @@
 :root {
-  --bg-deep: #0b0d12;
-  --bg-sidebar: #11141c;
-  --bg-panel: #161a24;
-  --bg-elevated: #1e2331;
-  --bg-hover: #252b3b;
+  --bg-deep: #080a10;
+  --bg-sidebar: #0e111a;
+  --bg-panel: #131724;
+  --bg-elevated: #1a2032;
+  --bg-hover: #232a42;
   --border-subtle: rgba(255, 255, 255, 0.08);
   --border-strong: rgba(255, 255, 255, 0.16);
   --text-primary: #eef2f9;
   --text-secondary: #98a2b8;
   --text-muted: #656f86;
-  --accent: #5865f2;
-  --accent-hover: #6c78ff;
+  --accent: #745dff;
+  --accent-hover: #8873ff;
   --green: #23a55a;
   --green-glow: rgba(35, 165, 90, 0.45);
   --amber: #f0b232;
   --red: #e5484d;
   --red-hover: #f2555a;
-  --cyan: #22d3ee;
+  --cyan: #18e0f7;
+  --purple: #b845f5;
+  --gradient-brand: linear-gradient(135deg, #0de2f7 0%, #5b6cff 52%, #b845f5 100%);
+  --gradient-brand-hover: linear-gradient(135deg, #33ebff 0%, #7080ff 52%, #c95eff 100%);
   font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
   color-scheme: dark;
 }
@@ -62,32 +65,54 @@ textarea {
   height: 100vh;
   width: 100vw;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  justify-content: center;
-  background: radial-gradient(circle at 20% 20%, rgba(88, 101, 242, 0.16), transparent 50%),
-    radial-gradient(circle at 80% 80%, rgba(34, 211, 238, 0.1), transparent 45%), var(--bg-deep);
-  padding: 24px;
+  justify-content: flex-start;
+  background:
+    radial-gradient(circle at 12% 14%, rgba(13, 226, 247, 0.22), transparent 46%),
+    radial-gradient(circle at 86% 84%, rgba(184, 69, 245, 0.24), transparent 48%),
+    radial-gradient(circle at 52% 48%, rgba(91, 108, 255, 0.12), transparent 55%),
+    linear-gradient(145deg, #070a12 0%, #0b0e1a 52%, #110b1c 100%);
+  padding: 18px 24px;
   overflow-y: auto;
 }
 
 .gate-card {
   width: 100%;
-  max-width: 940px;
-  background: var(--bg-sidebar);
-  border: 1px solid var(--border-strong);
+  max-width: 960px;
+  margin: auto 0;
+  flex-shrink: 0;
+  position: relative;
+  background: linear-gradient(160deg, rgba(16, 20, 33, 0.94) 0%, rgba(13, 15, 25, 0.96) 100%);
+  border: 1px solid rgba(116, 93, 255, 0.28);
   border-radius: 16px;
-  padding: 28px;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+  padding: 22px 24px;
+  box-shadow:
+    0 24px 64px rgba(0, 0, 0, 0.68),
+    0 0 0 1px rgba(13, 226, 247, 0.08) inset,
+    0 0 42px rgba(91, 108, 255, 0.12);
   display: grid;
   grid-template-columns: 1.25fr 0.95fr;
-  gap: 28px;
+  gap: 22px;
+}
+
+.gate-card::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 20px;
+  right: 20px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--gradient-brand);
+  opacity: 0.85;
 }
 
 .gate-header {
   display: flex;
   align-items: center;
   gap: 12px;
-  margin-bottom: 10px;
+  margin-bottom: 8px;
 }
 
 .brand-badge {
@@ -113,21 +138,25 @@ textarea {
 .gate-title {
   margin: 0;
   font-size: 22px;
-  font-weight: 700;
+  font-weight: 800;
+  background: linear-gradient(95deg, #ffffff 15%, #7deeff 60%, #d49bff 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
 }
 
 .gate-subtitle {
-  margin: 0 0 18px;
+  margin: 0 0 12px;
   color: var(--text-secondary);
-  font-size: 13px;
-  line-height: 1.5;
+  font-size: 12.5px;
+  line-height: 1.45;
 }
 
 .field-group {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin-bottom: 14px;
+  gap: 5px;
+  margin-bottom: 10px;
 }
 
 .field-label {
@@ -157,7 +186,8 @@ textarea {
 
 .text-input:focus,
 .select-input:focus {
-  border-color: var(--accent);
+  border-color: var(--cyan);
+  box-shadow: 0 0 0 2px rgba(24, 224, 247, 0.16);
 }
 
 .btn {
@@ -184,11 +214,13 @@ textarea {
 }
 
 .btn-primary {
-  background: var(--accent);
+  background: var(--gradient-brand);
   color: #fff;
+  box-shadow: 0 4px 16px rgba(91, 108, 255, 0.28);
 }
 .btn-primary:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background: var(--gradient-brand-hover);
+  box-shadow: 0 6px 20px rgba(13, 226, 247, 0.32);
 }
 
 .btn-secondary {
@@ -221,13 +253,13 @@ textarea {
 }
 
 .status-panel {
-  background: var(--bg-panel);
-  border: 1px solid var(--border-subtle);
+  background: rgba(15, 19, 31, 0.78);
+  border: 1px solid rgba(116, 93, 255, 0.22);
   border-radius: 12px;
-  padding: 16px;
+  padding: 14px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
 .status-row {
@@ -263,9 +295,9 @@ textarea {
 }
 
 .pill-cyan {
-  background: rgba(34, 211, 238, 0.12);
-  border-color: rgba(34, 211, 238, 0.4);
-  color: #67e8f9;
+  background: rgba(24, 224, 247, 0.12);
+  border-color: rgba(24, 224, 247, 0.42);
+  color: #7deeff;
 }
 
 .pill-amber {
@@ -461,9 +493,9 @@ textarea {
 }
 
 .icon-btn.active {
-  background: rgba(88, 101, 242, 0.22);
-  border-color: rgba(88, 101, 242, 0.6);
-  color: #c5cbff;
+  background: rgba(116, 93, 255, 0.24);
+  border-color: rgba(24, 224, 247, 0.52);
+  color: #d7e8ff;
 }
 
 .icon-btn.danger-active {
@@ -718,9 +750,9 @@ textarea {
 }
 
 .chat-msg.system {
-  background: rgba(88, 101, 242, 0.08);
-  border-color: rgba(88, 101, 242, 0.25);
-  color: #b8c1ff;
+  background: rgba(116, 93, 255, 0.1);
+  border-color: rgba(24, 224, 247, 0.24);
+  color: #c6d4ff;
   font-size: 12px;
 }
 
