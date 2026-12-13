@@ -12,6 +12,7 @@ import {
 } from '../electron/iframeScraper.js';
 import { WatchPartyBotManager } from '../electron/watchPartyBot.js';
 import {
+  buildBrowserLaunchArgs,
   findSystemChromiumBrowser,
   type WatchBrowserManagerLike,
 } from '../electron/watchBrowserCapture.js';
@@ -424,5 +425,72 @@ describe('Custom Iframe Scraper & WatchPartyBotManager integration', () => {
     bot.stop();
     bot.destroy();
     expect(closedCount).toBeGreaterThanOrEqual(2);
+  });
+
+  it('uses signed-in profile args by default and falls back to sourcePageUrl on decode error', async () => {
+    const defaultArgs = buildBrowserLaunchArgs('https://www.fox.com/live', {});
+    expect(defaultArgs).toContain('--app=https://www.fox.com/live');
+    expect(defaultArgs).toContain('--new-window');
+    expect(defaultArgs.some((a) => a.startsWith('--user-data-dir='))).toBe(false);
+    expect(defaultArgs).not.toContain('--disable-gpu');
+
+    const isolatedArgs = buildBrowserLaunchArgs('https://www.fox.com/live', {
+      isolatedProfile: true,
+      profileRoot: 'C:\\temp\\wb',
+    });
+    expect(isolatedArgs).toContain('--user-data-dir=C:\\temp\\wb');
+    expect(isolatedArgs).toContain('--disable-gpu');
+    expect(isolatedArgs).toContain('--app=https://www.fox.com/live');
+
+    const srv = await startTestServer((req, res, baseUrl) => {
+      if (req.url === '/embed-page') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end(
+          `<html><head><title>CDN 403 Page</title></head><body><video src="${baseUrl}/protected/live.m3u8"></video></body></html>`
+        );
+        return;
+      }
+      res.writeHead(403);
+      res.end('Forbidden');
+    });
+    servers.push(srv);
+
+    const openedInFallback: Array<{ url: string; title?: string; isolated?: boolean }> = [];
+    const bot = new WatchPartyBotManager({
+      watchBrowser: {
+        open: async (url, preferredTitle, opts) => {
+          openedInFallback.push({
+            url,
+            title: preferredTitle,
+            isolated: opts?.isolatedProfile,
+          });
+          return {
+            ok: true,
+            sourceId: 'window:554433:0',
+            sourceName: 'CDN 403 Page - Google Chrome',
+            browserName: 'Google Chrome',
+          };
+        },
+        close: async () => {},
+      },
+    });
+    managers.push(bot);
+
+    // Resolve extracts the protected .m3u8 URL, while preserving sourcePageUrl (/embed-page)
+    const item = await bot.resolveMedia(`${srv.baseUrl}/embed-page`, 'HostUser', {
+      forceScrape: true,
+    });
+    expect(item.url).toBe(`${srv.baseUrl}/protected/live.m3u8`);
+
+    // When FFmpeg/video decoder fails with code 4 on the .m3u8 URL, fallbackToBrowser opens /embed-page
+    const fbRes = await bot.fallbackToBrowser(item.url, item.id, item.title);
+    expect(fbRes.ok).toBe(true);
+    expect(fbRes.mode).toBe('browser-window');
+    expect(fbRes.captureSourceId).toBe('window:554433:0');
+    expect(openedInFallback[0]).toEqual({
+      url: `${srv.baseUrl}/embed-page`,
+      title: 'CDN 403 Page',
+      isolated: undefined,
+    });
   });
 });

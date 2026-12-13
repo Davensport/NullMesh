@@ -802,6 +802,19 @@ function registerIpcHandlers(): void {
     return watchPartyBot.startStream(url, itemId);
   });
 
+  ipcMain.handle(
+    'nullmesh:watch-fallback-browser',
+    async (
+      _event,
+      url: string,
+      itemId?: string,
+      title?: string,
+      isolatedProfile?: boolean
+    ) => {
+      return watchPartyBot.fallbackToBrowser(url, itemId, title, isolatedProfile);
+    }
+  );
+
   ipcMain.handle('nullmesh:watch-stop', () => {
     watchPartyBot.stop();
   });

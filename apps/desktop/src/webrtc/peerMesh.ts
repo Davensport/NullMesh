@@ -490,6 +490,7 @@ export class NullMeshClient {
   private watchPartyVolumePct = 65;
   private watchPartyMuted = false;
   private watchPartyBusy = false;
+  private watchBrowserFallbackAttemptedForId: string | null = null;
   private watchCommandChain: Promise<void> = Promise.resolve();
 
   constructor() {
@@ -4217,6 +4218,10 @@ export class NullMeshClient {
       onError: (msg) => {
         if (!this.isLocalWatchPartyHost()) return;
         void this.enqueueWatchTask(async () => {
+          const current = this.watchPartyState.nowPlaying;
+          if (current && (await this.tryFallbackWatchItemToBrowser(current, msg))) {
+            return;
+          }
           await this.postWatchNotice(`Watch Party playback error: ${msg}`);
           await this.advanceWatchQueue(false);
         });
@@ -4312,6 +4317,7 @@ export class NullMeshClient {
     const wasHost = this.isLocalWatchPartyHost();
     this.watchPartyState = createInitialWatchPartyState();
     this.watchPartyBusy = false;
+    this.watchBrowserFallbackAttemptedForId = null;
 
     if (wasHost) {
       await this.broadcastWatchState();
@@ -4359,8 +4365,59 @@ export class NullMeshClient {
     });
   }
 
+  private async tryFallbackWatchItemToBrowser(
+    item: WatchPartyMediaItem,
+    reason: string
+  ): Promise<boolean> {
+    if (!window.nullmeshAPI?.isElectron || !this.isLocalWatchPartyHost()) return false;
+    if (this.watchBrowserFallbackAttemptedForId === item.id) return false;
+    this.watchBrowserFallbackAttemptedForId = item.id;
+
+    await this.postWatchNotice(
+      `Direct stream failed (${reason}) — switching "${item.title}" to Watch Browser...`
+    );
+
+    const fb = await window.nullmeshAPI
+      .fallbackWatchToBrowser(item.url, item.id, item.title)
+      .catch(() => null);
+
+    if (!fb || !fb.ok || fb.mode !== 'browser-window' || !fb.captureSourceId) {
+      return false;
+    }
+
+    const hostLabel = item.sourceSite.split(' · ')[0] || item.sourceSite;
+    const updatedItem: WatchPartyMediaItem = {
+      ...item,
+      sourceSite: `${hostLabel} · Browser`,
+      isLive: true,
+    };
+
+    this.watchPartyState = {
+      ...this.watchPartyState,
+      nowPlaying: updatedItem,
+      paused: false,
+      startedAtMs: Date.now(),
+    };
+    await this.broadcastWatchState();
+    this.emit();
+
+    try {
+      await this.watchMedia.startBrowserWindowCapture(
+        fb.captureSourceId,
+        fb.captureSourceName
+      );
+      await this.postWatchNotice(
+        `Now Watching: ${updatedItem.title} [${fb.browserName ?? 'Watch Browser'}] — streaming browser window.`
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private async startPlayingWatchItem(item: WatchPartyMediaItem): Promise<void> {
     if (!window.nullmeshAPI?.isElectron || !this.isLocalWatchPartyHost()) return;
+    this.watchBrowserFallbackAttemptedForId = null;
     const res = await window.nullmeshAPI.playWatchMedia(item.url, item.id);
     if (!res.ok) {
       await this.postWatchNotice(
@@ -4420,15 +4477,18 @@ export class NullMeshClient {
     try {
       await this.watchMedia.loadUrl(res.streamUrl);
     } catch (err) {
-      await this.postWatchNotice(
-        `Could not start stream for "${item.title}": ${err instanceof Error ? err.message : 'Load error'}`
-      );
+      const errMsg = err instanceof Error ? err.message : 'Load error';
+      if (await this.tryFallbackWatchItemToBrowser(item, errMsg)) {
+        return;
+      }
+      await this.postWatchNotice(`Could not start stream for "${item.title}": ${errMsg}`);
       await this.advanceWatchQueue(false);
     }
   }
 
   private async advanceWatchQueue(wasSkipped: boolean): Promise<void> {
     if (!this.isLocalWatchPartyHost()) return;
+    this.watchBrowserFallbackAttemptedForId = null;
     const next = this.watchPartyState.queue[0];
     if (next) {
       this.watchPartyState = {
@@ -5218,7 +5278,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.44',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.45',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,

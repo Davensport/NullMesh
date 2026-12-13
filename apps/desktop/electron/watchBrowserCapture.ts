@@ -23,8 +23,16 @@ export interface WatchBrowserLaunchResult {
   error?: string;
 }
 
+export interface WatchBrowserOpenOptions {
+  isolatedProfile?: boolean;
+}
+
 export interface WatchBrowserManagerLike {
-  open(url: string, preferredTitle?: string): Promise<WatchBrowserLaunchResult>;
+  open(
+    url: string,
+    preferredTitle?: string,
+    options?: WatchBrowserOpenOptions
+  ): Promise<WatchBrowserLaunchResult>;
   close(): Promise<void>;
 }
 
@@ -163,6 +171,35 @@ function scoreNewWindowSource(
   return score;
 }
 
+export function buildBrowserLaunchArgs(
+  url: string,
+  opts: { isolatedProfile?: boolean; profileRoot?: string } = {}
+): string[] {
+  if (opts.isolatedProfile) {
+    const args: string[] = [];
+    if (opts.profileRoot) {
+      args.push(`--user-data-dir=${opts.profileRoot}`);
+    }
+    args.push(
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-gpu',
+      '--autoplay-policy=no-user-gesture-required',
+      '--disable-features=HardwareMediaKeyHandling,MediaSessionService',
+      '--window-size=1280,720',
+      `--app=${url}`
+    );
+    return args;
+  }
+
+  return [
+    '--new-window',
+    '--window-size=1280,720',
+    '--autoplay-policy=no-user-gesture-required',
+    `--app=${url}`,
+  ];
+}
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -174,6 +211,8 @@ export class WatchBrowserManager implements WatchBrowserManagerLike {
   private readonly sessionNs?: typeof Electron.session;
   private childProc: ChildProcess | null = null;
   private childPid: number | null = null;
+  private activeIsolated = false;
+  private activeWindowHwnd: string | null = null;
   private fallbackWindow: Electron.BrowserWindow | null = null;
 
   constructor(options: WatchBrowserManagerOptions = {}) {
@@ -183,7 +222,11 @@ export class WatchBrowserManager implements WatchBrowserManagerLike {
     this.sessionNs = options.session;
   }
 
-  async open(url: string, preferredTitle?: string): Promise<WatchBrowserLaunchResult> {
+  async open(
+    url: string,
+    preferredTitle?: string,
+    options: WatchBrowserOpenOptions = {}
+  ): Promise<WatchBrowserLaunchResult> {
     let safeUrl: string;
     let hostname = '';
     try {
@@ -200,7 +243,13 @@ export class WatchBrowserManager implements WatchBrowserManagerLike {
 
     const browser = findSystemChromiumBrowser();
     if (browser && this.desktopCapturer) {
-      return this.openSystemBrowserWindow(browser, safeUrl, hostname, preferredTitle);
+      return this.openSystemBrowserWindow(
+        browser,
+        safeUrl,
+        hostname,
+        preferredTitle,
+        Boolean(options.isolatedProfile)
+      );
     }
 
     if (this.BrowserWindowCtor && this.sessionNs) {
@@ -218,7 +267,8 @@ export class WatchBrowserManager implements WatchBrowserManagerLike {
     browser: SystemBrowserInfo,
     safeUrl: string,
     hostname: string,
-    preferredTitle?: string
+    preferredTitle: string | undefined,
+    isolatedProfile: boolean
   ): Promise<WatchBrowserLaunchResult> {
     const capturer = this.desktopCapturer!;
     const beforeSources = await capturer.getSources({
@@ -227,33 +277,32 @@ export class WatchBrowserManager implements WatchBrowserManagerLike {
     });
     const beforeIds = new Set(beforeSources.map((s) => s.id));
 
-    const profileRoot = this.runtimeDir
-      ? path.join(this.runtimeDir, 'watch-browser')
-      : path.join(os.tmpdir(), 'nullmesh-watch-browser');
-    fs.mkdirSync(profileRoot, { recursive: true });
+    let profileRoot: string | undefined;
+    if (isolatedProfile) {
+      profileRoot = this.runtimeDir
+        ? path.join(this.runtimeDir, 'watch-browser')
+        : path.join(os.tmpdir(), 'nullmesh-watch-browser');
+      fs.mkdirSync(profileRoot, { recursive: true });
+    }
 
-    const args = [
-      `--user-data-dir=${profileRoot}`,
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-gpu',
-      '--autoplay-policy=no-user-gesture-required',
-      '--disable-features=HardwareMediaKeyHandling,MediaSessionService',
-      '--window-size=1280,720',
-      `--app=${safeUrl}`,
-    ];
+    const args = buildBrowserLaunchArgs(safeUrl, { isolatedProfile, profileRoot });
 
     const child = spawn(browser.executablePath, args, {
       stdio: 'ignore',
-      detached: false,
+      detached: !isolatedProfile,
       windowsHide: false,
     });
-    this.childProc = child;
-    this.childPid = child.pid ?? null;
+    if (!isolatedProfile) {
+      child.unref();
+    }
+    this.activeIsolated = isolatedProfile;
+    this.activeWindowHwnd = null;
+    this.childProc = isolatedProfile ? child : null;
+    this.childPid = isolatedProfile ? (child.pid ?? null) : null;
 
     let exitedEarly = false;
     child.once('exit', () => {
-      if (this.childProc === child) {
+      if (isolatedProfile && this.childProc === child) {
         exitedEarly = true;
         this.childProc = null;
         this.childPid = null;
@@ -263,7 +312,9 @@ export class WatchBrowserManager implements WatchBrowserManagerLike {
     const deadline = Date.now() + 10_000;
     while (Date.now() < deadline) {
       await delay(250);
-      if (this.childProc !== child && exitedEarly) {
+      // In isolated mode, process exit means launch failed; in default profile mode,
+      // Chrome's launcher stub exits right after forwarding --app=<url> to the main process.
+      if (isolatedProfile && this.childProc !== child && exitedEarly) {
         break;
       }
 
@@ -285,12 +336,14 @@ export class WatchBrowserManager implements WatchBrowserManagerLike {
             scoreNewWindowSource(a.name, preferredTitle, hostname, browser.name)
         );
         const chosen = newWindows[0]!;
+        const hwndMatch = /^window:(\d+):/.exec(chosen.id);
+        this.activeWindowHwnd = hwndMatch?.[1] ?? null;
         return {
           ok: true,
           sourceId: chosen.id,
           sourceName: chosen.name,
           browserName: browser.name,
-          pid: child.pid,
+          pid: isolatedProfile ? child.pid : undefined,
         };
       }
     }
@@ -356,10 +409,14 @@ export class WatchBrowserManager implements WatchBrowserManagerLike {
   async close(): Promise<void> {
     const proc = this.childProc;
     const pid = this.childPid;
+    const wasIsolated = this.activeIsolated;
+    const hwnd = this.activeWindowHwnd;
     this.childProc = null;
     this.childPid = null;
+    this.activeIsolated = false;
+    this.activeWindowHwnd = null;
 
-    if (pid) {
+    if (wasIsolated && pid) {
       if (process.platform === 'win32') {
         await new Promise<void>((resolve) => {
           execFile(
@@ -377,7 +434,20 @@ export class WatchBrowserManager implements WatchBrowserManagerLike {
         }
         await delay(250);
       }
-    } else if (proc) {
+    } else if (!wasIsolated && hwnd && /^\d+$/.test(hwnd) && process.platform === 'win32') {
+      // Close only the specific Watch Browser HWND (WM_CLOSE) without touching the user's normal Chrome tabs
+      const psScript =
+        `Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public class NMWin{[DllImport("user32.dll")]public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);}';` +
+        `[NMWin]::PostMessage([IntPtr]${hwnd}, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null`;
+      await new Promise<void>((resolve) => {
+        execFile(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
+          { timeout: 1500, windowsHide: true },
+          () => resolve()
+        );
+      });
+    } else if (wasIsolated && proc) {
       try {
         proc.kill();
       } catch {

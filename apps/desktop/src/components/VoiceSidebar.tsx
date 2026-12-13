@@ -170,6 +170,7 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
   const [scraperReferer, setScraperReferer] = useState('');
   const [scraperPreferBrowser, setScraperPreferBrowser] = useState(false);
   const [scraperForceBrowser, setScraperForceBrowser] = useState(false);
+  const [scraperIsolatedProfile, setScraperIsolatedProfile] = useState(false);
   const [scrapePreview, setScrapePreview] = useState<WatchPartyScrapePreview | null>(null);
   const [scrapeError, setScrapeError] = useState<string | null>(null);
   const [panicArmed, setPanicArmed] = useState(false);
@@ -697,7 +698,8 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
                         Boolean(scraperSelector.trim()) ||
                         Boolean(scraperReferer.trim()) ||
                         scraperPreferBrowser ||
-                        scraperForceBrowser;
+                        scraperForceBrowser ||
+                        scraperIsolatedProfile;
                       if (isHost && hasCustomOpts && onWatchWithOptions) {
                         void onWatchWithOptions(clean, {
                           iframeSelector: scraperSelector.trim() || undefined,
@@ -705,6 +707,7 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
                           preferBrowser: scraperPreferBrowser,
                           forceScrape: !scraperForceBrowser,
                           forceBrowser: scraperForceBrowser,
+                          isolatedProfile: scraperIsolatedProfile,
                         });
                       } else {
                         onWatchQuickCommand(`!watch ${clean}`);
@@ -843,6 +846,23 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
                           onChange={(e) => setScraperForceBrowser(e.target.checked)}
                         />
                         <span>Watch Browser mode (DRM / login sites)</span>
+                      </label>
+                      <label
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          fontSize: 10.5,
+                          color: 'var(--text-secondary)',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={scraperIsolatedProfile}
+                          onChange={(e) => setScraperIsolatedProfile(e.target.checked)}
+                        />
+                        <span>Isolated profile (--disable-gpu, logged out)</span>
                       </label>
                     </div>
                   )}

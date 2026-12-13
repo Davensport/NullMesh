@@ -115,6 +115,12 @@ export interface NullMeshDesktopAPI {
     requestedBy: string
   ): Promise<WatchPartyMediaItem>;
   playWatchMedia(url: string, itemId?: string): Promise<WatchPartyStreamResult>;
+  fallbackWatchToBrowser(
+    url: string,
+    itemId?: string,
+    title?: string,
+    isolatedProfile?: boolean
+  ): Promise<WatchPartyStreamResult>;
   stopWatchMedia(): Promise<void>;
   oneOffExport(payload: {
     suggestedFilename: string;
@@ -260,6 +266,14 @@ const api: NullMeshDesktopAPI = {
   selectWatchCandidate: (candidateId, requestedBy) =>
     ipcRenderer.invoke('nullmesh:watch-select-candidate', candidateId, requestedBy),
   playWatchMedia: (url, itemId) => ipcRenderer.invoke('nullmesh:watch-play', url, itemId),
+  fallbackWatchToBrowser: (url, itemId, title, isolatedProfile) =>
+    ipcRenderer.invoke(
+      'nullmesh:watch-fallback-browser',
+      url,
+      itemId,
+      title,
+      isolatedProfile
+    ),
   stopWatchMedia: () => ipcRenderer.invoke('nullmesh:watch-stop'),
   oneOffExport: (payload) => ipcRenderer.invoke('nullmesh:one-off-export', payload),
   panicWipe: (quitAfterWipe = false) => ipcRenderer.invoke('nullmesh:panic-wipe', quitAfterWipe),

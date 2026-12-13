@@ -32,6 +32,7 @@ export interface WatchResolveOptions extends IframeScrapeOptions {
   forceScrape?: boolean;
   forceBrowser?: boolean;
   allowBrowserFallback?: boolean;
+  isolatedProfile?: boolean;
 }
 
 export interface WatchPartyCandidatePreview {
@@ -64,12 +65,15 @@ interface ResolvedStreamPlan {
   mode: 'yt-dlp' | 'ffmpeg-direct' | 'browser-window';
   mediaUrl: string;
   headers: Record<string, string>;
+  sourcePageUrl?: string;
   title?: string;
+  isolatedProfile?: boolean;
 }
 
 interface StoredPreviewEntry {
   candidate: ScrapedMediaCandidate;
   pageTitle: string;
+  sourcePageUrl: string;
 }
 
 const MAX_PLAN_CACHE = 40;
@@ -257,13 +261,6 @@ export class WatchPartyBotManager {
       this.lastYtDlpStderr = '';
       this.lastFfmpegStderr = '';
 
-      res.writeHead(200, {
-        'Content-Type': 'video/mp4',
-        'Cache-Control': 'no-store',
-        'Accept-Ranges': 'none',
-        'Access-Control-Allow-Origin': '*',
-      });
-
       const transcodeOutputArgs = [
         '-c:v',
         'libx264',
@@ -300,6 +297,122 @@ export class WatchPartyBotManager {
         'pipe:1',
       ];
 
+      const attachPipelines = (
+        ffmpeg: ChildProcessWithoutNullStreams,
+        ytDlp?: ChildProcessWithoutNullStreams
+      ) => {
+        let headersSent = false;
+        let cleaned = false;
+
+        const onDrain = () => {
+          if (!cleaned) {
+            try {
+              ffmpeg.stdout.resume();
+            } catch {
+              // ignore
+            }
+          }
+        };
+
+        ffmpeg.stdout.on('data', (chunk: Buffer) => {
+          if (cleaned || chunk.length === 0 || res.writableEnded) return;
+          if (!headersSent) {
+            headersSent = true;
+            res.writeHead(200, {
+              'Content-Type': 'video/mp4',
+              'Cache-Control': 'no-store',
+              'Accept-Ranges': 'none',
+              'Access-Control-Allow-Origin': '*',
+            });
+          }
+          const ok = res.write(chunk);
+          if (!ok) {
+            try {
+              ffmpeg.stdout.pause();
+            } catch {
+              // ignore
+            }
+            res.once('drain', onDrain);
+          }
+        });
+
+        ffmpeg.stdout.on('error', () => {});
+        ffmpeg.stderr.on('data', (chunk: Buffer) => {
+          if (this.lastFfmpegStderr.length < 400) {
+            this.lastFfmpegStderr += chunk
+              .toString('utf8')
+              .slice(0, 400 - this.lastFfmpegStderr.length);
+          }
+        });
+
+        if (ytDlp) {
+          ytDlp.stdout.pipe(ffmpeg.stdin);
+          ytDlp.stdout.on('error', () => {});
+          ytDlp.stderr.on('data', (chunk: Buffer) => {
+            if (this.lastYtDlpStderr.length < 400) {
+              this.lastYtDlpStderr += chunk
+                .toString('utf8')
+                .slice(0, 400 - this.lastYtDlpStderr.length);
+            }
+          });
+          ffmpeg.stdin.on('error', () => {});
+          ytDlp.on('close', () => {
+            try {
+              ffmpeg.stdin.end();
+            } catch {
+              // ignore
+            }
+          });
+        }
+
+        const cleanupCurrent = () => {
+          if (cleaned) return;
+          cleaned = true;
+          res.removeListener('drain', onDrain);
+          if (ytDlp && this.ytDlpProc === ytDlp) {
+            this.ytDlpProc = null;
+          }
+          if (this.ffmpegProc === ffmpeg) {
+            this.ffmpegProc = null;
+          }
+          if (ytDlp) {
+            try {
+              ytDlp.kill();
+            } catch {
+              // ignore
+            }
+          }
+          try {
+            ffmpeg.kill();
+          } catch {
+            // ignore
+          }
+          if (!headersSent && !res.writableEnded) {
+            headersSent = true;
+            const errMsg =
+              (this.lastFfmpegStderr || this.lastYtDlpStderr).trim().slice(0, 240) ||
+              'FFmpeg exited before producing stream';
+            res.writeHead(502, {
+              'Content-Type': 'text/plain',
+              'Cache-Control': 'no-store',
+            });
+            res.end(errMsg);
+            return;
+          }
+          if (!res.writableEnded) {
+            res.end();
+          }
+        };
+
+        req.on('close', cleanupCurrent);
+        res.on('close', cleanupCurrent);
+        if (ytDlp) {
+          ytDlp.on('error', cleanupCurrent);
+        }
+        ffmpeg.on('error', cleanupCurrent);
+        ffmpeg.on('close', cleanupCurrent);
+      };
+
       if (plan.mode === 'ffmpeg-direct') {
         const headerArgs = buildFfmpegHeaderArgs(plan.headers);
         const ffmpeg = spawn(
@@ -327,34 +440,7 @@ export class WatchPartyBotManager {
         ) as unknown as ChildProcessWithoutNullStreams;
 
         this.ffmpegProc = ffmpeg;
-        ffmpeg.stdout.pipe(res);
-        ffmpeg.stdout.on('error', () => {});
-        ffmpeg.stderr.on('data', (chunk: Buffer) => {
-          if (this.lastFfmpegStderr.length < 400) {
-            this.lastFfmpegStderr += chunk
-              .toString('utf8')
-              .slice(0, 400 - this.lastFfmpegStderr.length);
-          }
-        });
-
-        const cleanupDirect = () => {
-          if (this.ffmpegProc === ffmpeg) {
-            this.ffmpegProc = null;
-          }
-          try {
-            ffmpeg.kill();
-          } catch {
-            // ignore
-          }
-          if (!res.writableEnded) {
-            res.end();
-          }
-        };
-
-        req.on('close', cleanupDirect);
-        res.on('close', cleanupDirect);
-        ffmpeg.on('error', cleanupDirect);
-        ffmpeg.on('close', cleanupDirect);
+        attachPipelines(ffmpeg);
         return;
       }
 
@@ -386,62 +472,7 @@ export class WatchPartyBotManager {
 
       this.ytDlpProc = ytDlp;
       this.ffmpegProc = ffmpeg;
-
-      ytDlp.stdout.pipe(ffmpeg.stdin);
-      ffmpeg.stdout.pipe(res);
-
-      ytDlp.stdout.on('error', () => {});
-      ytDlp.stderr.on('data', (chunk: Buffer) => {
-        if (this.lastYtDlpStderr.length < 400) {
-          this.lastYtDlpStderr += chunk
-            .toString('utf8')
-            .slice(0, 400 - this.lastYtDlpStderr.length);
-        }
-      });
-      ffmpeg.stdin.on('error', () => {});
-      ffmpeg.stdout.on('error', () => {});
-      ffmpeg.stderr.on('data', (chunk: Buffer) => {
-        if (this.lastFfmpegStderr.length < 400) {
-          this.lastFfmpegStderr += chunk
-            .toString('utf8')
-            .slice(0, 400 - this.lastFfmpegStderr.length);
-        }
-      });
-
-      const cleanupCurrent = () => {
-        if (this.ytDlpProc === ytDlp) {
-          this.ytDlpProc = null;
-        }
-        if (this.ffmpegProc === ffmpeg) {
-          this.ffmpegProc = null;
-        }
-        try {
-          ytDlp.kill();
-        } catch {
-          // ignore
-        }
-        try {
-          ffmpeg.kill();
-        } catch {
-          // ignore
-        }
-        if (!res.writableEnded) {
-          res.end();
-        }
-      };
-
-      req.on('close', cleanupCurrent);
-      res.on('close', cleanupCurrent);
-      ytDlp.on('error', cleanupCurrent);
-      ffmpeg.on('error', cleanupCurrent);
-      ffmpeg.on('close', cleanupCurrent);
-      ytDlp.on('close', () => {
-        try {
-          ffmpeg.stdin.end();
-        } catch {
-          // ignore
-        }
-      });
+      attachPipelines(ffmpeg, ytDlp);
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -480,7 +511,8 @@ export class WatchPartyBotManager {
   private async resolveWithYtDlp(
     target: string,
     requestedBy: string,
-    headers: Record<string, string> = {}
+    headers: Record<string, string> = {},
+    sourcePageUrl?: string
   ): Promise<WatchPartyMediaItem> {
     const ytDlpPath = findBinary('yt-dlp');
     if (!ytDlpPath) {
@@ -546,6 +578,8 @@ export class WatchPartyBotManager {
       mode: 'yt-dlp',
       mediaUrl: safeUrl,
       headers,
+      sourcePageUrl: sourcePageUrl ?? (/^https?:\/\//i.test(target) ? target : safeUrl),
+      title,
     });
 
     return {
@@ -562,12 +596,18 @@ export class WatchPartyBotManager {
   private async materializeCandidate(
     candidate: ScrapedMediaCandidate,
     pageTitle: string,
-    requestedBy: string
+    requestedBy: string,
+    sourcePageUrl?: string
   ): Promise<WatchPartyMediaItem> {
     const safeUrl = normalizeHttpUrl(candidate.url);
 
     if (candidate.kind === 'iframe-embed') {
-      return this.resolveWithYtDlp(safeUrl, requestedBy, candidate.headers);
+      return this.resolveWithYtDlp(
+        safeUrl,
+        requestedBy,
+        candidate.headers,
+        sourcePageUrl ?? safeUrl
+      );
     }
 
     const id = candidate.id || `wp-${Date.now().toString(36)}`;
@@ -578,6 +618,8 @@ export class WatchPartyBotManager {
       mode: 'ffmpeg-direct',
       mediaUrl: safeUrl,
       headers: candidate.headers,
+      sourcePageUrl: sourcePageUrl ?? safeUrl,
+      title,
     });
 
     return {
@@ -607,6 +649,7 @@ export class WatchPartyBotManager {
       setBoundedMap(this.previewPlans, cand.id, {
         candidate: cand,
         pageTitle: res.pageTitle,
+        sourcePageUrl: res.pageUrl,
       });
       return {
         id: cand.id,
@@ -638,13 +681,19 @@ export class WatchPartyBotManager {
     if (!entry) {
       throw new Error('Scraped stream candidate expired or not found. Please scan again.');
     }
-    return this.materializeCandidate(entry.candidate, entry.pageTitle, requestedBy);
+    return this.materializeCandidate(
+      entry.candidate,
+      entry.pageTitle,
+      requestedBy,
+      entry.sourcePageUrl
+    );
   }
 
   private buildBrowserWindowItem(
     targetUrl: string,
     requestedBy: string,
-    titleHint?: string
+    titleHint?: string,
+    isolatedProfile?: boolean
   ): WatchPartyMediaItem {
     const id = `wp-wb-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
     const title = titleHint?.trim() || getDomainLabel(targetUrl);
@@ -653,7 +702,9 @@ export class WatchPartyBotManager {
       mode: 'browser-window',
       mediaUrl: targetUrl,
       headers: {},
+      sourcePageUrl: targetUrl,
       title,
+      isolatedProfile,
     });
     return {
       id,
@@ -686,7 +737,12 @@ export class WatchPartyBotManager {
       if (!this.watchBrowser) {
         throw new Error('Watch Browser capture is not available in this environment.');
       }
-      return this.buildBrowserWindowItem(targetUrl, requestedBy);
+      return this.buildBrowserWindowItem(
+        targetUrl,
+        requestedBy,
+        undefined,
+        options.isolatedProfile
+      );
     }
 
     const ffmpegPath = findBinary('ffmpeg');
@@ -704,6 +760,7 @@ export class WatchPartyBotManager {
         mode: 'ffmpeg-direct',
         mediaUrl: targetUrl,
         headers,
+        sourcePageUrl: targetUrl,
       });
       return {
         id,
@@ -721,7 +778,7 @@ export class WatchPartyBotManager {
         const ytHeaders: Record<string, string> = {};
         if (options.referer) ytHeaders.Referer = options.referer;
         if (options.userAgent) ytHeaders['User-Agent'] = options.userAgent;
-        return await this.resolveWithYtDlp(targetUrl, requestedBy, ytHeaders);
+        return await this.resolveWithYtDlp(targetUrl, requestedBy, ytHeaders, targetUrl);
       } catch {
         // Fall through to custom iframe scraping
       }
@@ -738,7 +795,12 @@ export class WatchPartyBotManager {
 
       for (const candidate of scrapeResult.candidates) {
         try {
-          return await this.materializeCandidate(candidate, scrapeResult.pageTitle, requestedBy);
+          return await this.materializeCandidate(
+            candidate,
+            scrapeResult.pageTitle,
+            requestedBy,
+            targetUrl
+          );
         } catch (err) {
           lastErr = err instanceof Error ? err : new Error(String(err));
         }
@@ -746,7 +808,12 @@ export class WatchPartyBotManager {
     }
 
     if (options.allowBrowserFallback !== false && this.watchBrowser) {
-      return this.buildBrowserWindowItem(targetUrl, requestedBy, scrapeResult?.pageTitle);
+      return this.buildBrowserWindowItem(
+        targetUrl,
+        requestedBy,
+        scrapeResult?.pageTitle,
+        options.isolatedProfile
+      );
     }
 
     if (scrapeResult?.captchaDetected && scrapeResult.candidates.length === 0) {
@@ -793,7 +860,9 @@ export class WatchPartyBotManager {
       }
       this.stop();
       const playId = ++this.playSeq;
-      const launchRes = await this.watchBrowser.open(plan.mediaUrl, plan.title);
+      const launchRes = await this.watchBrowser.open(plan.mediaUrl, plan.title, {
+        isolatedProfile: plan.isolatedProfile,
+      });
       if (!launchRes.ok || !launchRes.sourceId) {
         return {
           ok: false,
@@ -834,6 +903,58 @@ export class WatchPartyBotManager {
       playId,
       mode: 'mp4-stream',
       streamUrl: `http://127.0.0.1:${port}/${this.sessionToken}/stream/${playId}.mp4`,
+    };
+  }
+
+  async fallbackToBrowser(
+    url: string,
+    itemId?: string,
+    title?: string,
+    isolatedProfile?: boolean
+  ): Promise<WatchPartyStreamResult> {
+    if (!this.watchBrowser) {
+      return {
+        ok: false,
+        playId: this.playSeq,
+        error: 'Watch Browser capture is not available.',
+      };
+    }
+
+    const existingPlan =
+      (itemId ? this.streamPlans.get(itemId) : undefined) ??
+      this.streamPlans.get(url);
+    let targetPageUrl: string;
+    try {
+      targetPageUrl = normalizeHttpUrl(existingPlan?.sourcePageUrl || url);
+    } catch (err) {
+      return {
+        ok: false,
+        playId: this.playSeq,
+        error: err instanceof Error ? err.message : 'Invalid fallback URL',
+      };
+    }
+
+    const resolvedTitle = title?.trim() || existingPlan?.title;
+    this.stop();
+    const playId = ++this.playSeq;
+    const launchRes = await this.watchBrowser.open(targetPageUrl, resolvedTitle, {
+      isolatedProfile: isolatedProfile ?? existingPlan?.isolatedProfile,
+    });
+    if (!launchRes.ok || !launchRes.sourceId) {
+      return {
+        ok: false,
+        playId,
+        error: launchRes.error || 'Failed to launch Watch Browser window.',
+      };
+    }
+
+    return {
+      ok: true,
+      playId,
+      mode: 'browser-window',
+      captureSourceId: launchRes.sourceId,
+      captureSourceName: launchRes.sourceName,
+      browserName: launchRes.browserName,
     };
   }
 
