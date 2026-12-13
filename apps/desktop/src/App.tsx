@@ -4,6 +4,7 @@ import type { LocalPreferences, SavedSoundboardClip } from '../electron/localPre
 import type { SavedPermanentRoom } from '../electron/roomVault.js';
 import { NullMeshClient, type MeshUiState, type ResumeRoomPayload } from './webrtc/peerMesh.js';
 import type { AudioPipelineConfig } from './webrtc/audioPipeline.js';
+import { buildVoiceHudPayload } from './webrtc/voiceHud.js';
 import { RoomGate } from './components/RoomGate.js';
 import { VoiceSidebar, type MusicBotDepsNotice } from './components/VoiceSidebar.js';
 import { StageView } from './components/StageView.js';
@@ -20,6 +21,16 @@ export const App: React.FC = () => {
   const [chatOpen, setChatOpen] = useState(true);
   const chatOpenRef = useRef(chatOpen);
   chatOpenRef.current = chatOpen;
+  const [voiceHudOpen, setVoiceHudOpen] = useState(false);
+  const voiceHudOpenRef = useRef(voiceHudOpen);
+  voiceHudOpenRef.current = voiceHudOpen;
+  const [voiceHudClickThrough, setVoiceHudClickThrough] = useState(false);
+  const [voiceHudSpeakersOnly, setVoiceHudSpeakersOnly] = useState(false);
+  const voiceHudSpeakersOnlyRef = useRef(voiceHudSpeakersOnly);
+  voiceHudSpeakersOnlyRef.current = voiceHudSpeakersOnly;
+  const voiceHudDefaultOpenRef = useRef(false);
+  const resumeOverrideVoiceHudRef = useRef<boolean | null>(null);
+  const wasConnectedRef = useRef(false);
   const [modalState, setModalState] = useState<{
     open: boolean;
     mode: 'settings' | 'share-picker';
@@ -128,6 +139,8 @@ export const App: React.FC = () => {
           deafenAccelerator,
           debugLogAccelerator,
           soundCuesEnabled: client.soundCues.isEnabled(),
+          voiceHudEnabled: voiceHudOpenRef.current,
+          voiceHudSpeakersOnly: voiceHudSpeakersOnlyRef.current,
           inputDeviceId: cfg.inputDeviceId ?? '',
           outputDeviceId: cfg.outputDeviceId ?? '',
           ...labels,
@@ -235,6 +248,12 @@ export const App: React.FC = () => {
       if (res.prefs.soundCuesEnabled !== undefined) {
         client.setSoundCuesEnabled(res.prefs.soundCuesEnabled);
       }
+      if (typeof res.prefs.voiceHudEnabled === 'boolean') {
+        voiceHudDefaultOpenRef.current = res.prefs.voiceHudEnabled;
+      }
+      if (typeof res.prefs.voiceHudSpeakersOnly === 'boolean') {
+        setVoiceHudSpeakersOnly(res.prefs.voiceHudSpeakersOnly);
+      }
       void window.nullmeshAPI?.loadSoundboardClips().then((clips) => {
         customClipsRef.current = clips;
         setCustomSoundClips(clips);
@@ -296,6 +315,11 @@ export const App: React.FC = () => {
           if (!resume || (resume.roomMode !== 'permanent' && resume.roomMode !== 'ephemeral')) {
             return;
           }
+          if (typeof resume.voiceHudSpeakersOnly === 'boolean') {
+            setVoiceHudSpeakersOnly(resume.voiceHudSpeakersOnly);
+          }
+          resumeOverrideVoiceHudRef.current =
+            typeof resume.voiceHudOpen === 'boolean' ? resume.voiceHudOpen : null;
           await client.createOrJoinRoom({
             displayName: resume.displayName || 'Peer',
             signalingUrl: 'ws://127.0.0.1:8443',
@@ -435,7 +459,16 @@ export const App: React.FC = () => {
     if (!window.nullmeshAPI?.isElectron || updatingApp) return;
     setUpdatingApp(true);
     setUpdateError(null);
-    const resume = client.getResumeRoomPayload({ chatOpen: chatOpenRef.current });
+    const resume = client.getResumeRoomPayload({
+      chatOpen: chatOpenRef.current,
+      voiceHudOpen: voiceHudOpenRef.current,
+      voiceHudSpeakersOnly: voiceHudSpeakersOnlyRef.current,
+    });
+    if (voiceHudOpenRef.current) {
+      await window.nullmeshAPI.setVoiceHudOpen(false).catch(() => {});
+      setVoiceHudOpen(false);
+      setVoiceHudClickThrough(false);
+    }
     if (client.getSnapshot().connected) {
       await client.leaveRoom();
     }
@@ -542,6 +575,94 @@ export const App: React.FC = () => {
       window.removeEventListener('keyup', onKeyUp);
     };
   }, [client, audioConfig.transmissionMode, handleExportDebugLog]);
+
+  useEffect(() => {
+    if (!window.nullmeshAPI?.isElectron) return;
+    return window.nullmeshAPI.onVoiceHudAction((action) => {
+      if (action.type === 'closed') {
+        setVoiceHudOpen(false);
+        setVoiceHudClickThrough(false);
+        voiceHudDefaultOpenRef.current = false;
+        persistPrefsIfEnabled({ voiceHudEnabled: false });
+        return;
+      }
+      if (action.type === 'toggle-click-through') {
+        setVoiceHudClickThrough((v) => !v);
+        return;
+      }
+      if (action.type === 'toggle-speakers-only') {
+        const next = !voiceHudSpeakersOnlyRef.current;
+        setVoiceHudSpeakersOnly(next);
+        persistPrefsIfEnabled({ voiceHudSpeakersOnly: next });
+        return;
+      }
+      const snap = client.getSnapshot();
+      if (!snap.connected) return;
+      if (action.type === 'toggle-mute') {
+        void client.setMuted(!snap.localMuted);
+      } else if (action.type === 'toggle-deafen') {
+        void client.setDeafened(!snap.localDeafened);
+      }
+    });
+  }, [client, persistPrefsIfEnabled]);
+
+  useEffect(() => {
+    const api = window.nullmeshAPI;
+    const prevConnected = wasConnectedRef.current;
+    wasConnectedRef.current = state.connected;
+
+    if (!prevConnected && state.connected) {
+      const shouldOpenHud =
+        resumeOverrideVoiceHudRef.current !== null
+          ? resumeOverrideVoiceHudRef.current
+          : voiceHudDefaultOpenRef.current;
+      resumeOverrideVoiceHudRef.current = null;
+      if (shouldOpenHud && api?.isElectron && !voiceHudOpenRef.current) {
+        void api.setVoiceHudOpen(true).then((res) => {
+          setVoiceHudOpen(res.open);
+          setVoiceHudClickThrough(res.clickThrough);
+        });
+      }
+    }
+
+    if (!state.connected) {
+      if (voiceHudOpenRef.current) {
+        setVoiceHudOpen(false);
+        setVoiceHudClickThrough(false);
+        if (api?.isElectron) {
+          void api.setVoiceHudOpen(false);
+        }
+      }
+      return;
+    }
+
+    if (voiceHudOpen && api?.isElectron) {
+      api.updateVoiceHudState(
+        buildVoiceHudPayload(state, {
+          clickThrough: voiceHudClickThrough,
+          speakersOnly: voiceHudSpeakersOnly,
+        })
+      );
+    }
+  }, [state, voiceHudOpen, voiceHudClickThrough, voiceHudSpeakersOnly]);
+
+  const handleToggleVoiceHud = useCallback(async () => {
+    const api = window.nullmeshAPI;
+    if (!api?.isElectron) return;
+    const next = !voiceHudOpenRef.current;
+    voiceHudDefaultOpenRef.current = next;
+    persistPrefsIfEnabled({ voiceHudEnabled: next });
+    const res = await api.setVoiceHudOpen(next);
+    setVoiceHudOpen(res.open);
+    setVoiceHudClickThrough(res.clickThrough);
+  }, [persistPrefsIfEnabled]);
+
+  const handleToggleVoiceHudClickThrough = useCallback(async () => {
+    const api = window.nullmeshAPI;
+    if (!api?.isElectron || !voiceHudOpenRef.current) return;
+    const next = await api.setVoiceHudClickThrough(!voiceHudClickThrough);
+    setVoiceHudClickThrough(next);
+  }, [voiceHudClickThrough]);
 
   useEffect(() => {
     if (!state.connected || state.musicBot.active) {
@@ -914,6 +1035,16 @@ export const App: React.FC = () => {
         state={state}
         chatOpen={chatOpen}
         onToggleChat={() => setChatOpen((v) => !v)}
+        voiceHudOpen={voiceHudOpen}
+        voiceHudClickThrough={voiceHudClickThrough}
+        onToggleVoiceHud={
+          window.nullmeshAPI?.isElectron ? () => void handleToggleVoiceHud() : undefined
+        }
+        onToggleVoiceHudClickThrough={
+          window.nullmeshAPI?.isElectron
+            ? () => void handleToggleVoiceHudClickThrough()
+            : undefined
+        }
         onRequestViewerQuality={(pid, preset) =>
           void client.requestRemoteStreamQuality(pid, preset)
         }

@@ -10,6 +10,7 @@ import {
   globalShortcut,
   ipcMain,
   safeStorage,
+  screen,
   session,
 } from 'electron';
 import {
@@ -50,6 +51,7 @@ import {
   scrubAndDeleteRoomVault,
   type SavedPermanentRoom,
 } from './roomVault.js';
+import type { VoiceHudAction, VoiceHudStatePayload } from './voiceHudTypes.js';
 
 // Consume any in-memory auto-rejoin room payload handed over across an update relaunch.
 let pendingResumeRoomJson: string | null = null;
@@ -82,6 +84,10 @@ for (const sw of getZeroTraceChromiumSwitches(process.platform, process.env)) {
 }
 
 let mainWindow: BrowserWindow | null = null;
+let hudWindow: BrowserWindow | null = null;
+let hudClickThrough = false;
+let lastHudBounds: { x: number; y: number } | null = null;
+let lastHudState: VoiceHudStatePayload | null = null;
 const popoutWindows = new Map<string, BrowserWindow>();
 let ephemeralSession: Electron.Session | null = null;
 let pendingDisplaySourceId: string | null = null;
@@ -109,6 +115,156 @@ function performFinalScrubSync(): { scrubbedFiles: number; scrubbedBytes: number
   return {
     scrubbedFiles: res.filesScrubbed,
     scrubbedBytes: res.bytesScrubbed,
+  };
+}
+
+function closeVoiceHudWindow(notifyMain = false): void {
+  const win = hudWindow;
+  hudWindow = null;
+  hudClickThrough = false;
+  if (win && !win.isDestroyed()) {
+    win.destroy();
+  }
+  if (notifyMain && mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('nullmesh:voice-hud-action', {
+      type: 'closed',
+    } satisfies VoiceHudAction);
+  }
+}
+
+function applyHudClickThrough(enabled: boolean): void {
+  hudClickThrough = enabled;
+  if (hudWindow && !hudWindow.isDestroyed()) {
+    hudWindow.setIgnoreMouseEvents(enabled, { forward: true });
+    try {
+      hudWindow.setFocusable(!enabled);
+    } catch {
+      // Ignore platforms/WMs that disallow toggling focusability dynamically
+    }
+  }
+  if (lastHudState) {
+    lastHudState = { ...lastHudState, clickThrough: enabled };
+    if (hudWindow && !hudWindow.isDestroyed()) {
+      hudWindow.webContents.send('nullmesh:voice-hud-state', lastHudState);
+    }
+  }
+}
+
+async function openVoiceHudWindow(): Promise<{ open: boolean; clickThrough: boolean }> {
+  if (hudWindow && !hudWindow.isDestroyed()) {
+    hudWindow.showInactive();
+    return { open: true, clickThrough: hudClickThrough };
+  }
+
+  let posX = 20;
+  let posY = 20;
+  try {
+    const displays = screen.getAllDisplays();
+    const primary = screen.getPrimaryDisplay();
+    const validLast =
+      lastHudBounds &&
+      displays.some((d) => {
+        const wa = d.workArea;
+        return (
+          lastHudBounds!.x >= wa.x - 120 &&
+          lastHudBounds!.x <= wa.x + wa.width - 40 &&
+          lastHudBounds!.y >= wa.y - 40 &&
+          lastHudBounds!.y <= wa.y + wa.height - 40
+        );
+      });
+    if (validLast && lastHudBounds) {
+      posX = lastHudBounds.x;
+      posY = lastHudBounds.y;
+    } else if (primary?.workArea) {
+      posX = primary.workArea.x + 20;
+      posY = primary.workArea.y + 20;
+    }
+  } catch {
+    // Fall back to default coordinates
+  }
+
+  hudClickThrough = false;
+  const created = new BrowserWindow({
+    width: 248,
+    height: 140,
+    x: posX,
+    y: posY,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    hasShadow: false,
+    show: false,
+    icon: resolveAppIconPath(),
+    title: 'NullMesh Voice HUD',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      session: ephemeralSession ?? undefined,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+      spellcheck: false,
+      devTools: process.env.NODE_ENV === 'development',
+    },
+  });
+
+  hudWindow = created;
+  created.setContentProtection(false);
+  try {
+    created.setAlwaysOnTop(true, process.platform === 'win32' ? 'screen-saver' : 'floating');
+    created.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  } catch {
+    created.setAlwaysOnTop(true);
+  }
+
+  created.on('moved', () => {
+    if (created.isDestroyed()) return;
+    const b = created.getBounds();
+    lastHudBounds = { x: b.x, y: b.y };
+  });
+
+  created.on('closed', () => {
+    if (hudWindow !== created) return;
+    hudWindow = null;
+    hudClickThrough = false;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('nullmesh:voice-hud-action', {
+        type: 'closed',
+      } satisfies VoiceHudAction);
+    }
+  });
+
+  created.once('ready-to-show', () => {
+    if (!created.isDestroyed()) {
+      created.showInactive();
+    }
+  });
+
+  const devUrl = process.env.NULLMESH_DEV_URL;
+  if (devUrl) {
+    const sep = devUrl.includes('?') ? '&' : '?';
+    await created.loadURL(`${devUrl}${sep}view=hud`);
+  } else {
+    const indexHtml = path.join(__dirname, '../dist/index.html');
+    await created.loadFile(indexHtml, { query: { view: 'hud' } });
+  }
+
+  if (!created.isDestroyed() && lastHudState) {
+    created.webContents.send('nullmesh:voice-hud-state', {
+      ...lastHudState,
+      clickThrough: hudClickThrough,
+    });
+  }
+
+  return {
+    open: Boolean(hudWindow && !hudWindow.isDestroyed()),
+    clickThrough: hudClickThrough,
   };
 }
 
@@ -226,6 +382,7 @@ async function createMainWindow(): Promise<void> {
   }
 
   mainWindow.on('closed', () => {
+    closeVoiceHudWindow(false);
     for (const child of popoutWindows.values()) {
       if (!child.isDestroyed()) child.destroy();
     }
@@ -597,6 +754,51 @@ function registerIpcHandlers(): void {
     return true;
   });
 
+  ipcMain.handle('nullmesh:voice-hud-set-open', async (_event, open: boolean) => {
+    if (open) {
+      return openVoiceHudWindow();
+    }
+    closeVoiceHudWindow(false);
+    return { open: false, clickThrough: false };
+  });
+
+  ipcMain.handle('nullmesh:voice-hud-set-click-through', (_event, enabled: boolean) => {
+    applyHudClickThrough(Boolean(enabled));
+    return hudClickThrough;
+  });
+
+  ipcMain.on('nullmesh:voice-hud-update', (_event, payload: VoiceHudStatePayload) => {
+    lastHudState = { ...payload, clickThrough: hudClickThrough };
+    if (hudWindow && !hudWindow.isDestroyed()) {
+      hudWindow.webContents.send('nullmesh:voice-hud-state', lastHudState);
+    }
+  });
+
+  ipcMain.on('nullmesh:voice-hud-resize', (_event, rawHeight: number) => {
+    if (!hudWindow || hudWindow.isDestroyed()) return;
+    const clamped = Number.isFinite(rawHeight)
+      ? Math.max(64, Math.min(460, Math.round(rawHeight)))
+      : 120;
+    const [w = 248, curH = 0] = hudWindow.getSize();
+    if (Math.abs(curH - clamped) >= 2) {
+      hudWindow.setContentSize(w, clamped);
+    }
+  });
+
+  ipcMain.on('nullmesh:voice-hud-action', (_event, action: VoiceHudAction) => {
+    if (!action || typeof action.type !== 'string') return;
+    if (action.type === 'close') {
+      closeVoiceHudWindow(true);
+      return;
+    }
+    if (action.type === 'toggle-click-through') {
+      applyHudClickThrough(!hudClickThrough);
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('nullmesh:voice-hud-action', action);
+    }
+  });
+
   ipcMain.handle('nullmesh:load-local-prefs', () => {
     return loadLocalPreferences();
   });
@@ -663,6 +865,8 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle('nullmesh:panic-wipe', async (_event, quitAfterWipe = false) => {
+    closeVoiceHudWindow(false);
+    lastHudState = null;
     nativeLoopback.stop();
     musicBot.stop(mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined);
     publicTunnel.stop();
@@ -749,6 +953,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', async () => {
+  closeVoiceHudWindow(false);
   nativeLoopback.stop();
   musicBot.stop();
   publicTunnel.stop();

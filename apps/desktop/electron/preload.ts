@@ -14,6 +14,9 @@ import type {
   SavedSoundboardClip,
 } from './localPreferences.js';
 import type { RoomVaultLoadResult, SavedPermanentRoom } from './roomVault.js';
+import type { VoiceHudAction, VoiceHudStatePayload } from './voiceHudTypes.js';
+
+export type { VoiceHudAction, VoiceHudStatePayload };
 
 export interface EmbeddedSignalingStatus {
   running: boolean;
@@ -70,6 +73,13 @@ export interface NullMeshDesktopAPI {
   ): Promise<{ ok: boolean; rooms: SavedPermanentRoom[]; error?: string }>;
   clearRoomVault(): Promise<{ scrubbed: boolean }>;
   setPopoutPin(frameName: string, alwaysOnTop: boolean): Promise<boolean>;
+  setVoiceHudOpen(open: boolean): Promise<{ open: boolean; clickThrough: boolean }>;
+  setVoiceHudClickThrough(enabled: boolean): Promise<boolean>;
+  updateVoiceHudState(state: VoiceHudStatePayload): void;
+  resizeVoiceHud(height: number): void;
+  sendVoiceHudAction(action: VoiceHudAction): void;
+  onVoiceHudState(listener: (state: VoiceHudStatePayload) => void): () => void;
+  onVoiceHudAction(listener: (action: VoiceHudAction) => void): () => void;
   readClipboardText(): Promise<string>;
   writeClipboardText(text: string): Promise<boolean>;
   onDeepLink(listener: (inviteUri: string) => void): () => void;
@@ -164,6 +174,24 @@ const api: NullMeshDesktopAPI = {
   clearRoomVault: () => ipcRenderer.invoke('nullmesh:clear-room-vault'),
   setPopoutPin: (frameName, alwaysOnTop) =>
     ipcRenderer.invoke('nullmesh:set-popout-pin', frameName, alwaysOnTop),
+  setVoiceHudOpen: (open) => ipcRenderer.invoke('nullmesh:voice-hud-set-open', open),
+  setVoiceHudClickThrough: (enabled) =>
+    ipcRenderer.invoke('nullmesh:voice-hud-set-click-through', enabled),
+  updateVoiceHudState: (state) => ipcRenderer.send('nullmesh:voice-hud-update', state),
+  resizeVoiceHud: (height) => ipcRenderer.send('nullmesh:voice-hud-resize', height),
+  sendVoiceHudAction: (action) => ipcRenderer.send('nullmesh:voice-hud-action', action),
+  onVoiceHudState: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, state: VoiceHudStatePayload) =>
+      listener(state);
+    ipcRenderer.on('nullmesh:voice-hud-state', handler);
+    return () => ipcRenderer.removeListener('nullmesh:voice-hud-state', handler);
+  },
+  onVoiceHudAction: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, action: VoiceHudAction) =>
+      listener(action);
+    ipcRenderer.on('nullmesh:voice-hud-action', handler);
+    return () => ipcRenderer.removeListener('nullmesh:voice-hud-action', handler);
+  },
   readClipboardText: () => ipcRenderer.invoke('nullmesh:read-clipboard'),
   writeClipboardText: (text) => ipcRenderer.invoke('nullmesh:write-clipboard', text),
   onDeepLink: (listener) => {

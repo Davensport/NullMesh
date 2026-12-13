@@ -181,6 +181,8 @@ export interface ResumeRoomPayload {
     trackUrls: string[];
   };
   chatOpen?: boolean;
+  voiceHudOpen?: boolean;
+  voiceHudSpeakersOnly?: boolean;
   recentMessages?: Array<{
     id: string;
     senderId: string;
@@ -232,6 +234,8 @@ export interface JoinRoomConfig {
     trackUrls: string[];
   };
   chatOpen?: boolean;
+  voiceHudOpen?: boolean;
+  voiceHudSpeakersOnly?: boolean;
   recentMessages?: Array<{
     id: string;
     senderId: string;
@@ -721,7 +725,11 @@ export class NullMeshClient {
     return this.isGuestSession ? null : this.permanentPassphrase;
   }
 
-  getResumeRoomPayload(extra?: { chatOpen?: boolean }): ResumeRoomPayload | null {
+  getResumeRoomPayload(extra?: {
+    chatOpen?: boolean;
+    voiceHudOpen?: boolean;
+    voiceHudSpeakersOnly?: boolean;
+  }): ResumeRoomPayload | null {
     if (!this.connected) return null;
     const audioCfg = this.audio.getConfig();
 
@@ -782,6 +790,10 @@ export class NullMeshClient {
       ...(resumeCamera ? { resumeCamera: true } : {}),
       ...(resumeMusicBot ? { resumeMusicBot } : {}),
       ...(extra?.chatOpen !== undefined ? { chatOpen: extra.chatOpen } : {}),
+      ...(extra?.voiceHudOpen !== undefined ? { voiceHudOpen: extra.voiceHudOpen } : {}),
+      ...(extra?.voiceHudSpeakersOnly !== undefined
+        ? { voiceHudSpeakersOnly: extra.voiceHudSpeakersOnly }
+        : {}),
       ...(recentMessages.length > 0 ? { recentMessages } : {}),
     };
     if (this.roomMode === 'permanent') {
@@ -4472,7 +4484,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.40',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.41',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,

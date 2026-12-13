@@ -36,6 +36,8 @@ export interface LocalPreferences {
   debugLogAccelerator?: string;
   soundCuesEnabled?: boolean;
   voiceCompressorEnabled?: boolean;
+  voiceHudEnabled?: boolean;
+  voiceHudSpeakersOnly?: boolean;
 }
 
 export interface SavedSoundboardClip {
@@ -162,6 +164,12 @@ export function sanitizeLocalPreferences(raw: unknown): LocalPreferences {
   if (typeof src.soundCuesEnabled === 'boolean') out.soundCuesEnabled = src.soundCuesEnabled;
   if (typeof src.voiceCompressorEnabled === 'boolean') {
     out.voiceCompressorEnabled = src.voiceCompressorEnabled;
+  }
+  if (typeof src.voiceHudEnabled === 'boolean') {
+    out.voiceHudEnabled = src.voiceHudEnabled;
+  }
+  if (typeof src.voiceHudSpeakersOnly === 'boolean') {
+    out.voiceHudSpeakersOnly = src.voiceHudSpeakersOnly;
   }
 
   return out;

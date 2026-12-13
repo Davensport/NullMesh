@@ -2,11 +2,13 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Lock,
+  Unlock,
   MessageSquare,
   Monitor,
   Maximize,
   Maximize2,
   Minimize,
+  PictureInPicture2,
   Eye,
   EyeOff,
   Volume2,
@@ -646,6 +648,10 @@ interface StageViewProps {
   state: MeshUiState;
   chatOpen: boolean;
   onToggleChat: () => void;
+  voiceHudOpen?: boolean;
+  voiceHudClickThrough?: boolean;
+  onToggleVoiceHud?: () => void;
+  onToggleVoiceHudClickThrough?: () => void;
   onRequestViewerQuality: (peerId: string, preset: VideoPresetId | 'auto') => void;
   onStreamVolumeChange: (peerId: string, volumePct: number) => void;
   onStreamMuteToggle: (peerId: string, muted: boolean) => void;
@@ -664,6 +670,10 @@ export const StageView: React.FC<StageViewProps> = ({
   state,
   chatOpen,
   onToggleChat,
+  voiceHudOpen = false,
+  voiceHudClickThrough = false,
+  onToggleVoiceHud,
+  onToggleVoiceHudClickThrough,
   onRequestViewerQuality,
   onStreamVolumeChange,
   onStreamMuteToggle,
@@ -823,6 +833,38 @@ export const StageView: React.FC<StageViewProps> = ({
             >
               {showSelfPreview ? <EyeOff size={14} /> : <Eye size={14} />}
               Self Preview
+            </button>
+          )}
+          {onToggleVoiceHud && (
+            <button
+              type="button"
+              className={`btn ${voiceHudOpen ? 'btn-primary' : 'btn-secondary'}`}
+              style={{ padding: '6px 10px', fontSize: 12 }}
+              title={
+                voiceHudOpen
+                  ? 'Hide Floating Mini Voice HUD'
+                  : 'Show Floating Mini Voice HUD overlay (always on top)'
+              }
+              onClick={onToggleVoiceHud}
+            >
+              <PictureInPicture2 size={14} />
+              Mini HUD
+            </button>
+          )}
+          {voiceHudOpen && onToggleVoiceHudClickThrough && (
+            <button
+              type="button"
+              className={`btn ${voiceHudClickThrough ? 'btn-primary' : 'btn-secondary'}`}
+              style={{ padding: '6px 10px', fontSize: 12 }}
+              title={
+                voiceHudClickThrough
+                  ? 'Unlock Mini HUD (currently click-through)'
+                  : 'Lock Mini HUD click-through so mouse clicks go to your game'
+              }
+              onClick={onToggleVoiceHudClickThrough}
+            >
+              {voiceHudClickThrough ? <Lock size={14} /> : <Unlock size={14} />}
+              {voiceHudClickThrough ? 'HUD Locked' : ''}
             </button>
           )}
           <button
