@@ -146,11 +146,18 @@ const StreamTile: React.FC<StreamTileProps> = ({
     scheduleHideControls();
   };
 
-  const toggleFullscreen = () => {
-    if (document.fullscreenElement === tileRef.current) {
+  const toggleFullscreen = (e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    const el = tileRef.current as
+      | (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void })
+      | null;
+    if (!el) return;
+    if (document.fullscreenElement === el) {
       void document.exitFullscreen().catch(() => {});
-    } else {
-      void tileRef.current?.requestFullscreen().catch(() => {});
+    } else if (typeof el.requestFullscreen === 'function') {
+      void el.requestFullscreen().catch(() => {});
+    } else if (typeof el.webkitRequestFullscreen === 'function') {
+      void el.webkitRequestFullscreen();
     }
   };
 

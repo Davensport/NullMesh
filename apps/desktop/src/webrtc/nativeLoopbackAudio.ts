@@ -4,9 +4,9 @@ class NullMeshLoopbackProcessor extends AudioWorkletProcessor {
     super();
     // 500ms stereo ring buffer @ 48kHz = 24000 frames per channel
     this.capFrames = 24000;
-    this.prebufferFrames = 2400; // 50ms pre-buffer
-    this.maxHold = 9600; // 200ms max hold before trim
-    this.trimTarget = 2880; // 60ms trim target
+    this.prebufferFrames = 1920; // 40ms pre-buffer
+    this.maxHold = 4800; // 100ms max hold before trim
+    this.trimTarget = 1920; // 40ms trim target
     this.left = new Float32Array(this.capFrames);
     this.right = new Float32Array(this.capFrames);
     this.readIdx = 0;

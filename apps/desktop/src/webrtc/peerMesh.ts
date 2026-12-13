@@ -1956,7 +1956,7 @@ export class NullMeshClient {
         let remoteAudioLevel: number | undefined;
         let audioConcealedSamples = 0;
         let audioTotalSamples = 0;
-        let audioCodecFmtp: string | undefined;
+        const audioCodecFmtps = new Set<string>();
 
         const codecs = new Map<string, { mime: string; fmtp?: string }>();
         const localCandidates = new Map<string, string>();
@@ -1994,7 +1994,7 @@ export class NullMeshClient {
               audioTxPackets += Number(report.packetsSent ?? 0);
               audioTxBytes += Number(report.bytesSent ?? 0);
               const c = codecs.get(report.codecId);
-              if (c) audioCodecFmtp = `${c.mime}${c.fmtp ? ` (${c.fmtp})` : ''}`;
+              if (c) audioCodecFmtps.add(`${c.mime}${c.fmtp ? ` (${c.fmtp})` : ''}`);
             }
             if (report.kind === 'video') {
               outWidth = report.frameWidth ?? outWidth;
@@ -2016,8 +2016,8 @@ export class NullMeshClient {
               audioConcealedSamples += Number(report.concealedSamples ?? 0);
               audioTotalSamples += Number(report.totalSamplesReceived ?? 0);
               const c = codecs.get(report.codecId);
-              if (c && !audioCodecFmtp) {
-                audioCodecFmtp = `${c.mime}${c.fmtp ? ` (${c.fmtp})` : ''}`;
+              if (c) {
+                audioCodecFmtps.add(`${c.mime}${c.fmtp ? ` (${c.fmtp})` : ''}`);
               }
             }
             if (report.kind === 'video') {
@@ -2093,7 +2093,8 @@ export class NullMeshClient {
             remoteAudioLevel,
             audioConcealedSamples,
             audioTotalSamples,
-            audioCodecFmtp,
+            audioCodecFmtp:
+              audioCodecFmtps.size > 0 ? Array.from(audioCodecFmtps).join(' | ') : undefined,
             videoTxFrames,
             videoRxFrames,
             videoFramesDecoded,
@@ -2118,7 +2119,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.10',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.11',
       connected: this.connected,
       localPeerId: this.localPeerId,
       displayName: this.displayName,

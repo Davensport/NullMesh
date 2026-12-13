@@ -1,7 +1,16 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import {
+  execFile,
+  execFileSync,
+  spawn,
+  type ChildProcessWithoutNullStreams,
+} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type { WebContents } from 'electron';
+import { planPipeWireExclusionLinks } from './pipewireExclusion.js';
+
+const execFileAsync = promisify(execFile);
 
 export const LOOPBACK_SAMPLE_RATE = 48000;
 export const LOOPBACK_CHANNELS = 2;
@@ -24,25 +33,73 @@ export class NativeAudioLoopbackManager {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private activeBackend: string | null = null;
   private partialBuf = Buffer.alloc(0);
+  private linuxNullSinkModuleId: string | null = null;
+  private linuxNullSinkName: string | null = null;
+  private linuxSyncTimer: NodeJS.Timeout | null = null;
 
   isRunning(): boolean {
     return this.proc !== null;
   }
 
-  async start(webContents: WebContents): Promise<LoopbackStartResult> {
+  async start(
+    webContents: WebContents,
+    getExcludedPids?: () => Set<number>
+  ): Promise<LoopbackStartResult> {
     this.stop();
 
     if (process.platform === 'win32') {
       return this.startWindowsHelper(webContents);
     }
     if (process.platform === 'linux') {
-      return this.startLinuxHelper(webContents);
+      return this.startLinuxHelper(webContents, getExcludedPids);
     }
     return {
       active: false,
       backend: 'unsupported',
       error: `Native loopback helper unsupported on ${process.platform}`,
     };
+  }
+
+  private collectLinuxExcludedPids(getExcludedPids?: () => Set<number>): Set<number> {
+    const excluded = new Set<number>([process.pid]);
+    if (getExcludedPids) {
+      for (const pid of getExcludedPids()) {
+        if (Number.isInteger(pid) && pid > 0) excluded.add(pid);
+      }
+    }
+    // Walk /proc to include any Electron helper / Chromium child PIDs
+    try {
+      const parentOf = new Map<number, number>();
+      for (const entry of fs.readdirSync('/proc')) {
+        const pid = Number(entry);
+        if (!Number.isInteger(pid) || pid <= 0) continue;
+        try {
+          const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+          const rparen = stat.lastIndexOf(')');
+          if (rparen === -1) continue;
+          const rest = stat.slice(rparen + 2).split(' ');
+          const ppid = Number(rest[1]);
+          if (Number.isInteger(ppid) && ppid > 0) {
+            parentOf.set(pid, ppid);
+          }
+        } catch {
+          // Process may have exited mid-scan
+        }
+      }
+      let added = true;
+      while (added) {
+        added = false;
+        for (const [pid, ppid] of parentOf) {
+          if (!excluded.has(pid) && excluded.has(ppid)) {
+            excluded.add(pid);
+            added = true;
+          }
+        }
+      }
+    } catch {
+      // Ignore if /proc unavailable
+    }
+    return excluded;
   }
 
   private async startWindowsHelper(webContents: WebContents): Promise<LoopbackStartResult> {
@@ -63,7 +120,10 @@ export class NativeAudioLoopbackManager {
     return this.attachChild(child, webContents, 'wasapi');
   }
 
-  private async startLinuxHelper(webContents: WebContents): Promise<LoopbackStartResult> {
+  private async startLinuxHelper(
+    webContents: WebContents,
+    getExcludedPids?: () => Set<number>
+  ): Promise<LoopbackStartResult> {
     const tryLinuxCandidate = (
       cmd: string,
       args: string[],
@@ -147,6 +207,14 @@ export class NativeAudioLoopbackManager {
         });
       });
 
+    // Candidate 0: Ephemeral PipeWire capture mix excluding NullMesh's own playback
+    const excludedRes = await this.startLinuxExcludedPipeWire(
+      webContents,
+      tryLinuxCandidate,
+      getExcludedPids
+    );
+    if (excludedRes.active) return excludedRes;
+
     // Candidate 1: PulseAudio monitor via pipewire-pulse (streams immediately even when idle)
     const parecRes = await tryLinuxCandidate(
       'parec',
@@ -190,8 +258,104 @@ export class NativeAudioLoopbackManager {
     return {
       active: false,
       backend: 'linux-loopback',
-      error: `parec: ${parecRes.error ?? 'failed'}; pw-cat: ${pwRes.error ?? 'failed'}`,
+      error: `excluded: ${excludedRes.error ?? 'failed'}; parec: ${parecRes.error ?? 'failed'}; pw-cat: ${pwRes.error ?? 'failed'}`,
     };
+  }
+
+  private async startLinuxExcludedPipeWire(
+    webContents: WebContents,
+    tryLinuxCandidate: (
+      cmd: string,
+      args: string[],
+      label: string,
+      acceptAliveWithoutBytes: boolean
+    ) => Promise<LoopbackStartResult>,
+    getExcludedPids?: () => Set<number>
+  ): Promise<LoopbackStartResult> {
+    const sinkName = `nullmesh_cap_${process.pid}`;
+    let moduleId: string | null = null;
+    const unloadModule = async (id: string | null) => {
+      if (!id) return;
+      await execFileAsync('pactl', ['unload-module', id], { timeout: 1500 }).catch(() => {});
+    };
+
+    try {
+      const { stdout } = await execFileAsync(
+        'pactl',
+        [
+          'load-module',
+          'module-null-sink',
+          `sink_name=${sinkName}`,
+          'rate=48000',
+          'channels=2',
+          'channel_map=front-left,front-right',
+          'sink_properties=device.description=NullMesh_Capture_Mix',
+        ],
+        { timeout: 2000 }
+      );
+      moduleId = stdout.trim();
+      if (!moduleId) {
+        return { active: false, backend: 'pipewire-excluded-parec', error: 'Empty module id' };
+      }
+
+      const syncLinks = async () => {
+        const { stdout: dumpRaw } = await execFileAsync('pw-dump', [], {
+          maxBuffer: 16 * 1024 * 1024,
+          timeout: 2000,
+        });
+        const dump = JSON.parse(dumpRaw) as unknown;
+        const plan = planPipeWireExclusionLinks(
+          dump,
+          sinkName,
+          this.collectLinuxExcludedPids(getExcludedPids)
+        );
+        if (!plan.captureSinkFound) return;
+        for (const link of plan.linksToCreate) {
+          await execFileAsync(
+            'pw-link',
+            [String(link.outputPortId), String(link.inputPortId)],
+            { timeout: 1000 }
+          ).catch(() => {});
+        }
+      };
+
+      await syncLinks();
+
+      const res = await tryLinuxCandidate(
+        'parec',
+        [
+          '--raw',
+          '--rate=48000',
+          '--channels=2',
+          '--format=float32le',
+          '--latency-msec=20',
+          '-d',
+          `${sinkName}.monitor`,
+        ],
+        'pipewire-excluded-parec',
+        false
+      );
+      if (!res.active) {
+        await unloadModule(moduleId);
+        return res;
+      }
+
+      this.linuxNullSinkModuleId = moduleId;
+      this.linuxNullSinkName = sinkName;
+      void syncLinks().catch(() => {});
+      this.linuxSyncTimer = setInterval(() => {
+        if (this.linuxNullSinkName !== sinkName) return;
+        void syncLinks().catch(() => {});
+      }, 1500);
+      return res;
+    } catch (err) {
+      await unloadModule(moduleId);
+      return {
+        active: false,
+        backend: 'pipewire-excluded-parec',
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   private attachChild(
@@ -302,6 +466,21 @@ export class NativeAudioLoopbackManager {
   }
 
   stop(): void {
+    if (this.linuxSyncTimer) {
+      clearInterval(this.linuxSyncTimer);
+      this.linuxSyncTimer = null;
+    }
+    const modId = this.linuxNullSinkModuleId;
+    this.linuxNullSinkModuleId = null;
+    this.linuxNullSinkName = null;
+    if (modId) {
+      try {
+        execFileSync('pactl', ['unload-module', modId], { timeout: 1500 });
+      } catch {
+        // ignore
+      }
+    }
+
     const child = this.proc;
     this.proc = null;
     this.activeBackend = null;

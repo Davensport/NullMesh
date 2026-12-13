@@ -78,6 +78,7 @@ async function createMainWindow(): Promise<void> {
       permission === 'media' ||
       permission === 'display-capture' ||
       permission === 'speaker-selection' ||
+      permission === 'fullscreen' ||
       permission === 'mediaKeySystem' ||
       permission === 'clipboard-sanitized-write';
     callback(allowed);
@@ -97,6 +98,7 @@ async function createMainWindow(): Promise<void> {
     minWidth: 1024,
     minHeight: 680,
     backgroundColor: '#0e1015',
+    fullscreenable: true,
     title: `NullMesh v${desktopPkg.version} — Ephemeral P2P Encrypted Voice & Stage`,
     autoHideMenuBar: true,
     webPreferences: {
@@ -222,7 +224,10 @@ function registerIpcHandlers(): void {
     if (!mainWindow || mainWindow.isDestroyed()) {
       return { active: false, backend: 'none', error: 'No active window' };
     }
-    return nativeLoopback.start(mainWindow.webContents);
+    return nativeLoopback.start(
+      mainWindow.webContents,
+      () => new Set([process.pid, ...app.getAppMetrics().map((m) => m.pid)])
+    );
   });
 
   ipcMain.handle('nullmesh:stop-native-audio-loopback', () => {
