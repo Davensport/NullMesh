@@ -2,6 +2,7 @@ import type { EncryptedEnvelope } from '../crypto/e2ee.js';
 import type { VideoPresetId } from '../media/codecNegotiator.js';
 import type { ScreenShareSlotClaim } from '../media/slotGuard.js';
 import type { MusicBotRoomState } from '../media/musicBotCommands.js';
+import type { WatchPartyRoomState } from '../media/watchPartyCommands.js';
 
 /**
  * Plaintext signaling payloads BEFORE encryption with the room's AES-256-GCM
@@ -161,6 +162,16 @@ export type PeerDataChannelPayload =
       timestampMs: number;
     }
   | {
+      kind: 'watch-state';
+      state: WatchPartyRoomState;
+    }
+  | {
+      kind: 'watch-notice';
+      id: string;
+      text: string;
+      timestampMs: number;
+    }
+  | {
       kind: 'chat-img-chunk';
       id: string;
       caption: string;
@@ -250,6 +261,22 @@ export function isValidDataChannelPayload(msg: unknown): msg is PeerDataChannelP
       );
     }
     case 'music-notice':
+      return (
+        typeof candidate.id === 'string' &&
+        typeof candidate.text === 'string' &&
+        typeof candidate.timestampMs === 'number'
+      );
+    case 'watch-state': {
+      const st = candidate.state as Record<string, unknown> | undefined;
+      return Boolean(
+        st &&
+          typeof st === 'object' &&
+          typeof st.active === 'boolean' &&
+          typeof st.paused === 'boolean' &&
+          Array.isArray(st.queue)
+      );
+    }
+    case 'watch-notice':
       return (
         typeof candidate.id === 'string' &&
         typeof candidate.text === 'string' &&

@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { PlatformCaptureInfo, MusicTrackInfo } from '@nullmesh/core';
+import type { PlatformCaptureInfo, MusicTrackInfo, WatchPartyMediaItem } from '@nullmesh/core';
 import type { DesktopCaptureSourceItem } from './platformCapture.js';
 import type {
   LoopbackStartOptions,
@@ -8,6 +8,7 @@ import type {
 import type { PipeWireAudioApp } from './pipewireExclusion.js';
 import type { PublicTunnelResult } from './publicTunnel.js';
 import type { MusicBotDepsStatus, MusicBotRuntimeEvent } from './musicBot.js';
+import type { WatchPartyStreamResult } from './watchPartyBot.js';
 import type {
   LocalPreferences,
   LocalPreferencesLoadResult,
@@ -92,6 +93,9 @@ export interface NullMeshDesktopAPI {
   stopMusicTrack(): Promise<void>;
   onMusicPcm(listener: (pcm: Uint8Array) => void): () => void;
   onMusicEvent(listener: (event: MusicBotRuntimeEvent) => void): () => void;
+  resolveWatchMedia(query: string, requestedBy: string): Promise<WatchPartyMediaItem>;
+  playWatchMedia(url: string): Promise<WatchPartyStreamResult>;
+  stopWatchMedia(): Promise<void>;
   oneOffExport(payload: {
     suggestedFilename: string;
     content: string;
@@ -221,6 +225,10 @@ const api: NullMeshDesktopAPI = {
     ipcRenderer.on('nullmesh:music-event', handler);
     return () => ipcRenderer.removeListener('nullmesh:music-event', handler);
   },
+  resolveWatchMedia: (query, requestedBy) =>
+    ipcRenderer.invoke('nullmesh:watch-resolve', query, requestedBy),
+  playWatchMedia: (url) => ipcRenderer.invoke('nullmesh:watch-play', url),
+  stopWatchMedia: () => ipcRenderer.invoke('nullmesh:watch-stop'),
   oneOffExport: (payload) => ipcRenderer.invoke('nullmesh:one-off-export', payload),
   panicWipe: (quitAfterWipe = false) => ipcRenderer.invoke('nullmesh:panic-wipe', quitAfterWipe),
 };

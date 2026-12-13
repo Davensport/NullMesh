@@ -34,6 +34,7 @@ import {
 } from './nativeAudioLoopback.js';
 import { PublicTunnelManager } from './publicTunnel.js';
 import { MusicBotManager } from './musicBot.js';
+import { WatchPartyBotManager } from './watchPartyBot.js';
 import {
   loadLocalPreferences,
   loadSoundboardClips,
@@ -101,6 +102,7 @@ let scrubbedOnExit = false;
 const nativeLoopback = new NativeAudioLoopbackManager();
 const publicTunnel = new PublicTunnelManager();
 const musicBot = new MusicBotManager();
+const watchPartyBot = new WatchPartyBotManager();
 
 function performFinalScrubSync(): { scrubbedFiles: number; scrubbedBytes: number } {
   if (scrubbedOnExit) {
@@ -109,6 +111,7 @@ function performFinalScrubSync(): { scrubbedFiles: number; scrubbedBytes: number
   scrubbedOnExit = true;
   nativeLoopback.stop();
   musicBot.stop();
+  watchPartyBot.destroy();
   publicTunnel.stop();
   globalShortcut.unregisterAll();
   const res = scrubAndRemoveDirSync(runtimeDir.dir);
@@ -739,6 +742,18 @@ function registerIpcHandlers(): void {
     musicBot.stop(mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined);
   });
 
+  ipcMain.handle('nullmesh:watch-resolve', async (_event, query: string, requestedBy: string) => {
+    return watchPartyBot.resolveMedia(query, requestedBy);
+  });
+
+  ipcMain.handle('nullmesh:watch-play', async (_event, url: string) => {
+    return watchPartyBot.startStream(url);
+  });
+
+  ipcMain.handle('nullmesh:watch-stop', () => {
+    watchPartyBot.stop();
+  });
+
   ipcMain.handle('nullmesh:start-public-tunnel', async (_event, port = 8443) => {
     return publicTunnel.start(port);
   });
@@ -869,6 +884,7 @@ function registerIpcHandlers(): void {
     lastHudState = null;
     nativeLoopback.stop();
     musicBot.stop(mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined);
+    watchPartyBot.destroy();
     publicTunnel.stop();
     scrubAndDeleteRoomVault();
     for (const child of popoutWindows.values()) {
@@ -956,6 +972,7 @@ app.on('before-quit', async () => {
   closeVoiceHudWindow(false);
   nativeLoopback.stop();
   musicBot.stop();
+  watchPartyBot.destroy();
   publicTunnel.stop();
   if (embeddedSignaling) {
     await embeddedSignaling.destroy();

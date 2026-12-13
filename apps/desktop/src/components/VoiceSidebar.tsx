@@ -16,6 +16,7 @@ import {
   LogOut,
   Volume2,
   Music,
+  Tv,
   Play,
   Pause,
   SkipForward,
@@ -67,6 +68,11 @@ interface VoiceSidebarProps {
   onMusicQuickCommand: (commandText: string) => void;
   onInstallMusicBotDeps?: () => void;
   musicBotDepsNotice?: MusicBotDepsNotice | null;
+  onStartWatchParty?: () => void;
+  onStopWatchParty?: () => void;
+  onWatchPartyVolumeChange?: (volumePct: number) => void;
+  onWatchPartyMuteToggle?: (muted: boolean) => void;
+  onWatchQuickCommand?: (commandText: string) => void;
   onLeave: () => void;
   onPanicWipe: () => void;
   onReconnect?: () => void;
@@ -108,6 +114,11 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
   onMusicQuickCommand,
   onInstallMusicBotDeps,
   musicBotDepsNotice,
+  onStartWatchParty,
+  onStopWatchParty,
+  onWatchPartyVolumeChange,
+  onWatchPartyMuteToggle,
+  onWatchQuickCommand,
   onLeave,
   onPanicWipe,
   onReconnect,
@@ -136,6 +147,8 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState(state.displayName);
   const [queueExpanded, setQueueExpanded] = useState(false);
+  const [watchQueueExpanded, setWatchQueueExpanded] = useState(false);
+  const [watchUrlDraft, setWatchUrlDraft] = useState('');
   const [panicArmed, setPanicArmed] = useState(false);
   const [musicNowMs, setMusicNowMs] = useState(() => Date.now());
   const streamMenuRef = useRef<HTMLDivElement | null>(null);
@@ -577,6 +590,231 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Watch Party Media Bot Card */}
+        {state.watchParty.active && (() => {
+          const wp = state.watchParty;
+          const isHost = wp.hostPeerId === state.localPeerId;
+          const np = wp.nowPlaying;
+          return (
+            <div
+              className={`peer-card ${np && !wp.paused ? 'speaking' : ''}`}
+              style={{
+                borderColor: 'rgba(13, 226, 247, 0.42)',
+                background: 'rgba(13, 226, 247, 0.07)',
+              }}
+            >
+              <div className="peer-row">
+                <div
+                  className="peer-avatar"
+                  style={{ background: 'rgba(13, 226, 247, 0.22)', color: '#22d3ee' }}
+                >
+                  <Tv size={15} />
+                </div>
+                <div className="peer-meta">
+                  <div className="peer-name" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                    <span>Watch Party</span>
+                    <span className="pill pill-cyan">MEDIA BOT</span>
+                    <span className={`pill ${wp.paused ? 'pill-amber' : np ? 'pill-green' : ''}`}>
+                      {state.watchPartyBusy
+                        ? 'PULLING'
+                        : wp.paused
+                          ? 'PAUSED'
+                          : np?.isLive
+                            ? 'LIVE'
+                            : np
+                              ? 'STREAMING'
+                              : 'READY'}
+                    </span>
+                  </div>
+                  <div className="peer-sub">
+                    <span>Host: {isHost ? 'You' : (wp.hostDisplayName ?? 'Peer')}</span>
+                    {wp.queue.length > 0 && <span>· +{wp.queue.length} queued</span>}
+                  </div>
+                </div>
+              </div>
+
+              <div
+                style={{
+                  fontSize: 11.5,
+                  color: np ? 'var(--text-primary)' : 'var(--text-muted)',
+                  marginTop: 6,
+                  lineHeight: 1.35,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+                title={
+                  np
+                    ? `${np.title} (${np.sourceSite})`
+                    : 'Paste any video or stream URL below, or type !watch <url> in chat'
+                }
+              >
+                {np
+                  ? `${np.title} · ${np.sourceSite}`
+                  : 'Paste any video/stream URL below'}
+              </div>
+
+              {onWatchQuickCommand && (
+                <form
+                  style={{ display: 'flex', gap: 4, marginTop: 6 }}
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const clean = watchUrlDraft.trim();
+                    if (!clean) return;
+                    onWatchQuickCommand(`!watch ${clean}`);
+                    setWatchUrlDraft('');
+                  }}
+                >
+                  <input
+                    className="text-input"
+                    style={{ flex: 1, minWidth: 0, padding: '4px 7px', fontSize: 11 }}
+                    placeholder="Paste any media URL..."
+                    value={watchUrlDraft}
+                    onChange={(e) => setWatchUrlDraft(e.target.value)}
+                  />
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    style={{ padding: '4px 9px', fontSize: 11, whiteSpace: 'nowrap' }}
+                    disabled={state.watchPartyBusy || !watchUrlDraft.trim()}
+                    title="Extract & stream media from this link"
+                  >
+                    {state.watchPartyBusy ? '...' : 'Stream'}
+                  </button>
+                </form>
+              )}
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ padding: '3px 7px', fontSize: 11 }}
+                  disabled={!np}
+                  onClick={() => onWatchQuickCommand?.(wp.paused ? '!wresume' : '!wpause')}
+                  title={wp.paused ? 'Resume stream' : 'Pause stream'}
+                >
+                  {wp.paused ? <Play size={11} /> : <Pause size={11} />}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ padding: '3px 7px', fontSize: 11 }}
+                  disabled={!np && wp.queue.length === 0}
+                  onClick={() => onWatchQuickCommand?.('!wskip')}
+                  title="Skip current media"
+                >
+                  <SkipForward size={11} />
+                </button>
+                <button
+                  type="button"
+                  className={`btn ${watchQueueExpanded ? 'btn-primary' : 'btn-secondary'}`}
+                  style={{ padding: '3px 7px', fontSize: 11, flex: 1 }}
+                  onClick={() => setWatchQueueExpanded((v) => !v)}
+                  title="Show or clear Watch Party queue"
+                >
+                  <ListMusic size={11} />
+                  Queue ({wp.queue.length})
+                </button>
+                {isHost && onStopWatchParty && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ padding: '3px 7px', fontSize: 11 }}
+                    onClick={onStopWatchParty}
+                    title="Stop Watch Party Bot"
+                  >
+                    <Square size={10} />
+                  </button>
+                )}
+              </div>
+
+              {watchQueueExpanded && (
+                <div className="music-queue-list">
+                  {wp.queue.length === 0 ? (
+                    <div style={{ fontSize: 11, color: 'var(--text-muted)', padding: '2px 0' }}>
+                      Queue empty — paste a URL or type !watch &lt;url&gt;
+                    </div>
+                  ) : (
+                    <>
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          marginBottom: 4,
+                        }}
+                      >
+                        <span style={{ fontSize: 10.5, color: 'var(--text-muted)', fontWeight: 700 }}>
+                          UP NEXT
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onWatchQuickCommand?.('!wclear')}
+                          style={{
+                            background: 'none',
+                            border: 'none',
+                            color: '#ff8e92',
+                            cursor: 'pointer',
+                            fontSize: 10.5,
+                            padding: 0,
+                          }}
+                        >
+                          Clear all
+                        </button>
+                      </div>
+                      {wp.queue.map((item, idx) => (
+                        <div key={`${item.id}-${idx}`} className="music-queue-item">
+                          <span
+                            style={{
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                              flex: 1,
+                            }}
+                            title={`${item.title} (${item.sourceSite})`}
+                          >
+                            {idx + 1}. {item.title}
+                          </span>
+                        </div>
+                      ))}
+                    </>
+                  )}
+                </div>
+              )}
+
+              {onWatchPartyVolumeChange && onWatchPartyMuteToggle && (
+                <div className="volume-row" title="Watch Party Audio Volume">
+                  <button
+                    type="button"
+                    onClick={() => onWatchPartyMuteToggle(!state.watchPartyMuted)}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      color: state.watchPartyMuted ? '#ff8e92' : 'inherit',
+                      padding: 0,
+                      cursor: 'pointer',
+                      display: 'inline-flex',
+                    }}
+                    title={state.watchPartyMuted ? 'Unmute Watch Party' : 'Mute Watch Party'}
+                  >
+                    {state.watchPartyMuted ? <VolumeX size={12} /> : <Volume2 size={12} />}
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={200}
+                    value={state.watchPartyMuted ? 0 : state.watchPartyVolumePct}
+                    onChange={(e) => onWatchPartyVolumeChange(Number(e.target.value))}
+                  />
+                  <span style={{ width: 34, textAlign: 'right' }}>
+                    {state.watchPartyMuted ? '0%' : `${state.watchPartyVolumePct}%`}
+                  </span>
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* Music Bot Roster Card */}
         {state.musicBot.active && (() => {
@@ -1226,11 +1464,11 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
           </div>
         )}
 
-        <div style={{ display: 'flex', gap: 6 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
           <button
             type="button"
             className={`btn ${state.musicBot.active && state.musicBot.hostPeerId === state.localPeerId ? 'btn-primary' : 'btn-secondary'}`}
-            style={{ flex: 1, padding: '7px 8px', fontSize: 11.5 }}
+            style={{ flex: 1, padding: '7px 6px', fontSize: 11, whiteSpace: 'nowrap' }}
             disabled={state.musicBot.active && state.musicBot.hostPeerId !== state.localPeerId}
             onClick={() => {
               if (state.musicBot.active && state.musicBot.hostPeerId === state.localPeerId) {
@@ -1249,10 +1487,34 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
               : 'Music Bot'}
           </button>
 
+          {onStartWatchParty && onStopWatchParty && (
+            <button
+              type="button"
+              className={`btn ${state.watchParty.active && state.watchParty.hostPeerId === state.localPeerId ? 'btn-primary' : 'btn-secondary'}`}
+              style={{ flex: 1, padding: '7px 6px', fontSize: 11, whiteSpace: 'nowrap' }}
+              disabled={state.watchParty.active && state.watchParty.hostPeerId !== state.localPeerId}
+              onClick={() => {
+                if (state.watchParty.active && state.watchParty.hostPeerId === state.localPeerId) {
+                  onStopWatchParty();
+                } else {
+                  onStartWatchParty();
+                }
+              }}
+              title="Stream video + audio from any media link into a dedicated Watch Party stage tile"
+            >
+              <Tv size={13} />
+              {state.watchParty.active
+                ? state.watchParty.hostPeerId === state.localPeerId
+                  ? 'Stop Watch'
+                  : 'Watching'
+                : 'Watch Bot'}
+            </button>
+          )}
+
           <button
             type="button"
             className={`btn ${soundboardOpen ? 'btn-primary' : 'btn-secondary'}`}
-            style={{ flex: 1, padding: '7px 8px', fontSize: 11.5 }}
+            style={{ flex: 1, padding: '7px 6px', fontSize: 11, whiteSpace: 'nowrap' }}
             onClick={() => {
               setStreamMenuOpen(false);
               setSoundboardOpen((v) => !v);
