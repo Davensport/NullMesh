@@ -21,6 +21,15 @@ export type SFrameWorkerCommand =
     }
   | {
       type: 'wipe';
+    }
+  | {
+      type: 'encoded-streams';
+      readable: ReadableStream<{ data: ArrayBuffer }>;
+      writable: WritableStream<{ data: ArrayBuffer }>;
+      mode: 'encrypt' | 'decrypt';
+      kind: 'audio' | 'video';
+      peerId: string;
+      localPeerId: string;
     };
 
 interface TransformOptions {
@@ -72,19 +81,37 @@ self.addEventListener('message', (event: MessageEvent<SFrameWorkerCommand>) => {
         engine.destroy();
       })
       .catch(() => {});
+    return;
+  }
+
+  if (msg.type === 'encoded-streams') {
+    pipeEncodedFrames(msg.readable, msg.writable, {
+      mode: msg.mode,
+      kind: msg.kind,
+      peerId: msg.peerId,
+      localPeerId: msg.localPeerId,
+    });
   }
 });
 
-// Handle RTCRtpScriptTransform events from Chromium's WebRTC media worker
-const handleRtcTransform = (event: unknown) => {
-  const ev = event as {
-    transformer: {
-      readable: ReadableStream<{ data: ArrayBuffer }>;
-      writable: WritableStream<{ data: ArrayBuffer }>;
-      options: TransformOptions;
-    };
-  };
-  const { readable, writable, options } = ev.transformer;
+function toFrameBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes.buffer;
+  }
+  const copy = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(copy).set(bytes);
+  return copy;
+}
+
+function pipeEncodedFrames(
+  readable: ReadableStream<{ data: ArrayBuffer }>,
+  writable: WritableStream<{ data: ArrayBuffer }>,
+  options: TransformOptions
+): void {
   const headerLen = 0;
   const scopedSenderId =
     options.mode === 'encrypt'
@@ -134,9 +161,7 @@ const handleRtcTransform = (event: unknown) => {
             options.kind === 'video'
               ? await encryptVideoFrame(engine, bytes, scopedSenderId)
               : await engine.encryptFrame(bytes, scopedSenderId, headerLen);
-          const outBuf = new ArrayBuffer(encrypted.byteLength);
-          new Uint8Array(outBuf).set(encrypted);
-          frame.data = outBuf;
+          frame.data = toFrameBuffer(encrypted);
           encDelta++;
           flushCounts();
           controller.enqueue(frame);
@@ -163,10 +188,7 @@ const handleRtcTransform = (event: unknown) => {
             options.kind === 'video'
               ? await decryptVideoFrame(engine, bytes, scopedSenderId)
               : (await engine.decryptFrame(bytes, scopedSenderId, headerLen)).frame;
-          const outBuf = new ArrayBuffer(plain.byteLength);
-          new Uint8Array(outBuf).set(plain);
-          plain.fill(0);
-          frame.data = outBuf;
+          frame.data = toFrameBuffer(plain);
           decDelta++;
           flushCounts();
           controller.enqueue(frame);
@@ -191,6 +213,19 @@ const handleRtcTransform = (event: unknown) => {
   void readable.pipeThrough(transformStream).pipeTo(writable).catch(() => {
     // Stream closed on track teardown
   });
+}
+
+// Handle RTCRtpScriptTransform events from Chromium's WebRTC media worker
+const handleRtcTransform = (event: unknown) => {
+  const ev = event as {
+    transformer: {
+      readable: ReadableStream<{ data: ArrayBuffer }>;
+      writable: WritableStream<{ data: ArrayBuffer }>;
+      options: TransformOptions;
+    };
+  };
+  const { readable, writable, options } = ev.transformer;
+  pipeEncodedFrames(readable, writable, options);
 };
 
 self.addEventListener('rtctransform', handleRtcTransform as EventListener);

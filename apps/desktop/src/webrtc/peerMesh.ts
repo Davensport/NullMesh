@@ -155,6 +155,11 @@ interface PeerConnectionContext {
   remoteAudioStream: MediaStream;
   remoteStreamAudioTrackIds: Set<string>;
   remoteMusicTrackIds: Set<string>;
+  lastAppliedEncoding: {
+    maxBitrate: number;
+    maxFramerate: number;
+    scaleResolutionDownBy: number;
+  } | null;
   prevOutboundBytes: number;
   prevInboundBytes: number;
   prevStatsTimestampMs: number;
@@ -192,7 +197,7 @@ export class NullMeshClient {
   private readonly installedSFrameEpochs = new Set<number>();
   private readonly transformedEndpoints = new WeakSet<RTCRtpSender | RTCRtpReceiver>();
   private sframeStats = {
-    mode: 'none' as 'script-transform' | 'encoded-streams' | 'none',
+    mode: 'none' as 'script-transform' | 'worker-encoded-streams' | 'encoded-streams' | 'none',
     encOk: 0,
     encErr: 0,
     decOk: 0,
@@ -202,6 +207,9 @@ export class NullMeshClient {
   };
   private lastStatsLogMs = 0;
   private firstStatsLogged = false;
+  private lastEmittedLocalSpeaking = false;
+  private lastEmittedLocalDb = -100;
+  private lastMeterEmitMs = 0;
 
   private readonly peerCtx = new Map<string, PeerConnectionContext>();
   private readonly viewerQualitySelections = new Map<string, VideoPresetId | 'auto'>();
@@ -527,7 +535,7 @@ export class NullMeshClient {
       typeof RTCRtpSender !== 'undefined' &&
       typeof RTCRtpSender.prototype.createEncodedStreams === 'function';
 
-    if (hasScriptTransform) {
+    if (hasScriptTransform || hasEncodedStreams) {
       try {
         this.sframeWorker = new SFrameWorker({ name: 'nullmesh-sframe' });
         this.sframeWorker.onmessage = (
@@ -551,7 +559,7 @@ export class NullMeshClient {
             return;
           }
           if (ev.data?.type === 'sframe-attached') {
-            this.diagLog.log('sframe', `Worker rtctransform attached (${ev.data.mode}/${ev.data.kind})`, {
+            this.diagLog.log('sframe', `Worker transform attached (${ev.data.mode}/${ev.data.kind})`, {
               peerId: ev.data.peerId,
             });
             return;
@@ -568,9 +576,9 @@ export class NullMeshClient {
             });
           }
         };
-        this.useEncodedStreamsFallback = false;
+        this.useEncodedStreamsFallback = !hasScriptTransform;
         this.e2eeFramesActive = true;
-        this.sframeStats.mode = 'script-transform';
+        this.sframeStats.mode = hasScriptTransform ? 'script-transform' : 'worker-encoded-streams';
         return;
       } catch {
         this.sframeWorker = null;
@@ -1042,6 +1050,7 @@ export class NullMeshClient {
       remoteAudioStream: new MediaStream(),
       remoteStreamAudioTrackIds: new Set<string>(),
       remoteMusicTrackIds: new Set<string>(),
+      lastAppliedEncoding: null,
       prevOutboundBytes: 0,
       prevInboundBytes: 0,
       prevStatsTimestampMs: 0,
@@ -1137,12 +1146,6 @@ export class NullMeshClient {
           this.emit();
         };
       } else {
-        for (const t of ctx.remoteScreenStream.getTracks()) {
-          if (t.readyState === 'ended') ctx.remoteScreenStream.removeTrack(t);
-        }
-        for (const t of ctx.remoteCameraStream.getTracks()) {
-          if (t.readyState === 'ended') ctx.remoteCameraStream.removeTrack(t);
-        }
         const peer = this.room?.getPeer(remotePeerId);
         const labelLower = ev.track.label.toLowerCase();
         const isScreenTrack =
@@ -1153,14 +1156,22 @@ export class NullMeshClient {
           (stream && stream.id !== ctx.remoteCameraStream.id && ctx.remoteCameraStream.getVideoTracks().length > 0);
 
         if (isScreenTrack) {
-          ctx.remoteScreenStream.addTrack(ev.track);
+          ctx.remoteScreenStream = new MediaStream([ev.track]);
         } else {
-          ctx.remoteCameraStream.addTrack(ev.track);
+          ctx.remoteCameraStream = new MediaStream([ev.track]);
         }
 
         ev.track.onended = () => {
-          ctx.remoteScreenStream.removeTrack(ev.track);
-          ctx.remoteCameraStream.removeTrack(ev.track);
+          if (ctx.remoteScreenStream.getVideoTracks().some((t) => t.id === ev.track.id)) {
+            ctx.remoteScreenStream = new MediaStream(
+              ctx.remoteScreenStream.getVideoTracks().filter((t) => t.id !== ev.track.id && t.readyState === 'live')
+            );
+          }
+          if (ctx.remoteCameraStream.getVideoTracks().some((t) => t.id === ev.track.id)) {
+            ctx.remoteCameraStream = new MediaStream(
+              ctx.remoteCameraStream.getVideoTracks().filter((t) => t.id !== ev.track.id && t.readyState === 'live')
+            );
+          }
           this.emit();
         };
       }
@@ -1462,9 +1473,7 @@ export class NullMeshClient {
         this.room?.updatePeer(fromPeerId, { screenSharing: false });
         const ctx = this.peerCtx.get(fromPeerId);
         if (ctx) {
-          for (const t of ctx.remoteScreenStream.getTracks()) {
-            ctx.remoteScreenStream.removeTrack(t);
-          }
+          ctx.remoteScreenStream = new MediaStream();
         }
         this.emit();
         break;
@@ -1580,8 +1589,7 @@ export class NullMeshClient {
       }
     }
 
-    const engine = this.localSframeEngine;
-    if (!engine || typeof transceiverEndpoint.createEncodedStreams !== 'function') {
+    if (typeof transceiverEndpoint.createEncodedStreams !== 'function') {
       this.transformedEndpoints.delete(transceiverEndpoint);
       return;
     }
@@ -1589,6 +1597,47 @@ export class NullMeshClient {
     try {
       const { readable, writable } = transceiverEndpoint.createEncodedStreams();
       this.transformedEndpoints.add(transceiverEndpoint);
+
+      if (this.sframeWorker) {
+        try {
+          this.sframeWorker.postMessage(
+            {
+              type: 'encoded-streams',
+              readable,
+              writable,
+              mode,
+              kind,
+              peerId: remotePeerId,
+              localPeerId: this.localPeerId,
+            } satisfies SFrameWorkerCommand,
+            [readable as unknown as Transferable, writable as unknown as Transferable]
+          );
+          this.diagLog.log('sframe', `Attached worker createEncodedStreams (${mode}/${kind})`, {
+            peerId: remotePeerId,
+          });
+          return;
+        } catch (workerErr) {
+          this.diagLog.log(
+            'error',
+            `Worker stream transfer failed (${mode}/${kind}); falling back to main thread`,
+            {
+              peerId: remotePeerId,
+              msg: workerErr instanceof Error ? workerErr.message : String(workerErr),
+            }
+          );
+        }
+      }
+
+      if (!this.localSframeEngine && this.roomSecret) {
+        this.localSframeEngine = new SFrameCryptoEngine();
+        void this.ensureSFrameEpochInstalled(this.room?.currentEpoch ?? 1, true);
+      }
+      const engine = this.localSframeEngine;
+      if (!engine) {
+        this.transformedEndpoints.delete(transceiverEndpoint);
+        return;
+      }
+
       this.diagLog.log('sframe', `Attached createEncodedStreams (${mode}/${kind})`, {
         peerId: remotePeerId,
       });
@@ -1804,6 +1853,7 @@ export class NullMeshClient {
 
       for (const ctx of this.peerCtx.values()) {
         if (videoTrack) {
+          ctx.lastAppliedEncoding = null;
           if (ctx.screenSender) {
             await ctx.screenSender.replaceTrack(videoTrack);
           } else {
@@ -1851,6 +1901,7 @@ export class NullMeshClient {
           // ignore
         }
         ctx.screenSender = null;
+        ctx.lastAppliedEncoding = null;
       }
       if (ctx.screenAudioSender) {
         try {
@@ -1935,18 +1986,33 @@ export class NullMeshClient {
     const ctx = this.peerCtx.get(peerId);
     if (!ctx?.screenSender) return;
     try {
-      const params = ctx.screenSender.getParameters();
-      if (!params.encodings || params.encodings.length === 0) {
-        params.encodings = [{}];
-      }
       const target = this.bandwidth.computePeerEncodingParams(
         peerId,
         Math.max(1, this.peerCtx.size)
       );
+      const prev = ctx.lastAppliedEncoding;
+      if (
+        prev &&
+        prev.maxFramerate === target.maxFramerate &&
+        prev.scaleResolutionDownBy === target.scaleResolutionDownBy &&
+        Math.abs(prev.maxBitrate - target.maxBitrateBps) < prev.maxBitrate * 0.05
+      ) {
+        return;
+      }
+
+      const params = ctx.screenSender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
       params.encodings[0]!.maxBitrate = target.maxBitrateBps;
       params.encodings[0]!.maxFramerate = target.maxFramerate;
       params.encodings[0]!.scaleResolutionDownBy = target.scaleResolutionDownBy;
       await ctx.screenSender.setParameters(params);
+      ctx.lastAppliedEncoding = {
+        maxBitrate: target.maxBitrateBps,
+        maxFramerate: target.maxFramerate,
+        scaleResolutionDownBy: target.scaleResolutionDownBy,
+      };
     } catch {
       // Ignore browser parameter constraints if track is closing
     }
@@ -2533,7 +2599,15 @@ export class NullMeshClient {
           }
         }
       }
-      if (changed || meters.localSpeaking) {
+      const nowMs = performance.now();
+      const speakingChanged = meters.localSpeaking !== this.lastEmittedLocalSpeaking;
+      const dbChangedEnough =
+        nowMs - this.lastMeterEmitMs >= 250 &&
+        Math.abs(meters.localDb - this.lastEmittedLocalDb) >= 2;
+      if (changed || speakingChanged || dbChangedEnough) {
+        this.lastEmittedLocalSpeaking = meters.localSpeaking;
+        this.lastEmittedLocalDb = meters.localDb;
+        this.lastMeterEmitMs = nowMs;
         this.emit();
       }
     }, 80);
@@ -2840,7 +2914,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.17',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.18',
       connected: this.connected,
       localPeerId: this.localPeerId,
       displayName: this.displayName,

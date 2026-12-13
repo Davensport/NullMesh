@@ -204,6 +204,7 @@ export function getZeroTraceChromiumSwitches(
     enableFeatures.push(
       'MediaFoundationAV1Encoding',
       'WebRtcAllowWgcDesktopCapturer',
+      'WebRtcAllowWgcZeroHz',
       'PlatformHEVCDecoderSupport'
     );
     switches.push({ flag: 'ignore-gpu-blocklist' });

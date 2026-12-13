@@ -54,9 +54,9 @@ export class MediaCaptureManager {
     await this.stopScreenShare();
     const preset = VIDEO_PRESETS[options.presetId];
     const videoConstraints: MediaTrackConstraints = {
-      width: { ideal: preset.width, max: 3840 },
-      height: { ideal: preset.height, max: 2160 },
-      frameRate: { ideal: preset.fps, max: 144 },
+      width: { ideal: preset.width, max: preset.width },
+      height: { ideal: preset.height, max: preset.height },
+      frameRate: { ideal: preset.fps, max: preset.fps },
     };
 
     if (window.nullmeshAPI?.isElectron && options.sourceId !== undefined) {

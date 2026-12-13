@@ -80,33 +80,64 @@ export function isAnnexBBitstream(buf: Uint8Array): boolean {
  * ciphertext can be carried inside an H.264/HEVC Annex-B NAL unit.
  */
 export function addEmulationPrevention(data: Uint8Array): Uint8Array {
-  const out: number[] = [];
+  let insertCount = 0;
   let zeroCount = 0;
   for (let i = 0; i < data.byteLength; i++) {
     const b = data[i]!;
     if (zeroCount >= 2 && b <= 3) {
-      out.push(3);
+      insertCount++;
       zeroCount = 0;
     }
-    out.push(b);
     zeroCount = b === 0 ? zeroCount + 1 : 0;
   }
-  return Uint8Array.from(out);
+  if (insertCount === 0) {
+    return data;
+  }
+
+  const out = new Uint8Array(data.byteLength + insertCount);
+  zeroCount = 0;
+  let pos = 0;
+  for (let i = 0; i < data.byteLength; i++) {
+    const b = data[i]!;
+    if (zeroCount >= 2 && b <= 3) {
+      out[pos++] = 3;
+      zeroCount = 0;
+    }
+    out[pos++] = b;
+    zeroCount = b === 0 ? zeroCount + 1 : 0;
+  }
+  return out;
 }
 
 export function removeEmulationPrevention(data: Uint8Array): Uint8Array {
-  const out: number[] = [];
+  let removeCount = 0;
   let zeroCount = 0;
+  for (let i = 0; i < data.byteLength; i++) {
+    const b = data[i]!;
+    if (zeroCount >= 2 && b === 3 && i + 1 < data.byteLength && data[i + 1]! <= 3) {
+      removeCount++;
+      zeroCount = 0;
+      continue;
+    }
+    zeroCount = b === 0 ? zeroCount + 1 : 0;
+  }
+  if (removeCount === 0) {
+    return data;
+  }
+
+  const out = new Uint8Array(data.byteLength - removeCount);
+  zeroCount = 0;
+  let pos = 0;
   for (let i = 0; i < data.byteLength; i++) {
     const b = data[i]!;
     if (zeroCount >= 2 && b === 3 && i + 1 < data.byteLength && data[i + 1]! <= 3) {
       zeroCount = 0;
       continue;
     }
-    out.push(b);
+    out[pos++] = b;
     zeroCount = b === 0 ? zeroCount + 1 : 0;
   }
-  return Uint8Array.from(out);
+  return out;
 }
 
 /**

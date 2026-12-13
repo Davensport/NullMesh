@@ -361,7 +361,7 @@ export const StageView: React.FC<StageViewProps> = ({
   onStartScreenShare,
 }) => {
   const [showHud, setShowHud] = useState(true);
-  const [showSelfPreview, setShowSelfPreview] = useState(true);
+  const [showSelfPreview, setShowSelfPreview] = useState(false);
   const [spotlightId, setSpotlightId] = useState<string | null>(null);
   const [hiddenPeerIds, setHiddenPeerIds] = useState<string[]>([]);
 
@@ -529,6 +529,24 @@ export const StageView: React.FC<StageViewProps> = ({
                 }
               />
             ))}
+          </div>
+        ) : state.localScreenStream && !showSelfPreview ? (
+          <div className="stage-empty">
+            <Monitor size={36} color="#5fe094" />
+            <div style={{ fontSize: 16, fontWeight: 700, color: 'var(--text-primary)' }}>
+              You are live on stage
+            </div>
+            <div style={{ fontSize: 13, maxWidth: 460 }}>
+              Self Preview is paused by default to save game GPU FPS while you stream.
+            </div>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setShowSelfPreview(true)}
+            >
+              <Eye size={14} />
+              Show Self Preview
+            </button>
           </div>
         ) : (
           <div className="stage-empty">

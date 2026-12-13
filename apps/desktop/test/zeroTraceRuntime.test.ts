@@ -24,6 +24,7 @@ describe('Electron Zero-Trace Runtime Helper', () => {
     const winFeat = winSwitches.find((s) => s.flag === 'enable-features')?.value ?? '';
     expect(winFeat).toContain('MediaFoundationAV1Encoding');
     expect(winFeat).toContain('WebRtcAllowWgcDesktopCapturer');
+    expect(winFeat).toContain('WebRtcAllowWgcZeroHz');
   });
 
   it('creates an ephemeral runtime dir and synchronously scrubs & deletes all files', () => {

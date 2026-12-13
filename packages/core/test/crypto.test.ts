@@ -226,4 +226,38 @@ describe('E2EE Room Secrets, ECDH P-256 Pairwise Keys, ReplayGuard, and SFrame',
     epoch1.baseSalt.zeroize();
     invite.secret.zeroize();
   });
+
+  it('round-trips a large 128 KB Annex-B H.264 frame with heavy emulation-prevention patterns', async () => {
+    const invite = await generateRoomInvite();
+    const epoch1 = await deriveRoomMediaKeyMaterial(invite.secret, 1);
+    const sender = new SFrameCryptoEngine();
+    const receiver = new SFrameCryptoEngine();
+
+    await sender.setEpochKey(1, epoch1.keyBytes.view(), epoch1.baseSalt.view(), true);
+    await receiver.setEpochKey(1, epoch1.keyBytes.view(), epoch1.baseSalt.view(), true);
+
+    const frame = new Uint8Array(128 * 1024);
+    frame[0] = 0x00;
+    frame[1] = 0x00;
+    frame[2] = 0x00;
+    frame[3] = 0x01;
+    frame[4] = 0x65;
+    for (let i = 5; i < frame.byteLength; i += 4) {
+      frame[i] = 0x00;
+      if (i + 1 < frame.byteLength) frame[i + 1] = 0x00;
+      if (i + 2 < frame.byteLength) frame[i + 2] = (i >> 2) & 0x03;
+      if (i + 3 < frame.byteLength) frame[i + 3] = 0x42;
+    }
+
+    const encrypted = await encryptVideoFrame(sender, frame, 'peer-1:video');
+    expect(encrypted.subarray(0, 5)).toEqual(new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65]));
+    const decrypted = await decryptVideoFrame(receiver, encrypted, 'peer-1:video');
+    expect(decrypted).toEqual(frame);
+
+    sender.destroy();
+    receiver.destroy();
+    epoch1.keyBytes.zeroize();
+    epoch1.baseSalt.zeroize();
+    invite.secret.zeroize();
+  });
 });
