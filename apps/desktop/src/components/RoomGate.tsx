@@ -717,11 +717,14 @@ export const RoomGate: React.FC<RoomGateProps> = ({
                       notifySavedPrefs({ screenPresetId: next });
                     }}
                   >
-                    <option value="4k60">4K60 (28 Mbps)</option>
-                    <option value="1440p60-high">1440p60 High (16 Mbps)</option>
+                    <option value="1440p60-high">High Quality · 1440p 60fps (16 Mbps)</option>
+                    <option value="1080p30">Medium Quality · 1080p 30fps (4.5 Mbps)</option>
+                    <option value="720p30">Low Quality · 720p 30fps (1.8 Mbps)</option>
+                    <option value="4k60">4K60 Source (28 Mbps)</option>
                     <option value="1440p60-balanced">1440p60 Balanced (10 Mbps)</option>
                     <option value="1080p60-ultra">1080p60 Ultra (10 Mbps)</option>
                     <option value="1080p60-balanced">1080p60 Balanced (6 Mbps)</option>
+                    <option value="720p60">720p60 (3.5 Mbps)</option>
                   </select>
                 </div>
               </div>

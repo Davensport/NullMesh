@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Copy,
   Check,
@@ -8,6 +8,7 @@ import {
   VolumeX,
   MonitorUp,
   MonitorOff,
+  AppWindow,
   Video,
   VideoOff,
   Settings,
@@ -22,7 +23,7 @@ import {
   Download,
   RefreshCw,
 } from 'lucide-react';
-import { formatDurationSec } from '@nullmesh/core';
+import { VIDEO_PRESETS, formatDurationSec, type VideoPresetId } from '@nullmesh/core';
 import type { MeshUiState } from '../webrtc/peerMesh.js';
 
 export interface MusicBotDepsNotice {
@@ -37,7 +38,9 @@ interface VoiceSidebarProps {
   transmissionMode: 'vad' | 'ptt';
   onToggleMute: () => void;
   onToggleDeafen: () => void;
-  onToggleScreenShare: () => void;
+  onOpenSharePicker: () => void;
+  onStopScreenShare: () => void;
+  onChangeStreamQuality: (presetId: VideoPresetId) => void;
   onToggleCamera: () => void;
   onOpenSettings: () => void;
   onPeerVolumeChange: (peerId: string, volumePct: number) => void;
@@ -58,7 +61,9 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
   transmissionMode,
   onToggleMute,
   onToggleDeafen,
-  onToggleScreenShare,
+  onOpenSharePicker,
+  onStopScreenShare,
+  onChangeStreamQuality,
   onToggleCamera,
   onOpenSettings,
   onPeerVolumeChange,
@@ -74,6 +79,34 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
   onReconnect,
 }) => {
   const [copied, setCopied] = useState(false);
+  const [streamMenuOpen, setStreamMenuOpen] = useState(false);
+  const streamMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!state.localScreenSharing) {
+      setStreamMenuOpen(false);
+    }
+  }, [state.localScreenSharing]);
+
+  useEffect(() => {
+    if (!streamMenuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (streamMenuRef.current && !streamMenuRef.current.contains(ev.target as Node)) {
+        setStreamMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setStreamMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [streamMenuOpen]);
 
   const copyInvite = async () => {
     try {
@@ -401,7 +434,81 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
         )}
       </div>
 
-      <div className="sidebar-controls">
+      <div className="sidebar-controls" ref={streamMenuRef} style={{ position: 'relative' }}>
+        {state.localScreenSharing && streamMenuOpen && (
+          <div className="stream-popover" role="dialog" aria-label="Streaming controls">
+            <div className="stream-popover-header">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: 12 }}>
+                <span
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: '50%',
+                    background: 'var(--green)',
+                    boxShadow: '0 0 6px var(--green)',
+                  }}
+                />
+                Streaming Live
+              </span>
+              <span className="pill pill-green" style={{ fontSize: 10 }}>
+                {VIDEO_PRESETS[state.screenPresetId]?.label.split(' (')[0] ?? state.screenPresetId}
+              </span>
+            </div>
+
+            <div className="stream-popover-section">
+              <div className="field-label" style={{ marginBottom: 5 }}>
+                Stream Quality
+              </div>
+              <div className="stream-quality-row">
+                {(
+                  [
+                    { id: '1440p60-high', label: 'High', sub: '1440p60' },
+                    { id: '1080p30', label: 'Medium', sub: '1080p30' },
+                    { id: '720p30', label: 'Low', sub: '720p30' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`stream-quality-btn ${state.screenPresetId === opt.id ? 'active' : ''}`}
+                    onClick={() => onChangeStreamQuality(opt.id)}
+                  >
+                    <strong>{opt.label}</strong>
+                    <span>{opt.sub}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ width: '100%', padding: '7px 10px', fontSize: 12, justifyContent: 'flex-start' }}
+                onClick={() => {
+                  setStreamMenuOpen(false);
+                  onOpenSharePicker();
+                }}
+              >
+                <AppWindow size={14} />
+                Change Screen / App
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                style={{ width: '100%', padding: '7px 10px', fontSize: 12, justifyContent: 'flex-start' }}
+                onClick={() => {
+                  setStreamMenuOpen(false);
+                  onStopScreenShare();
+                }}
+              >
+                <MonitorOff size={14} />
+                Stop Streaming
+              </button>
+            </div>
+          </div>
+        )}
+
         <div
           style={{
             display: 'flex',
@@ -451,15 +558,25 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
             type="button"
             className={`icon-btn ${state.localScreenSharing ? 'green-active' : ''}`}
             disabled={slotsFull}
-            onClick={onToggleScreenShare}
+            onClick={() => {
+              if (state.localScreenSharing) {
+                setStreamMenuOpen((v) => !v);
+              } else {
+                onOpenSharePicker();
+              }
+            }}
             title={
               slotsFull
                 ? `Screen share slots full (${state.activeScreenSlots.length}/${state.maxScreenSlots})`
-                : 'Share Screen / Window (Unrestricted)'
+                : state.localScreenSharing
+                  ? 'Streaming — click to change quality, switch screen/app, or stop'
+                  : 'Share Screen / Application'
             }
           >
-            {state.localScreenSharing ? <MonitorOff size={16} /> : <MonitorUp size={16} />}
-            {state.localScreenSharing ? 'Stop' : 'Share'}
+            <MonitorUp size={16} />
+            <span style={{ fontSize: state.localScreenSharing ? 10.5 : undefined, whiteSpace: 'nowrap' }}>
+              {state.localScreenSharing ? 'Streaming' : 'Share'}
+            </span>
           </button>
         </div>
 
@@ -531,7 +648,7 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
             onClick={onOpenSettings}
           >
             <Settings size={14} />
-            Media &amp; Hotkeys
+            Audio &amp; Video
           </button>
           <button
             type="button"

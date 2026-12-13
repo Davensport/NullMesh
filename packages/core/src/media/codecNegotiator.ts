@@ -33,7 +33,7 @@ export const VIDEO_PRESETS: Record<VideoPresetId, VideoQualityPreset> = {
   },
   '1440p60-high': {
     id: '1440p60-high',
-    label: '1440p60 High (16 Mbps)',
+    label: 'High · 1440p60 (16 Mbps)',
     width: 2560,
     height: 1440,
     fps: 60,
@@ -69,12 +69,12 @@ export const VIDEO_PRESETS: Record<VideoPresetId, VideoQualityPreset> = {
   },
   '1080p30': {
     id: '1080p30',
-    label: '1080p30 (3.5 Mbps)',
+    label: 'Medium · 1080p30 (4.5 Mbps)',
     width: 1920,
     height: 1080,
     fps: 30,
-    targetBitrateKbps: 3500,
-    minBitrateKbps: 1200,
+    targetBitrateKbps: 4500,
+    minBitrateKbps: 1500,
   },
   '720p60': {
     id: '720p60',
@@ -87,7 +87,7 @@ export const VIDEO_PRESETS: Record<VideoPresetId, VideoQualityPreset> = {
   },
   '720p30': {
     id: '720p30',
-    label: '720p30 (1.8 Mbps)',
+    label: 'Low · 720p30 (1.8 Mbps)',
     width: 1280,
     height: 720,
     fps: 30,

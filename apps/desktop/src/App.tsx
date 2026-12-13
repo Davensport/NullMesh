@@ -380,12 +380,11 @@ export const App: React.FC = () => {
         transmissionMode={audioConfig.transmissionMode}
         onToggleMute={() => void client.setMuted(!state.localMuted)}
         onToggleDeafen={() => void client.setDeafened(!state.localDeafened)}
-        onToggleScreenShare={() => {
-          if (state.localScreenSharing) {
-            void client.stopScreenShare();
-          } else {
-            setModalState({ open: true, mode: 'share-picker' });
-          }
+        onOpenSharePicker={() => setModalState({ open: true, mode: 'share-picker' })}
+        onStopScreenShare={() => void client.stopScreenShare()}
+        onChangeStreamQuality={(presetId) => {
+          void client.updateMediaPreferences({ screenPresetId: presetId });
+          persistPrefsIfEnabled({ screenPresetId: presetId });
         }}
         onToggleCamera={() => void client.toggleCamera()}
         onOpenSettings={() => setModalState({ open: true, mode: 'settings' })}

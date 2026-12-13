@@ -294,11 +294,11 @@ const StreamTile: React.FC<StreamTileProps> = ({
                 }
               >
                 <option value="auto">Quality: Source / Auto</option>
-                <option value="1440p60-high">1440p60 (16M)</option>
+                <option value="1440p60-high">High · 1440p60 (16M)</option>
                 <option value="1080p60-balanced">1080p60 (6M)</option>
-                <option value="1080p30">1080p30 (3.5M)</option>
+                <option value="1080p30">Medium · 1080p30 (4.5M)</option>
                 <option value="720p60">720p60 (3.5M)</option>
-                <option value="720p30">720p30 (1.8M)</option>
+                <option value="720p30">Low · 720p30 (1.8M)</option>
                 <option value="480p30">480p30 (900k)</option>
               </select>
             </>

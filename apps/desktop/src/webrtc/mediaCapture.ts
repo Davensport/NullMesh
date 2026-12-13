@@ -125,6 +125,26 @@ export class MediaCaptureManager {
     return { stream, audioFallbackReason, audioBackend };
   }
 
+  async applyScreenPreset(presetId: VideoPresetId): Promise<void> {
+    const videoTrack = this.screenStream?.getVideoTracks()[0];
+    if (!videoTrack || videoTrack.readyState !== 'live') return;
+    const preset = VIDEO_PRESETS[presetId];
+    try {
+      await videoTrack.applyConstraints({
+        width: { ideal: preset.width, max: preset.width },
+        height: { ideal: preset.height, max: preset.height },
+        frameRate: { ideal: preset.fps, max: preset.fps },
+      });
+    } catch {
+      // Ignore constraint rejection on platform capture tracks; sender bitrate still updates
+    }
+    try {
+      videoTrack.contentHint = preset.fps >= 60 ? 'motion' : 'detail';
+    } catch {
+      // Ignore if unsupported
+    }
+  }
+
   async stopScreenShare(): Promise<void> {
     await this.nativeLoopback.stop();
     if (!this.screenStream) return;

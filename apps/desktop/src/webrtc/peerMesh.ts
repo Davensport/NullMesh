@@ -2050,7 +2050,9 @@ export class NullMeshClient {
       const videoTrack = stream.getVideoTracks()[0];
       if (videoTrack) {
         videoTrack.onended = () => {
-          void this.stopScreenShare();
+          if (this.capture.getScreenStream()?.getVideoTracks()[0] === videoTrack) {
+            void this.stopScreenShare();
+          }
         };
       }
 
@@ -2073,6 +2075,13 @@ export class NullMeshClient {
             ctx.screenAudioSender = ctx.pc.addTransceiver(sysAudio, { direction: 'sendonly', streams: [stream] }).sender;
             this.attachSFrameTransform(ctx.screenAudioSender, 'encrypt', 'audio', ctx.peerId);
           }
+        } else if (ctx.screenAudioSender) {
+          try {
+            ctx.pc.removeTrack(ctx.screenAudioSender);
+          } catch {
+            // ignore
+          }
+          ctx.screenAudioSender = null;
         }
         if (videoTrack) {
           await this.applySenderBitrateForPeer(ctx.peerId);
@@ -2713,6 +2722,10 @@ export class NullMeshClient {
     if (opts.screenPresetId) {
       this.screenPresetId = opts.screenPresetId;
       this.bandwidth.setSourcePreset(opts.screenPresetId);
+      await this.capture.applyScreenPreset(opts.screenPresetId);
+      for (const ctx of this.peerCtx.values()) {
+        ctx.lastAppliedEncoding = null;
+      }
       for (const peerId of this.peerCtx.keys()) {
         await this.applySenderBitrateForPeer(peerId);
       }
@@ -3130,7 +3143,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.21',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.22',
       connected: this.connected,
       signalingState: this.signalingState,
       reconnectAttempt: this.reconnectAttempt,
