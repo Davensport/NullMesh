@@ -91,12 +91,12 @@ textarea {
 }
 
 .brand-badge {
-  width: 44px;
-  height: 44px;
+  width: 46px;
+  height: 46px;
   border-radius: 11px;
-  background: rgba(11, 13, 18, 0.92);
-  border: 1px solid rgba(56, 189, 248, 0.28);
-  padding: 3px;
+  background: transparent;
+  border: none;
+  padding: 0;
   display: grid;
   place-items: center;
   flex-shrink: 0;
