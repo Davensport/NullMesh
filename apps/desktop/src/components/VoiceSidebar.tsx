@@ -30,6 +30,8 @@ import {
   KeyRound,
   Smartphone,
   UserPlus,
+  Search,
+  SlidersHorizontal,
 } from 'lucide-react';
 import {
   VIDEO_PRESETS,
@@ -40,6 +42,11 @@ import {
   type VideoPresetId,
 } from '@nullmesh/core';
 import type { SavedSoundboardClip } from '../../electron/localPreferences.js';
+import type { IframeScrapeOptions } from '../../electron/iframeScraper.js';
+import type {
+  WatchPartyScrapePreview,
+  WatchResolveOptions,
+} from '../../electron/watchPartyBot.js';
 import type { MeshUiState } from '../webrtc/peerMesh.js';
 import { BUILTIN_SOUNDBOARD_CLIPS, type SoundboardClip } from '../webrtc/soundboard.js';
 
@@ -73,6 +80,12 @@ interface VoiceSidebarProps {
   onWatchPartyVolumeChange?: (volumePct: number) => void;
   onWatchPartyMuteToggle?: (muted: boolean) => void;
   onWatchQuickCommand?: (commandText: string) => void;
+  onScrapeWatchUrl?: (
+    url: string,
+    options?: IframeScrapeOptions
+  ) => Promise<WatchPartyScrapePreview>;
+  onPlayScrapedWatchCandidate?: (candidateId: string) => Promise<void>;
+  onWatchWithOptions?: (url: string, options: WatchResolveOptions) => Promise<void>;
   onLeave: () => void;
   onPanicWipe: () => void;
   onReconnect?: () => void;
@@ -119,6 +132,9 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
   onWatchPartyVolumeChange,
   onWatchPartyMuteToggle,
   onWatchQuickCommand,
+  onScrapeWatchUrl,
+  onPlayScrapedWatchCandidate,
+  onWatchWithOptions,
   onLeave,
   onPanicWipe,
   onReconnect,
@@ -149,6 +165,13 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
   const [queueExpanded, setQueueExpanded] = useState(false);
   const [watchQueueExpanded, setWatchQueueExpanded] = useState(false);
   const [watchUrlDraft, setWatchUrlDraft] = useState('');
+  const [scraperOptsOpen, setScraperOptsOpen] = useState(false);
+  const [scraperSelector, setScraperSelector] = useState('');
+  const [scraperReferer, setScraperReferer] = useState('');
+  const [scraperPreferBrowser, setScraperPreferBrowser] = useState(false);
+  const [scraperForceBrowser, setScraperForceBrowser] = useState(false);
+  const [scrapePreview, setScrapePreview] = useState<WatchPartyScrapePreview | null>(null);
+  const [scrapeError, setScrapeError] = useState<string | null>(null);
   const [panicArmed, setPanicArmed] = useState(false);
   const [musicNowMs, setMusicNowMs] = useState(() => Date.now());
   const streamMenuRef = useRef<HTMLDivElement | null>(null);
@@ -173,6 +196,13 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
     const id = window.setInterval(() => setMusicNowMs(Date.now()), 1000);
     return () => clearInterval(id);
   }, [state.musicBot.active, state.musicBot.nowPlaying, state.musicBot.paused, state.musicBot.startedAtMs]);
+
+  useEffect(() => {
+    if (!state.watchParty.active) {
+      setScrapePreview(null);
+      setScrapeError(null);
+    }
+  }, [state.watchParty.active]);
 
   useEffect(() => {
     const secret = state.permanentTotpSecret;
@@ -656,33 +686,272 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
               </div>
 
               {onWatchQuickCommand && (
-                <form
-                  style={{ display: 'flex', gap: 4, marginTop: 6 }}
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const clean = watchUrlDraft.trim();
-                    if (!clean) return;
-                    onWatchQuickCommand(`!watch ${clean}`);
-                    setWatchUrlDraft('');
-                  }}
-                >
-                  <input
-                    className="text-input"
-                    style={{ flex: 1, minWidth: 0, padding: '4px 7px', fontSize: 11 }}
-                    placeholder="Paste any media URL..."
-                    value={watchUrlDraft}
-                    onChange={(e) => setWatchUrlDraft(e.target.value)}
-                  />
-                  <button
-                    type="submit"
-                    className="btn btn-primary"
-                    style={{ padding: '4px 9px', fontSize: 11, whiteSpace: 'nowrap' }}
-                    disabled={state.watchPartyBusy || !watchUrlDraft.trim()}
-                    title="Extract & stream media from this link"
+                <>
+                  <form
+                    style={{ display: 'flex', gap: 4, marginTop: 6 }}
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const clean = watchUrlDraft.trim();
+                      if (!clean) return;
+                      const hasCustomOpts =
+                        Boolean(scraperSelector.trim()) ||
+                        Boolean(scraperReferer.trim()) ||
+                        scraperPreferBrowser ||
+                        scraperForceBrowser;
+                      if (isHost && hasCustomOpts && onWatchWithOptions) {
+                        void onWatchWithOptions(clean, {
+                          iframeSelector: scraperSelector.trim() || undefined,
+                          referer: scraperReferer.trim() || undefined,
+                          preferBrowser: scraperPreferBrowser,
+                          forceScrape: !scraperForceBrowser,
+                          forceBrowser: scraperForceBrowser,
+                        });
+                      } else {
+                        onWatchQuickCommand(`!watch ${clean}`);
+                      }
+                      setWatchUrlDraft('');
+                      setScrapePreview(null);
+                      setScrapeError(null);
+                    }}
                   >
-                    {state.watchPartyBusy ? '...' : 'Stream'}
-                  </button>
-                </form>
+                    <input
+                      className="text-input"
+                      style={{ flex: 1, minWidth: 0, padding: '4px 7px', fontSize: 11 }}
+                      placeholder="Paste URL or <iframe>..."
+                      value={watchUrlDraft}
+                      onChange={(e) => setWatchUrlDraft(e.target.value)}
+                    />
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      style={{ padding: '4px 8px', fontSize: 11, whiteSpace: 'nowrap' }}
+                      disabled={state.watchPartyBusy || !watchUrlDraft.trim()}
+                      title="Extract & stream media from this link"
+                    >
+                      {state.watchPartyBusy ? '...' : 'Stream'}
+                    </button>
+                    {isHost && onScrapeWatchUrl && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ padding: '4px 7px', fontSize: 11, whiteSpace: 'nowrap' }}
+                        disabled={state.watchPartyBusy || !watchUrlDraft.trim()}
+                        title="Scan page & nested iframes for playable streams"
+                        onClick={() => {
+                          const clean = watchUrlDraft.trim();
+                          if (!clean) return;
+                          setScrapeError(null);
+                          setScrapePreview(null);
+                          void onScrapeWatchUrl(clean, {
+                            iframeSelector: scraperSelector.trim() || undefined,
+                            referer: scraperReferer.trim() || undefined,
+                            preferBrowser: scraperPreferBrowser,
+                          })
+                            .then((res) => {
+                              setScrapePreview(res);
+                              if (res.captchaDetected && res.candidates.length === 0) {
+                                setScrapeError(
+                                  'Page is gated by a CAPTCHA/anti-bot check (not bypassed).'
+                                );
+                              } else if (res.candidates.length === 0) {
+                                setScrapeError(
+                                  res.error || 'No playable media or iframe streams found.'
+                                );
+                              }
+                            })
+                            .catch((err) => {
+                              setScrapeError(
+                                err instanceof Error ? err.message : 'Iframe scan failed.'
+                              );
+                            });
+                        }}
+                      >
+                        <Search size={11} />
+                        Scan
+                      </button>
+                    )}
+                    {isHost && (
+                      <button
+                        type="button"
+                        className={`btn ${scraperOptsOpen ? 'btn-primary' : 'btn-secondary'}`}
+                        style={{ padding: '4px 6px', fontSize: 11 }}
+                        title="Custom iframe scraper options"
+                        onClick={() => setScraperOptsOpen((v) => !v)}
+                      >
+                        <SlidersHorizontal size={11} />
+                      </button>
+                    )}
+                  </form>
+
+                  {isHost && scraperOptsOpen && (
+                    <div
+                      style={{
+                        marginTop: 6,
+                        padding: '6px 7px',
+                        borderRadius: 6,
+                        background: 'rgba(10, 14, 22, 0.55)',
+                        border: '1px solid rgba(255,255,255,0.08)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 5,
+                      }}
+                    >
+                      <input
+                        className="text-input"
+                        style={{ padding: '3px 6px', fontSize: 10.5 }}
+                        placeholder="Iframe selector/filter (e.g. #player, .embed)"
+                        value={scraperSelector}
+                        onChange={(e) => setScraperSelector(e.target.value)}
+                      />
+                      <input
+                        className="text-input"
+                        style={{ padding: '3px 6px', fontSize: 10.5 }}
+                        placeholder="Custom Referer URL (optional)"
+                        value={scraperReferer}
+                        onChange={(e) => setScraperReferer(e.target.value)}
+                      />
+                      <label
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          fontSize: 10.5,
+                          color: 'var(--text-secondary)',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={scraperPreferBrowser}
+                          onChange={(e) => setScraperPreferBrowser(e.target.checked)}
+                        />
+                        <span>Deep JS sniff (hidden Chromium tab)</span>
+                      </label>
+                      <label
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          fontSize: 10.5,
+                          color: 'var(--text-secondary)',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={scraperForceBrowser}
+                          onChange={(e) => setScraperForceBrowser(e.target.checked)}
+                        />
+                        <span>Watch Browser mode (DRM / login sites)</span>
+                      </label>
+                    </div>
+                  )}
+
+                  {isHost && scrapeError && (
+                    <div
+                      style={{
+                        marginTop: 6,
+                        padding: '5px 7px',
+                        borderRadius: 6,
+                        fontSize: 10.5,
+                        color: '#ffb4b8',
+                        background: 'rgba(220, 38, 38, 0.14)',
+                        border: '1px solid rgba(220, 38, 38, 0.35)',
+                      }}
+                    >
+                      {scrapeError}
+                    </div>
+                  )}
+
+                  {isHost && scrapePreview && scrapePreview.candidates.length > 0 && (
+                    <div
+                      className="music-queue-list"
+                      style={{ marginTop: 6, maxHeight: 150, overflowY: 'auto' }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          marginBottom: 4,
+                        }}
+                      >
+                        <span style={{ fontSize: 10, color: '#22d3ee', fontWeight: 700 }}>
+                          DETECTED STREAMS ({scrapePreview.candidates.length})
+                          {scrapePreview.usedBrowser ? ' · JS' : ''}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setScrapePreview(null);
+                            setScrapeError(null);
+                          }}
+                          style={{
+                            background: 'none',
+                            border: 'none',
+                            color: 'var(--text-muted)',
+                            cursor: 'pointer',
+                            fontSize: 10.5,
+                            padding: 0,
+                          }}
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                      {scrapePreview.candidates.map((cand) => (
+                        <button
+                          key={cand.id}
+                          type="button"
+                          className="music-queue-item"
+                          style={{
+                            width: '100%',
+                            textAlign: 'left',
+                            background: 'rgba(255,255,255,0.03)',
+                            border: '1px solid rgba(255,255,255,0.06)',
+                            borderRadius: 5,
+                            padding: '4px 6px',
+                            marginBottom: 3,
+                            cursor: 'pointer',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            color: 'var(--text-primary)',
+                          }}
+                          title={
+                            cand.iframeChain.length > 0
+                              ? `${cand.url}\nChain: ${cand.iframeChain.join(' -> ')}`
+                              : cand.url
+                          }
+                          onClick={() => {
+                            if (!onPlayScrapedWatchCandidate) return;
+                            void onPlayScrapedWatchCandidate(cand.id);
+                            setScrapePreview(null);
+                            setScrapeError(null);
+                            setWatchUrlDraft('');
+                          }}
+                        >
+                          <span
+                            className={`pill ${cand.kind === 'iframe-embed' ? 'pill-amber' : 'pill-cyan'}`}
+                            style={{ fontSize: 9, padding: '1px 4px', flexShrink: 0 }}
+                          >
+                            {cand.kind.toUpperCase()}
+                          </span>
+                          <span
+                            style={{
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                              flex: 1,
+                              fontSize: 10.5,
+                            }}
+                          >
+                            {cand.label}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </>
               )}
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 6 }}>

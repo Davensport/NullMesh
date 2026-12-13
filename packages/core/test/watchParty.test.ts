@@ -18,6 +18,34 @@ describe('Watch Party command parser & protocol validation', () => {
     expect(parseWatchPartyCommand('!watch')).toBeNull();
   });
 
+  it('parses !wscrape / !scrape URLs and iframe snippets', () => {
+    expect(parseWatchPartyCommand('!wscrape https://example.com/embed-page')).toEqual({
+      command: 'wscrape',
+      query: 'https://example.com/embed-page',
+    });
+    expect(
+      parseWatchPartyCommand('  !scrape <iframe src="https://cdn.example.com/player.html"></iframe>  ')
+    ).toEqual({
+      command: 'wscrape',
+      query: '<iframe src="https://cdn.example.com/player.html"></iframe>',
+    });
+    expect(parseWatchPartyCommand('!wscrape')).toBeNull();
+    expect(parseWatchPartyCommand('!scrape   ')).toBeNull();
+  });
+
+  it('parses !wbrowser / !wb commands cleanly', () => {
+    expect(parseWatchPartyCommand('!wbrowser https://www.fox.com/watch/epg/test')).toEqual({
+      command: 'wbrowser',
+      query: 'https://www.fox.com/watch/epg/test',
+    });
+    expect(parseWatchPartyCommand('  !WB  https://example.com/live  ')).toEqual({
+      command: 'wbrowser',
+      query: 'https://example.com/live',
+    });
+    expect(parseWatchPartyCommand('!wbrowser')).toBeNull();
+    expect(parseWatchPartyCommand('!wb   ')).toBeNull();
+  });
+
   it('parses playback and queue control commands', () => {
     expect(parseWatchPartyCommand('!wpause')).toEqual({ command: 'wpause' });
     expect(parseWatchPartyCommand('!wresume')).toEqual({ command: 'wresume' });

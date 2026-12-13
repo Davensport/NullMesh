@@ -1064,6 +1064,9 @@ export const App: React.FC = () => {
         onWatchPartyVolumeChange={(vol) => client.setWatchPartyVolume(vol)}
         onWatchPartyMuteToggle={(muted) => client.setWatchPartyMuted(muted)}
         onWatchQuickCommand={(cmdText) => void client.sendWatchQuickCommand(cmdText)}
+        onScrapeWatchUrl={(url, opts) => client.scrapeWatchUrl(url, opts)}
+        onPlayScrapedWatchCandidate={(id) => client.playScrapedWatchCandidate(id)}
+        onWatchWithOptions={(url, opts) => client.watchUrlWithOptions(url, opts)}
         onLeave={() => void client.leaveRoom()}
         onPanicWipe={() => {
           savedRoomsRef.current = [];

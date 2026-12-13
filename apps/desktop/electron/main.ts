@@ -6,6 +6,7 @@ import {
   app,
   BrowserWindow,
   clipboard,
+  desktopCapturer,
   dialog,
   globalShortcut,
   ipcMain,
@@ -34,7 +35,12 @@ import {
 } from './nativeAudioLoopback.js';
 import { PublicTunnelManager } from './publicTunnel.js';
 import { MusicBotManager } from './musicBot.js';
-import { WatchPartyBotManager } from './watchPartyBot.js';
+import {
+  WatchPartyBotManager,
+  type WatchResolveOptions,
+} from './watchPartyBot.js';
+import { WatchBrowserManager } from './watchBrowserCapture.js';
+import type { IframeScrapeOptions } from './iframeScraper.js';
 import {
   loadLocalPreferences,
   loadSoundboardClips,
@@ -100,9 +106,19 @@ let registeredDebugLogAccelerator: string | null = null;
 let pttReleaseTimer: NodeJS.Timeout | null = null;
 let scrubbedOnExit = false;
 const nativeLoopback = new NativeAudioLoopbackManager();
+const watchLoopback = new NativeAudioLoopbackManager('nullmesh:watch-loopback-pcm');
 const publicTunnel = new PublicTunnelManager();
 const musicBot = new MusicBotManager();
-const watchPartyBot = new WatchPartyBotManager();
+const watchBrowser = new WatchBrowserManager({
+  runtimeDir: runtimeDir.dir,
+  desktopCapturer,
+  BrowserWindow,
+  session,
+});
+const watchPartyBot = new WatchPartyBotManager({
+  electron: { BrowserWindow, session },
+  watchBrowser,
+});
 
 function performFinalScrubSync(): { scrubbedFiles: number; scrubbedBytes: number } {
   if (scrubbedOnExit) {
@@ -110,6 +126,7 @@ function performFinalScrubSync(): { scrubbedFiles: number; scrubbedBytes: number
   }
   scrubbedOnExit = true;
   nativeLoopback.stop();
+  watchLoopback.stop();
   musicBot.stop();
   watchPartyBot.destroy();
   publicTunnel.stop();
@@ -707,6 +724,24 @@ function registerIpcHandlers(): void {
     nativeLoopback.stop();
   });
 
+  ipcMain.handle(
+    'nullmesh:start-watch-audio-loopback',
+    async (_event, options?: LoopbackStartOptions) => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        return { active: false, backend: 'none', error: 'No active window' };
+      }
+      return watchLoopback.start(
+        mainWindow.webContents,
+        () => new Set([process.pid, ...app.getAppMetrics().map((m) => m.pid)]),
+        options
+      );
+    }
+  );
+
+  ipcMain.handle('nullmesh:stop-watch-audio-loopback', () => {
+    watchLoopback.stop();
+  });
+
   ipcMain.handle('nullmesh:flash-attention', () => {
     if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isFocused()) {
       mainWindow.flashFrame(true);
@@ -742,12 +777,29 @@ function registerIpcHandlers(): void {
     musicBot.stop(mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined);
   });
 
-  ipcMain.handle('nullmesh:watch-resolve', async (_event, query: string, requestedBy: string) => {
-    return watchPartyBot.resolveMedia(query, requestedBy);
-  });
+  ipcMain.handle(
+    'nullmesh:watch-resolve',
+    async (_event, query: string, requestedBy: string, options?: WatchResolveOptions) => {
+      return watchPartyBot.resolveMedia(query, requestedBy, options);
+    }
+  );
 
-  ipcMain.handle('nullmesh:watch-play', async (_event, url: string) => {
-    return watchPartyBot.startStream(url);
+  ipcMain.handle(
+    'nullmesh:watch-scrape',
+    async (_event, query: string, options?: IframeScrapeOptions) => {
+      return watchPartyBot.scrapeCandidates(query, options);
+    }
+  );
+
+  ipcMain.handle(
+    'nullmesh:watch-select-candidate',
+    async (_event, candidateId: string, requestedBy: string) => {
+      return watchPartyBot.selectScrapedCandidate(candidateId, requestedBy);
+    }
+  );
+
+  ipcMain.handle('nullmesh:watch-play', async (_event, url: string, itemId?: string) => {
+    return watchPartyBot.startStream(url, itemId);
   });
 
   ipcMain.handle('nullmesh:watch-stop', () => {

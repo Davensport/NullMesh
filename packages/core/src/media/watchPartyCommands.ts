@@ -24,6 +24,8 @@ export interface WatchPartyRoomState {
 
 export type ParsedWatchPartyCommand =
   | { command: 'watch'; query: string }
+  | { command: 'wscrape'; query: string }
+  | { command: 'wbrowser'; query: string }
   | { command: 'wskip' }
   | { command: 'wpause' }
   | { command: 'wresume' }
@@ -61,6 +63,14 @@ export function parseWatchPartyCommand(text: string): ParsedWatchPartyCommand | 
     case '!w':
       if (!arg) return null;
       return { command: 'watch', query: arg };
+    case '!wscrape':
+    case '!scrape':
+      if (!arg) return null;
+      return { command: 'wscrape', query: arg };
+    case '!wbrowser':
+    case '!wb':
+      if (!arg) return null;
+      return { command: 'wbrowser', query: arg };
     case '!wskip':
     case '!wnext':
       return { command: 'wskip' };

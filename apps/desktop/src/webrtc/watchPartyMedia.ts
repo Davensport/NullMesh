@@ -1,3 +1,82 @@
+const WATCH_LOOPBACK_WORKLET = `
+class NullMeshWatchLoopbackProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.capFrames = 24000;
+    this.prebufferFrames = 1920;
+    this.maxHold = 4800;
+    this.trimTarget = 1920;
+    this.left = new Float32Array(this.capFrames);
+    this.right = new Float32Array(this.capFrames);
+    this.readIdx = 0;
+    this.writeIdx = 0;
+    this.queuedFrames = 0;
+    this.primed = false;
+    this.muted = false;
+
+    this.port.onmessage = (event) => {
+      const data = event.data;
+      if (data && typeof data === 'object' && 'muted' in data) {
+        this.muted = Boolean(data.muted);
+        return;
+      }
+      if (!(data instanceof ArrayBuffer)) return;
+      const interleaved = new Float32Array(data);
+      const frames = (interleaved.length / 2) | 0;
+      if (frames <= 0) return;
+
+      if (this.queuedFrames + frames > this.maxHold) {
+        const drop = this.queuedFrames + frames - this.trimTarget;
+        const actualDrop = Math.min(this.queuedFrames, Math.max(0, drop));
+        this.readIdx = (this.readIdx + actualDrop) % this.capFrames;
+        this.queuedFrames -= actualDrop;
+      }
+
+      for (let i = 0; i < frames; i++) {
+        this.left[this.writeIdx] = interleaved[i * 2];
+        this.right[this.writeIdx] = interleaved[i * 2 + 1];
+        this.writeIdx = (this.writeIdx + 1) % this.capFrames;
+      }
+      this.queuedFrames += frames;
+      if (!this.primed && this.queuedFrames >= this.prebufferFrames) {
+        this.primed = true;
+      }
+    };
+  }
+
+  process(_inputs, outputs) {
+    const out = outputs[0];
+    if (!out || out.length === 0) return true;
+    const outL = out[0];
+    const outR = out[1] || out[0];
+    const n = outL.length;
+
+    if (!this.primed || this.queuedFrames < n) {
+      if (this.primed) {
+        this.primed = false;
+      }
+      for (let i = 0; i < n; i++) {
+        outL[i] = 0;
+        if (outR !== outL) outR[i] = 0;
+      }
+      return true;
+    }
+
+    for (let i = 0; i < n; i++) {
+      const sL = this.muted ? 0 : this.left[this.readIdx];
+      const sR = this.muted ? 0 : this.right[this.readIdx];
+      outL[i] = sL;
+      if (outR !== outL) outR[i] = sR;
+      this.readIdx = (this.readIdx + 1) % this.capFrames;
+    }
+    this.queuedFrames -= n;
+    return true;
+  }
+}
+
+registerProcessor('nullmesh-watch-loopback-processor', NullMeshWatchLoopbackProcessor);
+`;
+
 export interface WatchPartyMediaInitOptions {
   volumePct: number;
   muted: boolean;
@@ -13,9 +92,9 @@ type CaptureStreamVideo = HTMLVideoElement & {
 };
 
 /**
- * Plays Watch Party fragmented MP4 streams inside a tiny in-viewport <video>,
- * capturing synced video frames via captureStream() and routing stereo audio
- * via WebAudio into both an outgoing WebRTC MediaStreamTrack and a local monitor GainNode.
+ * Plays Watch Party fragmented MP4 streams inside a tiny in-viewport <video> OR
+ * captures a managed Watch Browser window via getDisplayMedia + isolated OS audio
+ * loopback, routing video + stereo audio into the persistent Watch Party WebRTC tracks.
  */
 export class WatchPartyMediaBridge {
   private ctx: AudioContext | null = null;
@@ -27,6 +106,12 @@ export class WatchPartyMediaBridge {
   private currentVideoTrackId: string | null = null;
   private suppressVideoEvents = false;
   private activeLoadSeq = 0;
+  private initOpts: WatchPartyMediaInitOptions | null = null;
+
+  private browserVideoStream: MediaStream | null = null;
+  private browserWorkletNode: AudioWorkletNode | null = null;
+  private unsubscribeBrowserPcm: (() => void) | null = null;
+  private workletModuleLoaded = false;
 
   getAudioTrack(): MediaStreamTrack | null {
     return this.destNode?.stream.getAudioTracks()[0] ?? null;
@@ -49,12 +134,14 @@ export class WatchPartyMediaBridge {
     audioStream: MediaStream;
   }> {
     await this.stop();
+    this.initOpts = opts;
 
     const ctx = new AudioContext({
       sampleRate: 48000,
       latencyHint: 'playback',
     });
     this.ctx = ctx;
+    this.workletModuleLoaded = false;
 
     if (opts.outputDeviceId) {
       await this.setOutputDevice(opts.outputDeviceId);
@@ -132,6 +219,7 @@ export class WatchPartyMediaBridge {
     if (!this.videoEl) {
       throw new Error('Watch Party media bridge is not initialized');
     }
+    this.stopBrowserCaptureSync();
     if (this.ctx && this.ctx.state === 'suspended') {
       await this.ctx.resume().catch(() => {});
     }
@@ -148,7 +236,135 @@ export class WatchPartyMediaBridge {
     });
   }
 
+  async startBrowserWindowCapture(
+    sourceId: string,
+    sourceName?: string
+  ): Promise<{ audioBackend: string | null }> {
+    if (!this.ctx || !this.destNode) {
+      throw new Error('Watch Party media bridge is not initialized');
+    }
+    if (!window.nullmeshAPI?.isElectron) {
+      throw new Error('Watch Browser capture requires the NullMesh desktop app');
+    }
+
+    this.clearMedia();
+    if (this.ctx.state === 'suspended') {
+      await this.ctx.resume().catch(() => {});
+    }
+
+    await window.nullmeshAPI.selectDisplaySource(sourceId);
+    const displayStream = await navigator.mediaDevices.getDisplayMedia({
+      video: {
+        width: { ideal: 1920, max: 1920 },
+        height: { ideal: 1080, max: 1080 },
+        frameRate: { ideal: 30, max: 60 },
+      },
+      audio: false,
+    });
+
+    const videoTrack = displayStream.getVideoTracks()[0];
+    if (!videoTrack) {
+      for (const t of displayStream.getTracks()) t.stop();
+      throw new Error('Watch Browser capture returned no video track');
+    }
+
+    try {
+      videoTrack.contentHint = 'motion';
+    } catch {
+      // ignore
+    }
+
+    this.browserVideoStream = displayStream;
+    this.currentVideoTrackId = videoTrack.id;
+    this.capturedVideoStream = new MediaStream([videoTrack]);
+
+    videoTrack.addEventListener('ended', () => {
+      if (this.browserVideoStream === displayStream) {
+        this.stopBrowserCaptureSync();
+        this.initOpts?.onEnded();
+      }
+    });
+
+    this.initOpts?.onVideoStream(this.capturedVideoStream, videoTrack);
+
+    let audioBackend: string | null = null;
+    const loopbackRes = await window.nullmeshAPI.startWatchAudioLoopback({
+      sourceId,
+      sourceKind: 'window',
+      sourceName: sourceName ?? null,
+    });
+
+    if (loopbackRes.active && this.ctx && this.destNode && this.browserVideoStream === displayStream) {
+      audioBackend = loopbackRes.backend;
+      let blobUrl: string | null = null;
+      try {
+        if (!this.workletModuleLoaded) {
+          const blob = new Blob([WATCH_LOOPBACK_WORKLET], { type: 'application/javascript' });
+          blobUrl = URL.createObjectURL(blob);
+          await this.ctx.audioWorklet.addModule(blobUrl);
+          URL.revokeObjectURL(blobUrl);
+          blobUrl = null;
+          this.workletModuleLoaded = true;
+        }
+
+        const node = new AudioWorkletNode(this.ctx, 'nullmesh-watch-loopback-processor', {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+        });
+        // Route ONLY to outgoing WebRTC destNode (NOT localMonitorGain) since the browser window plays locally
+        node.connect(this.destNode);
+        this.browserWorkletNode = node;
+
+        this.unsubscribeBrowserPcm = window.nullmeshAPI.onWatchLoopbackPcm((pcm) => {
+          if (!this.browserWorkletNode) return;
+          const copy = new ArrayBuffer(pcm.byteLength);
+          new Uint8Array(copy).set(pcm);
+          this.browserWorkletNode.port.postMessage(copy, [copy]);
+        });
+      } catch {
+        if (blobUrl) URL.revokeObjectURL(blobUrl);
+        await window.nullmeshAPI.stopWatchAudioLoopback().catch(() => {});
+      }
+    }
+
+    return { audioBackend };
+  }
+
+  private stopBrowserCaptureSync(): void {
+    if (this.unsubscribeBrowserPcm) {
+      this.unsubscribeBrowserPcm();
+      this.unsubscribeBrowserPcm = null;
+    }
+    if (this.browserWorkletNode) {
+      try {
+        this.browserWorkletNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.browserWorkletNode = null;
+    }
+    if (this.browserVideoStream) {
+      for (const t of this.browserVideoStream.getTracks()) {
+        t.stop();
+      }
+      this.browserVideoStream = null;
+    }
+    if (window.nullmeshAPI?.isElectron) {
+      void window.nullmeshAPI.stopWatchAudioLoopback().catch(() => {});
+    }
+  }
+
   setPaused(paused: boolean): void {
+    if (this.browserVideoStream) {
+      for (const t of this.browserVideoStream.getVideoTracks()) {
+        t.enabled = !paused;
+      }
+      if (this.browserWorkletNode) {
+        this.browserWorkletNode.port.postMessage({ muted: paused });
+      }
+      return;
+    }
     if (!this.videoEl) return;
     if (paused) {
       this.videoEl.pause();
@@ -182,6 +398,7 @@ export class WatchPartyMediaBridge {
   clearMedia(): void {
     this.activeLoadSeq++;
     this.suppressVideoEvents = true;
+    this.stopBrowserCaptureSync();
     this.capturedVideoStream = null;
     this.currentVideoTrackId = null;
     if (this.videoEl) {
@@ -198,6 +415,8 @@ export class WatchPartyMediaBridge {
 
   async stop(): Promise<void> {
     this.clearMedia();
+    this.initOpts = null;
+    this.workletModuleLoaded = false;
     if (this.mediaSource) {
       try {
         this.mediaSource.disconnect();

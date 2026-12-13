@@ -72,6 +72,11 @@ import { SoundCuePlayer, type SoundCueType } from './soundCues.js';
 import { SoundboardPlayer } from './soundboard.js';
 import { NostrSignalingTransport } from './nostrSignaling.js';
 import { doesMessageMentionUser } from './chatMentions.js';
+import type { IframeScrapeOptions } from '../../electron/iframeScraper.js';
+import type {
+  WatchPartyScrapePreview,
+  WatchResolveOptions,
+} from '../../electron/watchPartyBot.js';
 import SFrameWorker from './sframeWorker.ts?worker&inline';
 import type { SFrameWorkerCommand } from './sframeWorker.js';
 
@@ -3792,11 +3797,11 @@ export class NullMeshClient {
     }
 
     const deps = await window.nullmeshAPI.checkMusicBotDeps();
-    if (!deps.ready) {
+    if (!deps.ffmpegPath) {
       return {
         ok: false,
-        depsMissing: deps.missing,
-        error: `Missing ${deps.missing.join(' and ')} on this PC.`,
+        depsMissing: ['ffmpeg'],
+        error: 'Missing ffmpeg on this PC (needed for Watch Party playback).',
       };
     }
 
@@ -4197,15 +4202,6 @@ export class NullMeshClient {
       return { ok: true };
     }
 
-    const deps = await window.nullmeshAPI.checkMusicBotDeps();
-    if (!deps.ready) {
-      return {
-        ok: false,
-        depsMissing: deps.missing,
-        error: `Missing ${deps.missing.join(' and ')} on this PC.`,
-      };
-    }
-
     const { audioTrack, audioStream } = await this.watchMedia.init({
       volumePct: this.watchPartyVolumePct,
       muted: this.watchPartyMuted,
@@ -4365,10 +4361,45 @@ export class NullMeshClient {
 
   private async startPlayingWatchItem(item: WatchPartyMediaItem): Promise<void> {
     if (!window.nullmeshAPI?.isElectron || !this.isLocalWatchPartyHost()) return;
-    const res = await window.nullmeshAPI.playWatchMedia(item.url);
-    if (!res.ok || !res.streamUrl) {
+    const res = await window.nullmeshAPI.playWatchMedia(item.url, item.id);
+    if (!res.ok) {
       await this.postWatchNotice(
         `Failed to load "${item.title}": ${res.error ?? 'Unknown error'}`
+      );
+      await this.advanceWatchQueue(false);
+      return;
+    }
+
+    if (res.mode === 'browser-window' && res.captureSourceId) {
+      this.watchPartyState = {
+        ...this.watchPartyState,
+        nowPlaying: item,
+        paused: false,
+        startedAtMs: Date.now(),
+      };
+      await this.broadcastWatchState();
+      await this.postWatchNotice(
+        `Now Watching: ${item.title} [${item.sourceSite}] — streaming ${res.browserName ?? 'Watch Browser'} window (click play or sign in there if prompted).`
+      );
+      this.emit();
+
+      try {
+        await this.watchMedia.startBrowserWindowCapture(
+          res.captureSourceId,
+          res.captureSourceName
+        );
+      } catch (err) {
+        await this.postWatchNotice(
+          `Could not capture Watch Browser for "${item.title}": ${err instanceof Error ? err.message : 'Capture error'}`
+        );
+        await this.advanceWatchQueue(false);
+      }
+      return;
+    }
+
+    if (!res.streamUrl) {
+      await this.postWatchNotice(
+        `Failed to load "${item.title}": ${res.error ?? 'Missing stream URL'}`
       );
       await this.advanceWatchQueue(false);
       return;
@@ -4437,6 +4468,98 @@ export class NullMeshClient {
     this.emit();
   }
 
+  async watchUrlWithOptions(url: string, options: WatchResolveOptions): Promise<void> {
+    if (!this.isLocalWatchPartyHost() || !window.nullmeshAPI?.isElectron) return;
+    await this.enqueueWatchTask(() =>
+      this.resolveAndQueueWatch(url, this.displayName, options)
+    );
+  }
+
+  async scrapeWatchUrl(
+    url: string,
+    options?: IframeScrapeOptions
+  ): Promise<WatchPartyScrapePreview> {
+    if (!window.nullmeshAPI?.isElectron) {
+      throw new Error('Watch Party scraping requires the NullMesh desktop app.');
+    }
+    if (!this.isLocalWatchPartyHost()) {
+      throw new Error('Only the Watch Party host can scan pages for streams.');
+    }
+    this.watchPartyBusy = true;
+    this.emit();
+    try {
+      return await window.nullmeshAPI.scrapeWatchMedia(url, options);
+    } finally {
+      this.watchPartyBusy = false;
+      this.emit();
+    }
+  }
+
+  async playScrapedWatchCandidate(candidateId: string): Promise<void> {
+    if (!this.isLocalWatchPartyHost() || !window.nullmeshAPI?.isElectron) return;
+    await this.enqueueWatchTask(async () => {
+      if (!this.isLocalWatchPartyHost() || !window.nullmeshAPI?.isElectron) return;
+      this.watchPartyBusy = true;
+      this.emit();
+      try {
+        const item = await window.nullmeshAPI.selectWatchCandidate(
+          candidateId,
+          this.displayName
+        );
+        if (!this.isLocalWatchPartyHost()) return;
+        await this.queueOrStartWatchItem(item, this.displayName);
+      } catch (err) {
+        await this.postWatchNotice(
+          `Could not play scraped stream: ${err instanceof Error ? err.message : 'Selection failed'}`
+        );
+      } finally {
+        this.watchPartyBusy = false;
+        this.emit();
+      }
+    });
+  }
+
+  private async queueOrStartWatchItem(
+    item: WatchPartyMediaItem,
+    senderName: string
+  ): Promise<void> {
+    if (!this.watchPartyState.nowPlaying) {
+      await this.startPlayingWatchItem(item);
+    } else {
+      this.watchPartyState = {
+        ...this.watchPartyState,
+        queue: [...this.watchPartyState.queue, item],
+      };
+      await this.broadcastWatchState();
+      await this.postWatchNotice(
+        `Queued #${this.watchPartyState.queue.length} in Watch Party: ${item.title} (${item.isLive ? 'LIVE' : formatDurationSec(item.durationSec)}) · by ${senderName}`
+      );
+      this.emit();
+    }
+  }
+
+  private async resolveAndQueueWatch(
+    query: string,
+    senderName: string,
+    options?: WatchResolveOptions
+  ): Promise<void> {
+    if (!this.isLocalWatchPartyHost() || !window.nullmeshAPI?.isElectron) return;
+    this.watchPartyBusy = true;
+    this.emit();
+    try {
+      const item = await window.nullmeshAPI.resolveWatchMedia(query, senderName, options);
+      if (!this.isLocalWatchPartyHost()) return;
+      await this.queueOrStartWatchItem(item, senderName);
+    } catch (err) {
+      await this.postWatchNotice(
+        `Could not pull media from "${query}": ${err instanceof Error ? err.message : 'Extract failed'}`
+      );
+    } finally {
+      this.watchPartyBusy = false;
+      this.emit();
+    }
+  }
+
   private async handleWatchCommand(
     cmd: ParsedWatchPartyCommand,
     senderName: string
@@ -4446,37 +4569,25 @@ export class NullMeshClient {
     switch (cmd.command) {
       case 'whelp': {
         await this.postWatchNotice(
-          'Watch Party commands: !watch <url or search> | !wpause | !wresume | !wskip | !wqueue | !wclear | !wstop'
+          'Watch Party commands: !watch <url or search> | !wscrape <url or iframe> | !wbrowser <url> | !wpause | !wresume | !wskip | !wqueue | !wclear | !wstop'
         );
         return;
       }
       case 'watch': {
-        this.watchPartyBusy = true;
-        this.emit();
-        try {
-          const item = await window.nullmeshAPI.resolveWatchMedia(cmd.query, senderName);
-          if (!this.isLocalWatchPartyHost()) return;
-          if (!this.watchPartyState.nowPlaying) {
-            await this.startPlayingWatchItem(item);
-          } else {
-            this.watchPartyState = {
-              ...this.watchPartyState,
-              queue: [...this.watchPartyState.queue, item],
-            };
-            await this.broadcastWatchState();
-            await this.postWatchNotice(
-              `Queued #${this.watchPartyState.queue.length} in Watch Party: ${item.title} (${item.isLive ? 'LIVE' : formatDurationSec(item.durationSec)}) · by ${senderName}`
-            );
-            this.emit();
-          }
-        } catch (err) {
-          await this.postWatchNotice(
-            `Could not pull media from "${cmd.query}": ${err instanceof Error ? err.message : 'Extract failed'}`
-          );
-        } finally {
-          this.watchPartyBusy = false;
-          this.emit();
-        }
+        await this.resolveAndQueueWatch(cmd.query, senderName);
+        return;
+      }
+      case 'wscrape': {
+        await this.resolveAndQueueWatch(cmd.query, senderName, {
+          forceScrape: true,
+          preferBrowser: true,
+        });
+        return;
+      }
+      case 'wbrowser': {
+        await this.resolveAndQueueWatch(cmd.query, senderName, {
+          forceBrowser: true,
+        });
         return;
       }
       case 'wskip': {
@@ -5107,7 +5218,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.43',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.44',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,

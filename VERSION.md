@@ -1,0 +1,43 @@
+# NullMesh Versioning & Auto-Commit Policy
+
+**Current Version:** `0.1.44`
+
+## Mandatory Workflow on Every Change
+
+Whenever code changes are made to NullMesh (`D:\NullMesh`), the agent **MUST** automatically perform all of the following steps before finishing — **without waiting to be asked**:
+
+1. **Bump the Version** (e.g. increment patch `0.1.XX` -> `0.1.(XX+1)`) across **all five locations**:
+   - `package.json` (`"version"`)
+   - `apps/desktop/package.json` (`"version"`)
+   - `packages/core/package.json` (`"version"`)
+   - `packages/signaling/package.json` (`"version"`)
+   - `apps/desktop/src/webrtc/peerMesh.ts` (fallback `__NULLMESH_VERSION__` string literal)
+   - Update `VERSION.md` (Current Version & Changelog) to match.
+
+2. **Verify Typecheck, Build, and Tests** in `D:\NullMesh`:
+   ```powershell
+   npm.cmd run typecheck
+   npm.cmd run build
+   npm.cmd test
+   ```
+
+3. **Auto-Commit to Git**:
+   - Stage all modified/new files (`git -C D:\NullMesh add -A`) and verify `git status --short` has no unintended scratch/temp artifacts.
+   - Commit with a conventional commit message that includes the version, matching repo history:
+     `feat: <summary> (v0.1.XX)` or `fix: <summary> (v0.1.XX)`.
+   - Verify a clean working tree (`git status --short`) and confirm the new commit in `git log -n 2 --oneline`.
+   - Do **not** push to `origin` unless the user explicitly asks.
+
+### Locating `git.exe` on Windows
+
+If `git` is not on `PATH` in the shell, locate it automatically from:
+1. `git` on `PATH`
+2. `$env:LOCALAPPDATA\GitHubDesktop\app-*\resources\app\git\cmd\git.exe` (use the newest `app-*` folder)
+3. `C:\Program Files\Git\cmd\git.exe`
+
+---
+
+## Changelog
+
+- **v0.1.44** — Added Watch Party custom iframe scraper (`!wscrape`), automatic Watch Browser Capture fallback (Chrome/Edge `--app` window + isolated window audio loopback, `!wbrowser`), fixed `did-fail-load` subframe abort in `iframeScraper.ts`, and added `VERSION.md` / auto-commit rules.
+- **v0.1.43** — Watch Party media link streaming bot.
