@@ -24,7 +24,10 @@ import {
   probePlatformMediaCapabilities,
   registerUnrestrictedDisplayMediaHandler,
 } from './platformCapture.js';
-import { NativeAudioLoopbackManager } from './nativeAudioLoopback.js';
+import {
+  NativeAudioLoopbackManager,
+  type LoopbackStartOptions,
+} from './nativeAudioLoopback.js';
 import { PublicTunnelManager } from './publicTunnel.js';
 
 // 1. Configure zero-trace ephemeral paths & Chromium switches BEFORE app.whenReady()
@@ -220,12 +223,22 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle('nullmesh:start-native-audio-loopback', async () => {
-    if (!mainWindow || mainWindow.isDestroyed()) {
-      return { active: false, backend: 'none', error: 'No active window' };
+  ipcMain.handle(
+    'nullmesh:start-native-audio-loopback',
+    async (_event, options?: LoopbackStartOptions) => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        return { active: false, backend: 'none', error: 'No active window' };
+      }
+      return nativeLoopback.start(
+        mainWindow.webContents,
+        () => new Set([process.pid, ...app.getAppMetrics().map((m) => m.pid)]),
+        options
+      );
     }
-    return nativeLoopback.start(
-      mainWindow.webContents,
+  );
+
+  ipcMain.handle('nullmesh:list-audio-apps', async () => {
+    return nativeLoopback.listLinuxAudioApps(
       () => new Set([process.pid, ...app.getAppMetrics().map((m) => m.pid)])
     );
   });

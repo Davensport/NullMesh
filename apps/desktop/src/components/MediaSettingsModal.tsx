@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { X, MonitorUp, RefreshCw, Keyboard, Mic, Square, Download } from 'lucide-react';
+import { X, Monitor, AppWindow, MonitorUp, RefreshCw, Keyboard, Mic, Square, Download } from 'lucide-react';
 import type {
   AudioProfileId,
   PlatformCaptureInfo,
@@ -7,6 +7,7 @@ import type {
   VideoPresetId,
 } from '@nullmesh/core';
 import type { DesktopCaptureSourceItem } from '../../electron/platformCapture.js';
+import type { PipeWireAudioApp } from '../../electron/pipewireExclusion.js';
 import type { AudioPipelineConfig } from '../webrtc/audioPipeline.js';
 import type { MeshUiState } from '../webrtc/peerMesh.js';
 
@@ -32,8 +33,12 @@ interface MediaSettingsModalProps {
   onExportDebugLog?: () => void;
   onStartShareWithSource: (opts: {
     sourceId: string | null;
+    sourceKind: 'screen' | 'window';
+    sourceName: string | null;
     presetId: VideoPresetId;
     captureSystemAudio: boolean;
+    appAudioName?: string | null;
+    appAudioPid?: number | null;
   }) => Promise<void>;
 }
 
@@ -54,8 +59,11 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
   onStartShareWithSource,
 }) => {
   const [debugExported, setDebugExported] = useState(false);
+  const [shareTab, setShareTab] = useState<'screen' | 'window'>('screen');
   const [sources, setSources] = useState<DesktopCaptureSourceItem[]>([]);
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
+  const [audioApps, setAudioApps] = useState<PipeWireAudioApp[]>([]);
+  const [selectedAudioAppId, setSelectedAudioAppId] = useState<string>('');
   const [captureSystemAudio, setCaptureSystemAudio] = useState(true);
   const [sharePreset, setSharePreset] = useState<VideoPresetId>(state.screenPresetId);
   const [devices, setDevices] = useState<{
@@ -81,9 +89,21 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
       try {
         const srcs = await window.nullmeshAPI.listCaptureSources();
         setSources(srcs);
-        if (!selectedSourceId && srcs[0]) {
-          setSelectedSourceId(srcs[0].id);
-        }
+        setSelectedSourceId((prev) => {
+          if (prev && srcs.some((s) => s.id === prev && s.kind === shareTab)) {
+            return prev;
+          }
+          return srcs.find((s) => s.kind === shareTab)?.id ?? srcs[0]?.id ?? null;
+        });
+      } catch {
+        // ignore
+      }
+    }
+
+    if (window.nullmeshAPI?.isElectron && platformInfo?.os === 'linux') {
+      try {
+        const apps = await window.nullmeshAPI.listAudioApplications();
+        setAudioApps(apps);
       } catch {
         // ignore
       }
@@ -100,6 +120,22 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
   if (!open) return null;
 
   const isWaylandPortal = platformInfo?.displayServer === 'wayland-pipewire';
+  const screenSources = sources.filter((s) => s.kind === 'screen');
+  const windowSources = sources.filter((s) => s.kind === 'window');
+  const tabSources = shareTab === 'screen' ? screenSources : windowSources;
+  const activeSource =
+    tabSources.find((s) => s.id === selectedSourceId) ?? tabSources[0] ?? null;
+
+  const handleSelectTab = (tab: 'screen' | 'window') => {
+    setShareTab(tab);
+    const list = tab === 'screen' ? screenSources : windowSources;
+    if (list[0]) {
+      setSelectedSourceId(list[0].id);
+    }
+    if (tab === 'window' && window.nullmeshAPI?.isElectron && platformInfo?.os === 'linux') {
+      void window.nullmeshAPI.listAudioApplications().then(setAudioApps).catch(() => {});
+    }
+  };
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -134,7 +170,7 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <strong style={{ fontSize: 13.5 }}>Screen / Window Capture</strong>
-            {!isWaylandPortal && window.nullmeshAPI?.isElectron && (
+            {window.nullmeshAPI?.isElectron && (
               <button
                 type="button"
                 className="btn btn-secondary"
@@ -142,34 +178,90 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                 onClick={() => void loadSourcesAndDevices()}
               >
                 <RefreshCw size={12} />
-                Refresh Windows
+                Refresh Sources
               </button>
             )}
           </div>
 
+          <div className="share-tabs">
+            <button
+              type="button"
+              className={`share-tab-btn ${shareTab === 'screen' ? 'active' : ''}`}
+              onClick={() => handleSelectTab('screen')}
+            >
+              <Monitor size={14} />
+              Entire Screen
+              {!isWaylandPortal && screenSources.length > 0 && ` (${screenSources.length})`}
+            </button>
+            <button
+              type="button"
+              className={`share-tab-btn ${shareTab === 'window' ? 'active' : ''}`}
+              onClick={() => handleSelectTab('window')}
+            >
+              <AppWindow size={14} />
+              Application / Window
+              {!isWaylandPortal && windowSources.length > 0 && ` (${windowSources.length})`}
+            </button>
+          </div>
+
           {isWaylandPortal ? (
-            <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', margin: '8px 0 12px' }}>
-              Wayland + PipeWire detected: clicking Start Screen Share opens your{' '}
-              <code>xdg-desktop-portal</code> compositor picker natively for monitor/window/region
-              selection.
-            </p>
-          ) : sources.length > 0 ? (
+            <div style={{ margin: '8px 0 12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', margin: 0 }}>
+                {shareTab === 'screen'
+                  ? 'Entire Screen captures your monitor via Wayland xdg-desktop-portal and shares desktop audio (excluding NullMesh).'
+                  : 'Application mode captures only the selected app window via xdg-desktop-portal and isolates audio to that application.'}
+              </p>
+              {shareTab === 'window' && captureSystemAudio && (
+                <div className="field-group">
+                  <label className="field-label">Application Audio Source (PipeWire)</label>
+                  <select
+                    className="select-input"
+                    value={selectedAudioAppId}
+                    onChange={(e) => setSelectedAudioAppId(e.target.value)}
+                  >
+                    <option value="">All Desktop Apps (Exclude NullMesh)</option>
+                    {audioApps.map((app) => (
+                      <option key={app.id} value={app.id}>
+                        {app.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+          ) : tabSources.length > 0 ? (
             <div className="source-grid">
-              {sources.map((src) => (
+              {tabSources.map((src) => (
                 <button
                   type="button"
                   key={src.id}
-                  className={`source-card ${selectedSourceId === src.id ? 'selected' : ''}`}
+                  className={`source-card ${activeSource?.id === src.id ? 'selected' : ''}`}
                   onClick={() => setSelectedSourceId(src.id)}
                 >
                   <img src={src.thumbnailDataUrl} alt={src.name} />
-                  <div className="source-card-title">{src.name}</div>
+                  <div
+                    className="source-card-title"
+                    style={{ display: 'flex', alignItems: 'center', gap: 5 }}
+                  >
+                    {src.kind === 'window' && src.appIconDataUrl && (
+                      <img
+                        src={src.appIconDataUrl}
+                        alt=""
+                        style={{ width: 14, height: 14, objectFit: 'contain', borderRadius: 2, background: 'transparent' }}
+                      />
+                    )}
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {src.name}
+                    </span>
+                  </div>
                 </button>
               ))}
             </div>
           ) : (
             <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', margin: '8px 0 12px' }}>
-              Browser display capture mode: your OS/browser picker will appear when sharing starts.
+              {sources.length > 0
+                ? `No open ${shareTab === 'screen' ? 'monitors' : 'application windows'} detected. Click Refresh Sources.`
+                : 'Browser display capture mode: your OS/browser picker will appear when sharing starts.'}
             </p>
           )}
 
@@ -206,19 +298,32 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                 checked={captureSystemAudio}
                 onChange={(e) => setCaptureSystemAudio(e.target.checked)}
               />
-              System Audio
+              {shareTab === 'window'
+                ? 'Application Audio Only'
+                : 'System Audio (Excludes NullMesh)'}
             </label>
 
             <button
               type="button"
               className="btn btn-primary"
-              onClick={() =>
+              onClick={() => {
+                const chosenAudioApp = audioApps.find((a) => a.id === selectedAudioAppId);
                 void onStartShareWithSource({
-                  sourceId: isWaylandPortal ? null : selectedSourceId,
+                  sourceId: isWaylandPortal ? null : (activeSource?.id ?? null),
+                  sourceKind: shareTab,
+                  sourceName: isWaylandPortal ? null : (activeSource?.name ?? null),
                   presetId: sharePreset,
                   captureSystemAudio,
-                })
-              }
+                  appAudioName:
+                    shareTab === 'window' && isWaylandPortal
+                      ? (chosenAudioApp?.appName ?? null)
+                      : null,
+                  appAudioPid:
+                    shareTab === 'window' && isWaylandPortal
+                      ? (chosenAudioApp?.pid ?? null)
+                      : null,
+                });
+              }}
             >
               <MonitorUp size={15} />
               Start Screen Share

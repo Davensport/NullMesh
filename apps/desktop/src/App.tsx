@@ -188,6 +188,11 @@ export const App: React.FC = () => {
         onRequestViewerQuality={(pid, preset) =>
           void client.requestRemoteStreamQuality(pid, preset)
         }
+        onStreamVolumeChange={(pid, vol) => client.setPeerStreamVolume(pid, vol)}
+        onStreamMuteToggle={(pid, muted) => client.setPeerStreamMuted(pid, muted)}
+        onWatchingStreamsChange={(watchingIds, hiddenIds) =>
+          client.setWatchingStreams(watchingIds, hiddenIds)
+        }
         onStartScreenShare={() => setModalState({ open: true, mode: 'share-picker' })}
       />
 

@@ -115,7 +115,21 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
                 <span>{transmissionMode === 'ptt' ? 'PTT' : 'VAD'}</span>
                 <span>·</span>
                 <span>{state.localMicDb} dB</span>
-                {state.localScreenSharing && <span className="pill pill-cyan">LIVE</span>}
+                {state.localScreenSharing && (() => {
+                  const viewers = state.streamViewers[state.localPeerId] ?? [];
+                  return (
+                    <span
+                      className="pill pill-cyan"
+                      title={
+                        viewers.length > 0
+                          ? `Viewing: ${viewers.map((v) => v.displayName).join(', ')}`
+                          : 'Live on stage (no viewers yet)'
+                      }
+                    >
+                      LIVE{viewers.length > 0 ? ` · ${viewers.length}` : ''}
+                    </span>
+                  );
+                })()}
               </div>
             </div>
             <div style={{ display: 'flex', gap: 5, color: 'var(--text-secondary)' }}>
@@ -147,7 +161,21 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
                   <div className="peer-name">{peer.displayName}</div>
                   <div className="peer-sub">
                     <span>{routeLabel}</span>
-                    {peer.screenSharing && <span className="pill pill-cyan">STAGE</span>}
+                    {peer.screenSharing && (() => {
+                      const viewers = state.streamViewers[peer.peerId] ?? [];
+                      return (
+                        <span
+                          className="pill pill-cyan"
+                          title={
+                            viewers.length > 0
+                              ? `Viewing: ${viewers.map((v) => v.displayName).join(', ')}`
+                              : 'Streaming on stage'
+                          }
+                        >
+                          STAGE{viewers.length > 0 ? ` · ${viewers.length}` : ''}
+                        </span>
+                      );
+                    })()}
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: 5 }}>
@@ -155,7 +183,7 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
                   {peer.deafened && <VolumeX size={14} color="#ff8e92" />}
                 </div>
               </div>
-              <div className="volume-row">
+              <div className="volume-row" title="Person Voice Volume (Mic only)">
                 <Volume2 size={12} />
                 <input
                   type="range"

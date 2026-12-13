@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { planPipeWireExclusionLinks } from '../electron/pipewireExclusion.js';
+import {
+  listPipeWireAudioApps,
+  planPipeWireExclusionLinks,
+} from '../electron/pipewireExclusion.js';
 
 describe('PipeWire self-exclusion loopback planner', () => {
   it('excludes NullMesh playback by direct PID, client PID, and app name while linking external streams', () => {
@@ -181,5 +184,101 @@ describe('PipeWire self-exclusion loopback planner', () => {
       excludedNodes: 0,
       includedNodes: 0,
     });
+  });
+
+  it('filters to a single target application via includeFilter and lists external apps cleanly', () => {
+    const captureSinkName = 'nullmesh_cap_999';
+    const dump = [
+      {
+        id: 100,
+        type: 'PipeWire:Interface:Node',
+        info: { props: { 'node.name': captureSinkName, 'media.class': 'Audio/Sink' } },
+      },
+      {
+        id: 101,
+        type: 'PipeWire:Interface:Port',
+        info: { direction: 'input', props: { 'node.id': 100, 'audio.channel': 'FL' } },
+      },
+      {
+        id: 102,
+        type: 'PipeWire:Interface:Port',
+        info: { direction: 'input', props: { 'node.id': 100, 'audio.channel': 'FR' } },
+      },
+      {
+        id: 200,
+        type: 'PipeWire:Interface:Node',
+        info: {
+          props: {
+            'media.class': 'Stream/Output/Audio',
+            'application.process.id': 1001,
+            'application.name': 'NullMesh',
+          },
+        },
+      },
+      {
+        id: 201,
+        type: 'PipeWire:Interface:Port',
+        info: { direction: 'output', props: { 'node.id': 200, 'audio.channel': 'FL' } },
+      },
+      {
+        id: 300,
+        type: 'PipeWire:Interface:Node',
+        info: {
+          props: {
+            'media.class': 'Stream/Output/Audio',
+            'application.process.id': 4004,
+            'application.name': 'Minecraft',
+          },
+        },
+      },
+      {
+        id: 301,
+        type: 'PipeWire:Interface:Port',
+        info: { direction: 'output', props: { 'node.id': 300, 'audio.channel': 'FL' } },
+      },
+      {
+        id: 302,
+        type: 'PipeWire:Interface:Port',
+        info: { direction: 'output', props: { 'node.id': 300, 'audio.channel': 'FR' } },
+      },
+      {
+        id: 400,
+        type: 'PipeWire:Interface:Node',
+        info: {
+          props: {
+            'media.class': 'Stream/Output/Audio',
+            'application.process.id': 5005,
+            'application.name': 'Spotify',
+          },
+        },
+      },
+      {
+        id: 401,
+        type: 'PipeWire:Interface:Port',
+        info: { direction: 'output', props: { 'node.id': 400, 'audio.channel': 'FL' } },
+      },
+    ];
+
+    const apps = listPipeWireAudioApps(dump, new Set([1001]));
+    expect(apps.map((a) => a.appName)).toEqual(['Minecraft', 'Spotify']);
+
+    const byName = planPipeWireExclusionLinks(dump, captureSinkName, new Set([1001]), {
+      appName: 'Minecraft 1.21',
+    });
+    expect(byName.includedNodes).toBe(1);
+    expect(byName.excludedNodes).toBe(2);
+    expect(byName.linksToCreate).toEqual([
+      { outputPortId: 301, inputPortId: 101 },
+      { outputPortId: 302, inputPortId: 102 },
+    ]);
+
+    const byPid = planPipeWireExclusionLinks(dump, captureSinkName, new Set([1001]), {
+      pid: 5005,
+    });
+    expect(byPid.includedNodes).toBe(1);
+    expect(byPid.linksToCreate).toEqual([
+      { outputPortId: 401, inputPortId: 101 },
+      { outputPortId: 401, inputPortId: 102 },
+    ]);
   });
 });

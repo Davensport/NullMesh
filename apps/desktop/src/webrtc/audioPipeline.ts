@@ -15,6 +15,7 @@ interface RemoteAudioGraph {
   key: string;
   peerId: string;
   trackId: string;
+  kind: 'voice' | 'stream';
   source: MediaStreamAudioSourceNode;
   gain: GainNode;
   analyser: AnalyserNode;
@@ -343,6 +344,7 @@ export class AudioPipeline {
 
     const peerSpeaking: Record<string, boolean> = {};
     for (const graph of this.remotePeers.values()) {
+      if (graph.kind !== 'voice') continue;
       const db = this.computeRmsDb(graph.analyser, graph.data);
       const isActive = db > -54 && graph.volumePct > 0 && !this.localDeafened;
       peerSpeaking[graph.peerId] = Boolean(peerSpeaking[graph.peerId] || isActive);
@@ -374,6 +376,7 @@ export class AudioPipeline {
     remoteTrackCount: number;
     remotePlaybackModes: Array<{
       peerId: string;
+      kind: 'voice' | 'stream';
       mode: 'native-audio' | 'webaudio-boost';
       volumePct: number;
       muted: boolean;
@@ -401,6 +404,7 @@ export class AudioPipeline {
       remoteTrackCount: this.remotePeers.size,
       remotePlaybackModes: Array.from(this.remotePeers.values()).map((g) => ({
         peerId: g.peerId,
+        kind: g.kind,
         mode: g.boostConnected ? 'webaudio-boost' : 'native-audio',
         volumePct: g.volumePct,
         muted: g.audioEl.muted,
@@ -439,7 +443,12 @@ export class AudioPipeline {
     }
   }
 
-  attachRemotePeerTrack(peerId: string, track: MediaStreamTrack, volumePct = 100): void {
+  attachRemotePeerTrack(
+    peerId: string,
+    track: MediaStreamTrack,
+    volumePct = 100,
+    kind: 'voice' | 'stream' = 'voice'
+  ): void {
     const key = `${peerId}:${track.id}`;
     this.detachGraphKey(key);
     const ctx = this.ensureContext();
@@ -474,6 +483,7 @@ export class AudioPipeline {
       key,
       peerId,
       trackId: track.id,
+      kind,
       source,
       gain,
       analyser,
@@ -490,16 +500,25 @@ export class AudioPipeline {
     this.remotePeers.set(key, graph);
   }
 
-  attachRemotePeerAudio(peerId: string, stream: MediaStream, volumePct = 100): void {
+  attachRemotePeerAudio(
+    peerId: string,
+    stream: MediaStream,
+    volumePct = 100,
+    kind: 'voice' | 'stream' = 'voice'
+  ): void {
     this.detachRemotePeerAudio(peerId);
     for (const track of stream.getAudioTracks()) {
-      this.attachRemotePeerTrack(peerId, track, volumePct);
+      this.attachRemotePeerTrack(peerId, track, volumePct, kind);
     }
   }
 
-  setRemotePeerVolume(peerId: string, volumePct: number): void {
+  setRemotePeerVolume(
+    peerId: string,
+    volumePct: number,
+    kind: 'voice' | 'stream' = 'voice'
+  ): void {
     for (const graph of this.remotePeers.values()) {
-      if (graph.peerId === peerId) {
+      if (graph.peerId === peerId && graph.kind === kind) {
         graph.volumePct = volumePct;
         this.applyRemoteGraphRouting(graph);
       }

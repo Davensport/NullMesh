@@ -5,6 +5,7 @@ import {
   RoomController,
   ScreenShareSlotGuard,
   isPolitePeer,
+  isValidDataChannelPayload,
   optimizeOpusSdp,
   orderVideoCodecs,
   prioritizeVideoCodecInSdp,
@@ -225,5 +226,32 @@ describe('RoomController, ScreenShareSlotGuard, Codec & Bandwidth Controller', (
     expect(room.syncEpoch(0)).toBe(5);
     expect(room.syncEpoch(256)).toBe(5);
     expect(room.syncEpoch(9)).toBe(9);
+  });
+
+  it('validates watching-streams P2P DataChannel payloads strictly', () => {
+    expect(
+      isValidDataChannelPayload({
+        kind: 'watching-streams',
+        broadcasterPeerIds: ['nm-peer1', 'nm-peer2'],
+      })
+    ).toBe(true);
+    expect(
+      isValidDataChannelPayload({
+        kind: 'watching-streams',
+        broadcasterPeerIds: [],
+      })
+    ).toBe(true);
+    expect(
+      isValidDataChannelPayload({
+        kind: 'watching-streams',
+        broadcasterPeerIds: ['nm-peer1', 42],
+      })
+    ).toBe(false);
+    expect(
+      isValidDataChannelPayload({
+        kind: 'watching-streams',
+        broadcasterPeerIds: 'nm-peer1',
+      })
+    ).toBe(false);
   });
 });

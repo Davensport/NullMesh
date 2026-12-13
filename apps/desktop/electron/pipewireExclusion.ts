@@ -10,6 +10,18 @@ export interface PipeWireLinkPlan {
   includedNodes: number;
 }
 
+export interface PipeWireAudioApp {
+  id: string;
+  label: string;
+  appName: string;
+  pid?: number;
+}
+
+export interface PipeWireIncludeFilter {
+  appName?: string;
+  pid?: number;
+}
+
 interface PwPortInfo {
   id: number;
   direction: string;
@@ -22,15 +34,95 @@ interface PwNodeInfo {
 }
 
 /**
- * Computes `pw-link` connections from all active `Stream/Output/Audio` nodes
+ * Lists active external audio playback apps visible in PipeWire (`Stream/Output/Audio`),
+ * excluding NullMesh's own process tree and NullMesh's ephemeral capture sink.
+ */
+export function listPipeWireAudioApps(
+  dump: unknown,
+  excludedPids: ReadonlySet<number>
+): PipeWireAudioApp[] {
+  if (!Array.isArray(dump)) return [];
+
+  const clientPidById = new Map<number, number>();
+  const clientNameById = new Map<number, string>();
+  const streamNodes: PwNodeInfo[] = [];
+
+  for (const item of dump) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as {
+      id?: unknown;
+      type?: unknown;
+      info?: { props?: Record<string, unknown> };
+    };
+    const props = obj.info?.props ?? {};
+    if (obj.type === 'PipeWire:Interface:Client' && typeof obj.id === 'number') {
+      const pid = Number(props['application.process.id']);
+      if (Number.isFinite(pid) && pid > 0) clientPidById.set(obj.id, pid);
+      const appName = props['application.name'];
+      if (typeof appName === 'string' && appName.length > 0) clientNameById.set(obj.id, appName);
+    } else if (
+      obj.type === 'PipeWire:Interface:Node' &&
+      typeof obj.id === 'number' &&
+      props['media.class'] === 'Stream/Output/Audio'
+    ) {
+      streamNodes.push({ id: obj.id, props });
+    }
+  }
+
+  const seen = new Map<string, PipeWireAudioApp>();
+  for (const node of streamNodes) {
+    const props = node.props;
+    const clientId = Number(props['client.id']);
+    const rawPid =
+      props['application.process.id'] ??
+      (Number.isFinite(clientId) ? clientPidById.get(clientId) : undefined);
+    const pid = Number(rawPid);
+    const validPid = Number.isFinite(pid) && pid > 0 ? pid : undefined;
+
+    const appNameRaw =
+      (typeof props['application.name'] === 'string' && props['application.name']) ||
+      (Number.isFinite(clientId) ? clientNameById.get(clientId) : undefined) ||
+      (typeof props['node.name'] === 'string' && props['node.name']) ||
+      (typeof props['media.name'] === 'string' && props['media.name']) ||
+      '';
+    const appName = appNameRaw.trim();
+    const nodeName = typeof props['node.name'] === 'string' ? props['node.name'] : '';
+    const candidateNames = [appName, nodeName, props['media.name']].filter(
+      (s): s is string => typeof s === 'string' && s.length > 0
+    );
+
+    const isExcluded =
+      (validPid !== undefined && excludedPids.has(validPid)) ||
+      candidateNames.some((n) => /nullmesh/i.test(n)) ||
+      nodeName.startsWith('nullmesh_cap_');
+
+    if (isExcluded || !appName) continue;
+
+    const dedupeKey = validPid !== undefined ? `pid:${validPid}` : `name:${appName.toLowerCase()}`;
+    if (!seen.has(dedupeKey)) {
+      seen.set(dedupeKey, {
+        id: dedupeKey,
+        label: validPid !== undefined ? `${appName} (PID ${validPid})` : appName,
+        appName,
+        pid: validPid,
+      });
+    }
+  }
+
+  return Array.from(seen.values()).sort((a, b) => a.label.localeCompare(b.label));
+}
+
+/**
+ * Computes `pw-link` connections from active `Stream/Output/Audio` nodes
  * into `captureSinkName`'s input ports, excluding any stream belonging to
  * NullMesh (by process PID, client PID lookup, or application/node name) and
- * skipping port pairs that are already linked.
+ * optionally filtering to a single target application.
  */
 export function planPipeWireExclusionLinks(
   dump: unknown,
   captureSinkName: string,
-  excludedPids: ReadonlySet<number>
+  excludedPids: ReadonlySet<number>,
+  includeFilter?: PipeWireIncludeFilter | null
 ): PipeWireLinkPlan {
   if (!Array.isArray(dump)) {
     return { captureSinkFound: false, linksToCreate: [], excludedNodes: 0, includedNodes: 0 };
@@ -155,6 +247,23 @@ export function planPipeWireExclusionLinks(
     if (isExcluded) {
       excludedNodes++;
       continue;
+    }
+
+    if (includeFilter && (includeFilter.pid !== undefined || includeFilter.appName)) {
+      const targetPid = includeFilter.pid;
+      const targetName = includeFilter.appName?.trim().toLowerCase() ?? '';
+      const matchesPid =
+        targetPid !== undefined && Number.isFinite(pid) && pid > 0 && pid === targetPid;
+      const matchesName =
+        targetName.length > 0 &&
+        candidateNames.some((n) => {
+          const lower = n.toLowerCase();
+          return lower.includes(targetName) || targetName.includes(lower);
+        });
+      if (!matchesPid && !matchesName) {
+        excludedNodes++;
+        continue;
+      }
     }
 
     includedNodes++;

@@ -9,6 +9,8 @@ import {
   Minimize,
   Eye,
   EyeOff,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import type { VideoPresetId } from '@nullmesh/core';
 import type { MeshUiState } from '../webrtc/peerMesh.js';
@@ -88,8 +90,15 @@ interface StreamTileProps {
   peerSnap?: MeshUiState['bandwidthSummary']['peers'][number];
   selectedPreset: VideoPresetId | 'auto';
   isSpotlight: boolean;
+  viewers: Array<{ peerId: string; displayName: string }>;
+  hasStreamAudio: boolean;
+  streamVolume: number;
+  streamMuted: boolean;
   onToggleSpotlight: (id: string) => void;
   onRequestViewerQuality: (peerId: string, preset: VideoPresetId | 'auto') => void;
+  onStreamVolumeChange: (peerId: string, volumePct: number) => void;
+  onStreamMuteToggle: (peerId: string, muted: boolean) => void;
+  onHideStream?: (peerId: string) => void;
 }
 
 const StreamTile: React.FC<StreamTileProps> = ({
@@ -97,8 +106,15 @@ const StreamTile: React.FC<StreamTileProps> = ({
   peerSnap,
   selectedPreset,
   isSpotlight,
+  viewers,
+  hasStreamAudio,
+  streamVolume,
+  streamMuted,
   onToggleSpotlight,
   onRequestViewerQuality,
+  onStreamVolumeChange,
+  onStreamMuteToggle,
+  onHideStream,
 }) => {
   const tileRef = useRef<HTMLDivElement | null>(null);
   const hideTimerRef = useRef<number | null>(null);
@@ -167,7 +183,14 @@ const StreamTile: React.FC<StreamTileProps> = ({
   const displayWidth = peerSnap?.actualWidth ?? localSettings?.width;
   const displayHeight = peerSnap?.actualHeight ?? localSettings?.height;
   const displayFps = peerSnap?.actualFps ?? localSettings?.frameRate;
-  const hasAudio = entry.stream.getAudioTracks().length > 0;
+  const hasAudio = entry.isLocal ? entry.stream.getAudioTracks().length > 0 : hasStreamAudio;
+  const viewerNames = viewers.map((v) => v.displayName).join(', ');
+  const viewerLabel =
+    viewers.length === 0
+      ? '0 watching'
+      : viewers.length <= 3
+        ? `${viewers.length} watching · ${viewerNames}`
+        : `${viewers.length} watching`;
 
   return (
     <div
@@ -187,8 +210,12 @@ const StreamTile: React.FC<StreamTileProps> = ({
         className="stream-video"
         onDoubleClick={toggleFullscreen}
       />
-      <div className="stream-overlay-bar">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+      <div
+        className="stream-overlay-bar"
+        onClick={(e) => e.stopPropagation()}
+        onDoubleClick={(e) => e.stopPropagation()}
+      >
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
           <strong>{entry.title}</strong>
           {displayWidth && displayHeight && (
             <span className="pill">
@@ -203,30 +230,77 @@ const StreamTile: React.FC<StreamTileProps> = ({
               {peerSnap.isHardwareEncoder ? ' HW' : ''}
             </span>
           )}
+          <span
+            className="pill"
+            title={
+              viewers.length > 0 ? `Viewing: ${viewerNames}` : 'No remote peers watching yet'
+            }
+          >
+            <Eye size={11} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+            {viewerLabel}
+          </span>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
           {!entry.isLocal && (
-            <select
-              className="select-input"
-              style={{ padding: '4px 8px', fontSize: 11, width: 'auto' }}
-              value={selectedPreset}
-              title="Step down only your receive quality without affecting other peers"
-              onChange={(e) =>
-                onRequestViewerQuality(
-                  entry.peerId,
-                  e.target.value as VideoPresetId | 'auto'
-                )
-              }
-            >
-              <option value="auto">Quality: Source / Auto</option>
-              <option value="1440p60-high">1440p60 (16M)</option>
-              <option value="1080p60-balanced">1080p60 (6M)</option>
-              <option value="1080p30">1080p30 (3.5M)</option>
-              <option value="720p60">720p60 (3.5M)</option>
-              <option value="720p30">720p30 (1.8M)</option>
-              <option value="480p30">480p30 (900k)</option>
-            </select>
+            <>
+              <div
+                className="stream-audio-control"
+                title="Stream Audio Volume (separate from person voice mic)"
+              >
+                <button
+                  type="button"
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    color: streamMuted || streamVolume === 0 ? '#ff8e92' : 'var(--text-primary)',
+                    cursor: 'pointer',
+                    padding: 0,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                  }}
+                  title={streamMuted ? 'Unmute Stream Audio' : 'Mute Stream Audio'}
+                  onClick={() => onStreamMuteToggle(entry.peerId, !streamMuted)}
+                >
+                  {streamMuted || streamVolume === 0 ? (
+                    <VolumeX size={13} />
+                  ) : (
+                    <Volume2 size={13} />
+                  )}
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={200}
+                  value={streamMuted ? 0 : streamVolume}
+                  onChange={(e) => onStreamVolumeChange(entry.peerId, Number(e.target.value))}
+                />
+                <span style={{ minWidth: 32, textAlign: 'right' }}>
+                  {streamMuted ? 0 : streamVolume}%
+                </span>
+              </div>
+
+              <select
+                className="select-input"
+                style={{ padding: '4px 8px', fontSize: 11, width: 'auto' }}
+                value={selectedPreset}
+                title="Step down only your receive quality without affecting other peers"
+                onChange={(e) =>
+                  onRequestViewerQuality(
+                    entry.peerId,
+                    e.target.value as VideoPresetId | 'auto'
+                  )
+                }
+              >
+                <option value="auto">Quality: Source / Auto</option>
+                <option value="1440p60-high">1440p60 (16M)</option>
+                <option value="1080p60-balanced">1080p60 (6M)</option>
+                <option value="1080p30">1080p30 (3.5M)</option>
+                <option value="720p60">720p60 (3.5M)</option>
+                <option value="720p30">720p30 (1.8M)</option>
+                <option value="480p30">480p30 (900k)</option>
+              </select>
+            </>
           )}
           <button
             type="button"
@@ -237,6 +311,18 @@ const StreamTile: React.FC<StreamTileProps> = ({
             <Maximize2 size={12} />
             {isSpotlight ? 'Grid' : 'Focus'}
           </button>
+          {!entry.isLocal && onHideStream && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ padding: '4px 8px', fontSize: 11 }}
+              title="Stop watching this stream (stay in voice)"
+              onClick={() => onHideStream(entry.peerId)}
+            >
+              <EyeOff size={12} />
+              Hide
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-secondary"
@@ -258,6 +344,9 @@ interface StageViewProps {
   chatOpen: boolean;
   onToggleChat: () => void;
   onRequestViewerQuality: (peerId: string, preset: VideoPresetId | 'auto') => void;
+  onStreamVolumeChange: (peerId: string, volumePct: number) => void;
+  onStreamMuteToggle: (peerId: string, muted: boolean) => void;
+  onWatchingStreamsChange: (broadcasterPeerIds: string[], hiddenPeerIds: string[]) => void;
   onStartScreenShare: () => void;
 }
 
@@ -266,11 +355,26 @@ export const StageView: React.FC<StageViewProps> = ({
   chatOpen,
   onToggleChat,
   onRequestViewerQuality,
+  onStreamVolumeChange,
+  onStreamMuteToggle,
+  onWatchingStreamsChange,
   onStartScreenShare,
 }) => {
   const [showHud, setShowHud] = useState(true);
   const [showSelfPreview, setShowSelfPreview] = useState(true);
   const [spotlightId, setSpotlightId] = useState<string | null>(null);
+  const [hiddenPeerIds, setHiddenPeerIds] = useState<string[]>([]);
+
+  const activeRemoteLiveIds = state.peers
+    .filter((p) => Boolean(state.remoteStreams[p.peerId]?.screenStream))
+    .map((p) => p.peerId);
+
+  useEffect(() => {
+    setHiddenPeerIds((prev) => {
+      const next = prev.filter((id) => activeRemoteLiveIds.includes(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [activeRemoteLiveIds.join(',')]);
 
   const stageStreams: StageStreamEntry[] = [];
   if (state.localScreenStream && showSelfPreview) {
@@ -284,7 +388,7 @@ export const StageView: React.FC<StageViewProps> = ({
   }
   for (const peer of state.peers) {
     const media = state.remoteStreams[peer.peerId];
-    if (media?.screenStream) {
+    if (media?.screenStream && !hiddenPeerIds.includes(peer.peerId)) {
       stageStreams.push({
         id: `remote-${peer.peerId}`,
         peerId: peer.peerId,
@@ -299,6 +403,17 @@ export const StageView: React.FC<StageViewProps> = ({
     spotlightId && stageStreams.some((s) => s.id === spotlightId)
       ? stageStreams.filter((s) => s.id === spotlightId)
       : stageStreams.slice(0, 6);
+
+  const watchedRemoteIds = visibleStreams.filter((s) => !s.isLocal).map((s) => s.peerId);
+  const watchedKey = `${watchedRemoteIds.join(',')}|${hiddenPeerIds.join(',')}`;
+
+  useEffect(() => {
+    onWatchingStreamsChange(watchedRemoteIds, hiddenPeerIds);
+  }, [watchedKey]);
+
+  const hiddenLivePeers = state.peers.filter(
+    (p) => Boolean(state.remoteStreams[p.peerId]?.screenStream) && hiddenPeerIds.includes(p.peerId)
+  );
 
   const cameraTiles: Array<{ id: string; label: string; stream: MediaStream; muted: boolean }> =
     [];
@@ -342,7 +457,21 @@ export const StageView: React.FC<StageViewProps> = ({
           </span>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+          {hiddenLivePeers.map((hp) => (
+            <button
+              key={hp.peerId}
+              type="button"
+              className="btn btn-primary"
+              style={{ padding: '6px 10px', fontSize: 12 }}
+              onClick={() =>
+                setHiddenPeerIds((prev) => prev.filter((id) => id !== hp.peerId))
+              }
+            >
+              <Eye size={14} />
+              Watch {hp.displayName}
+            </button>
+          ))}
           {state.localScreenStream && (
             <button
               type="button"
@@ -387,8 +516,17 @@ export const StageView: React.FC<StageViewProps> = ({
                 peerSnap={bw.peers.find((p) => p.peerId === entry.peerId)}
                 selectedPreset={state.viewerQualitySelections[entry.peerId] ?? 'auto'}
                 isSpotlight={spotlightId === entry.id}
+                viewers={state.streamViewers[entry.peerId] ?? []}
+                hasStreamAudio={Boolean(state.remoteHasStreamAudio[entry.peerId])}
+                streamVolume={state.remoteStreamVolumes[entry.peerId] ?? 100}
+                streamMuted={Boolean(state.remoteStreamMuted[entry.peerId])}
                 onToggleSpotlight={(id) => setSpotlightId((prev) => (prev === id ? null : id))}
                 onRequestViewerQuality={onRequestViewerQuality}
+                onStreamVolumeChange={onStreamVolumeChange}
+                onStreamMuteToggle={onStreamMuteToggle}
+                onHideStream={(pid) =>
+                  setHiddenPeerIds((prev) => (prev.includes(pid) ? prev : [...prev, pid]))
+                }
               />
             ))}
           </div>

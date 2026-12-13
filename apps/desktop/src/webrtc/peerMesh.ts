@@ -80,6 +80,10 @@ export interface MeshUiState {
   localScreenStream: MediaStream | null;
   localCameraStream: MediaStream | null;
   remoteStreams: Record<string, PeerMediaStreams>;
+  remoteStreamVolumes: Record<string, number>;
+  remoteStreamMuted: Record<string, boolean>;
+  remoteHasStreamAudio: Record<string, boolean>;
+  streamViewers: Record<string, Array<{ peerId: string; displayName: string }>>;
   viewerQualitySelections: Record<string, VideoPresetId | 'auto'>;
   bandwidthSummary: MeshBandwidthSummary;
   preferredCodec: VideoCodecPreference;
@@ -132,6 +136,7 @@ interface PeerConnectionContext {
   remoteCameraStream: MediaStream;
   remoteScreenStream: MediaStream;
   remoteAudioStream: MediaStream;
+  remoteStreamAudioTrackIds: Set<string>;
   prevOutboundBytes: number;
   prevInboundBytes: number;
   prevStatsTimestampMs: number;
@@ -181,6 +186,11 @@ export class NullMeshClient {
 
   private readonly peerCtx = new Map<string, PeerConnectionContext>();
   private readonly viewerQualitySelections = new Map<string, VideoPresetId | 'auto'>();
+  private readonly streamVolumes = new Map<string, number>();
+  private readonly streamMuted = new Map<string, boolean>();
+  private readonly remoteWatching = new Map<string, Set<string>>();
+  private localWatchingIds = new Set<string>();
+  private hiddenStreamPeers = new Set<string>();
 
   private localPeerId = randomId('nm');
   private displayName = 'Peer';
@@ -235,12 +245,34 @@ export class NullMeshClient {
 
   getSnapshot(): MeshUiState {
     const remoteStreams: Record<string, PeerMediaStreams> = {};
+    const remoteStreamVolumes: Record<string, number> = {};
+    const remoteStreamMuted: Record<string, boolean> = {};
+    const remoteHasStreamAudio: Record<string, boolean> = {};
     for (const [peerId, ctx] of this.peerCtx.entries()) {
       remoteStreams[peerId] = {
         peerId,
         cameraStream: ctx.remoteCameraStream.getVideoTracks().length > 0 ? ctx.remoteCameraStream : null,
         screenStream: ctx.remoteScreenStream.getVideoTracks().length > 0 ? ctx.remoteScreenStream : null,
       };
+      remoteStreamVolumes[peerId] = this.streamVolumes.get(peerId) ?? 100;
+      remoteStreamMuted[peerId] = Boolean(this.streamMuted.get(peerId));
+      remoteHasStreamAudio[peerId] = ctx.remoteStreamAudioTrackIds.size > 0;
+    }
+
+    const streamViewers: Record<string, Array<{ peerId: string; displayName: string }>> = {};
+    const allBroadcasterIds = new Set<string>([this.localPeerId, ...this.peerCtx.keys()]);
+    for (const broadcasterId of allBroadcasterIds) {
+      const viewers: Array<{ peerId: string; displayName: string }> = [];
+      if (broadcasterId !== this.localPeerId && this.localWatchingIds.has(broadcasterId)) {
+        viewers.push({ peerId: this.localPeerId, displayName: `${this.displayName} (You)` });
+      }
+      for (const [viewerId, watchedSet] of this.remoteWatching.entries()) {
+        if (viewerId !== broadcasterId && watchedSet.has(broadcasterId)) {
+          const viewerName = this.room?.getPeer(viewerId)?.displayName ?? viewerId.slice(0, 8);
+          viewers.push({ peerId: viewerId, displayName: viewerName });
+        }
+      }
+      streamViewers[broadcasterId] = viewers;
     }
 
     const viewerSelections: Record<string, VideoPresetId | 'auto'> = {};
@@ -274,6 +306,10 @@ export class NullMeshClient {
       localScreenStream: this.capture.getScreenStream(),
       localCameraStream: this.capture.getCameraStream(),
       remoteStreams,
+      remoteStreamVolumes,
+      remoteStreamMuted,
+      remoteHasStreamAudio,
+      streamViewers,
       viewerQualitySelections: viewerSelections,
       bandwidthSummary: this.bandwidth.getSummary(),
       preferredCodec: this.preferredCodec,
@@ -964,6 +1000,7 @@ export class NullMeshClient {
       remoteCameraStream: new MediaStream(),
       remoteScreenStream: new MediaStream(),
       remoteAudioStream: new MediaStream(),
+      remoteStreamAudioTrackIds: new Set<string>(),
       prevOutboundBytes: 0,
       prevInboundBytes: 0,
       prevStatsTimestampMs: 0,
@@ -1021,12 +1058,25 @@ export class NullMeshClient {
 
       const stream = ev.streams[0];
       if (ev.track.kind === 'audio') {
+        const isStreamAudio =
+          ev.transceiver.mid !== '0' &&
+          (ev.transceiver.direction === 'recvonly' ||
+            ev.transceiver.currentDirection === 'recvonly' ||
+            ctx.remoteAudioStream.getAudioTracks().length > 0);
+        const trackKind: 'voice' | 'stream' = isStreamAudio ? 'stream' : 'voice';
         ctx.remoteAudioStream.addTrack(ev.track);
-        const vol = this.room?.getPeer(remotePeerId)?.localVolumePct ?? 100;
-        this.audio.attachRemotePeerTrack(remotePeerId, ev.track, vol);
+        if (isStreamAudio) {
+          ctx.remoteStreamAudioTrackIds.add(ev.track.id);
+        }
+        const vol = isStreamAudio
+          ? this.getEffectiveStreamVolume(remotePeerId)
+          : (this.room?.getPeer(remotePeerId)?.localVolumePct ?? 100);
+        this.audio.attachRemotePeerTrack(remotePeerId, ev.track, vol, trackKind);
         ev.track.onended = () => {
           ctx.remoteAudioStream.removeTrack(ev.track);
+          ctx.remoteStreamAudioTrackIds.delete(ev.track.id);
           this.audio.detachRemotePeerTrack(remotePeerId, ev.track.id);
+          this.emit();
         };
       } else {
         for (const t of ctx.remoteScreenStream.getTracks()) {
@@ -1246,6 +1296,12 @@ export class NullMeshClient {
           claim: activeLocalClaim,
         });
       }
+      if (this.localWatchingIds.size > 0) {
+        void this.sendDataChannelMessage(ctx, {
+          kind: 'watching-streams',
+          broadcasterPeerIds: Array.from(this.localWatchingIds),
+        });
+      }
     };
 
     dc.onmessage = async (ev) => {
@@ -1357,6 +1413,11 @@ export class NullMeshClient {
       }
       case 'epoch-sync': {
         await this.reconcileRemoteEpoch(fromPeerId, payload.epoch, false);
+        break;
+      }
+      case 'watching-streams': {
+        this.remoteWatching.set(fromPeerId, new Set(payload.broadcasterPeerIds));
+        this.emit();
         break;
       }
     }
@@ -1561,6 +1622,10 @@ export class NullMeshClient {
     presetId?: VideoPresetId;
     captureSystemAudio?: boolean;
     sourceId?: string | null;
+    sourceKind?: 'screen' | 'window';
+    sourceName?: string | null;
+    appAudioName?: string | null;
+    appAudioPid?: number | null;
   }): Promise<boolean> {
     const claim = this.slotGuard.claimSlot(this.localPeerId, `${this.displayName}'s Screen`);
     if (!claim.granted) {
@@ -1579,6 +1644,10 @@ export class NullMeshClient {
         presetId,
         captureSystemAudio: options.captureSystemAudio ?? true,
         sourceId: options.sourceId,
+        sourceKind: options.sourceKind,
+        sourceName: options.sourceName,
+        appAudioName: options.appAudioName,
+        appAudioPid: options.appAudioPid,
       });
 
       if (audioFallbackReason) {
@@ -1776,10 +1845,64 @@ export class NullMeshClient {
     this.emit();
   }
 
+  private getEffectiveStreamVolume(peerId: string): number {
+    if (this.streamMuted.get(peerId) || this.hiddenStreamPeers.has(peerId)) {
+      return 0;
+    }
+    return this.streamVolumes.get(peerId) ?? 100;
+  }
+
   setPeerVolume(peerId: string, volumePct: number): void {
     this.room?.updatePeer(peerId, { localVolumePct: volumePct });
-    this.audio.setRemotePeerVolume(peerId, volumePct);
+    this.audio.setRemotePeerVolume(peerId, volumePct, 'voice');
     this.emit();
+  }
+
+  setPeerStreamVolume(peerId: string, volumePct: number): void {
+    const clamped = Math.max(0, Math.min(200, Math.round(volumePct)));
+    this.streamVolumes.set(peerId, clamped);
+    if (clamped > 0) {
+      this.streamMuted.set(peerId, false);
+    }
+    this.audio.setRemotePeerVolume(peerId, this.getEffectiveStreamVolume(peerId), 'stream');
+    this.emit();
+  }
+
+  setPeerStreamMuted(peerId: string, muted: boolean): void {
+    this.streamMuted.set(peerId, muted);
+    this.audio.setRemotePeerVolume(peerId, this.getEffectiveStreamVolume(peerId), 'stream');
+    this.emit();
+  }
+
+  setWatchingStreams(broadcasterPeerIds: string[], hiddenPeerIds: string[] = []): void {
+    const nextWatching = new Set(broadcasterPeerIds);
+    const nextHidden = new Set(hiddenPeerIds);
+
+    const prevKey = Array.from(this.localWatchingIds).sort().join(',');
+    const nextKey = Array.from(nextWatching).sort().join(',');
+    const hiddenChanged =
+      nextHidden.size !== this.hiddenStreamPeers.size ||
+      Array.from(nextHidden).some((id) => !this.hiddenStreamPeers.has(id)) ||
+      Array.from(this.hiddenStreamPeers).some((id) => !nextHidden.has(id));
+
+    this.localWatchingIds = nextWatching;
+    this.hiddenStreamPeers = nextHidden;
+
+    if (hiddenChanged) {
+      for (const peerId of this.peerCtx.keys()) {
+        this.audio.setRemotePeerVolume(peerId, this.getEffectiveStreamVolume(peerId), 'stream');
+      }
+    }
+
+    if (prevKey !== nextKey) {
+      void this.broadcastDataChannel({
+        kind: 'watching-streams',
+        broadcasterPeerIds: Array.from(nextWatching),
+      });
+    }
+    if (prevKey !== nextKey || hiddenChanged) {
+      this.emit();
+    }
   }
 
   async updateAudioConfig(patch: Partial<AudioPipelineConfig>): Promise<void> {
@@ -1870,6 +1993,11 @@ export class NullMeshClient {
     this.slotGuard.releaseSlot(peerId);
     this.bandwidth.removePeer(peerId);
     this.viewerQualitySelections.delete(peerId);
+    this.remoteWatching.delete(peerId);
+    this.streamVolumes.delete(peerId);
+    this.streamMuted.delete(peerId);
+    this.hiddenStreamPeers.delete(peerId);
+    this.localWatchingIds.delete(peerId);
 
     if (this.room) {
       const { removed, mediaEpoch } = this.room.removePeer(peerId);
@@ -2119,7 +2247,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.13',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.14',
       connected: this.connected,
       localPeerId: this.localPeerId,
       displayName: this.displayName,
@@ -2217,6 +2345,11 @@ export class NullMeshClient {
     this.bandwidth.clear();
     this.replayGuard.clear();
     this.viewerQualitySelections.clear();
+    this.remoteWatching.clear();
+    this.streamVolumes.clear();
+    this.streamMuted.clear();
+    this.hiddenStreamPeers.clear();
+    this.localWatchingIds.clear();
     this.chatStore.wipe();
 
     this.inviteUri = '';

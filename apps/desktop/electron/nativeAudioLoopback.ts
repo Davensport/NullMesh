@@ -8,7 +8,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { WebContents } from 'electron';
-import { planPipeWireExclusionLinks } from './pipewireExclusion.js';
+import {
+  listPipeWireAudioApps,
+  planPipeWireExclusionLinks,
+  type PipeWireAudioApp,
+  type PipeWireIncludeFilter,
+} from './pipewireExclusion.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -16,6 +21,14 @@ export const LOOPBACK_SAMPLE_RATE = 48000;
 export const LOOPBACK_CHANNELS = 2;
 export const LOOPBACK_CHUNK_FRAMES = 960; // 20ms @ 48 kHz (matches Opus 20ms frame)
 export const LOOPBACK_CHUNK_BYTES = LOOPBACK_CHUNK_FRAMES * LOOPBACK_CHANNELS * 4; // 7680 bytes
+
+export interface LoopbackStartOptions {
+  sourceId?: string | null;
+  sourceKind?: 'screen' | 'window';
+  sourceName?: string | null;
+  appAudioName?: string | null;
+  appAudioPid?: number | null;
+}
 
 export interface LoopbackStartResult {
   active: boolean;
@@ -43,21 +56,36 @@ export class NativeAudioLoopbackManager {
 
   async start(
     webContents: WebContents,
-    getExcludedPids?: () => Set<number>
+    getExcludedPids?: () => Set<number>,
+    options?: LoopbackStartOptions
   ): Promise<LoopbackStartResult> {
     this.stop();
 
     if (process.platform === 'win32') {
-      return this.startWindowsHelper(webContents);
+      return this.startWindowsHelper(webContents, options);
     }
     if (process.platform === 'linux') {
-      return this.startLinuxHelper(webContents, getExcludedPids);
+      return this.startLinuxHelper(webContents, getExcludedPids, options);
     }
     return {
       active: false,
       backend: 'unsupported',
       error: `Native loopback helper unsupported on ${process.platform}`,
     };
+  }
+
+  async listLinuxAudioApps(getExcludedPids?: () => Set<number>): Promise<PipeWireAudioApp[]> {
+    if (process.platform !== 'linux') return [];
+    try {
+      const { stdout } = await execFileAsync('pw-dump', [], {
+        maxBuffer: 16 * 1024 * 1024,
+        timeout: 2000,
+      });
+      const dump = JSON.parse(stdout) as unknown;
+      return listPipeWireAudioApps(dump, this.collectLinuxExcludedPids(getExcludedPids));
+    } catch {
+      return [];
+    }
   }
 
   private collectLinuxExcludedPids(getExcludedPids?: () => Set<number>): Set<number> {
@@ -102,7 +130,10 @@ export class NativeAudioLoopbackManager {
     return excluded;
   }
 
-  private async startWindowsHelper(webContents: WebContents): Promise<LoopbackStartResult> {
+  private async startWindowsHelper(
+    webContents: WebContents,
+    options?: LoopbackStartOptions
+  ): Promise<LoopbackStartResult> {
     const exePath = path.join(__dirname, 'wasapi-loopback.exe');
     if (!fs.existsSync(exePath)) {
       return {
@@ -112,7 +143,15 @@ export class NativeAudioLoopbackManager {
       };
     }
 
-    const child = spawn(exePath, ['--exclude-pid', String(process.pid)], {
+    const args = ['--exclude-pid', String(process.pid)];
+    if (options?.sourceKind === 'window' && options.sourceId) {
+      const hwndMatch = /^window:(\d+):/.exec(options.sourceId);
+      if (hwndMatch?.[1]) {
+        args.push('--include-hwnd', hwndMatch[1]);
+      }
+    }
+
+    const child = spawn(exePath, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -122,7 +161,8 @@ export class NativeAudioLoopbackManager {
 
   private async startLinuxHelper(
     webContents: WebContents,
-    getExcludedPids?: () => Set<number>
+    getExcludedPids?: () => Set<number>,
+    options?: LoopbackStartOptions
   ): Promise<LoopbackStartResult> {
     const tryLinuxCandidate = (
       cmd: string,
@@ -211,7 +251,8 @@ export class NativeAudioLoopbackManager {
     const excludedRes = await this.startLinuxExcludedPipeWire(
       webContents,
       tryLinuxCandidate,
-      getExcludedPids
+      getExcludedPids,
+      options
     );
     if (excludedRes.active) return excludedRes;
 
@@ -223,7 +264,7 @@ export class NativeAudioLoopbackManager {
         '--rate=48000',
         '--channels=2',
         '--format=float32le',
-        '--latency-msec=20',
+        '--latency-msec=60',
         '-d',
         '@DEFAULT_MONITOR@',
       ],
@@ -245,7 +286,7 @@ export class NativeAudioLoopbackManager {
         '--format',
         'f32',
         '--latency',
-        '20ms',
+        '60ms',
         '-P',
         '{ stream.capture.sink = true }',
         '-',
@@ -270,7 +311,8 @@ export class NativeAudioLoopbackManager {
       label: string,
       acceptAliveWithoutBytes: boolean
     ) => Promise<LoopbackStartResult>,
-    getExcludedPids?: () => Set<number>
+    getExcludedPids?: () => Set<number>,
+    options?: LoopbackStartOptions
   ): Promise<LoopbackStartResult> {
     const sinkName = `nullmesh_cap_${process.pid}`;
     let moduleId: string | null = null;
@@ -279,37 +321,77 @@ export class NativeAudioLoopbackManager {
       await execFileAsync('pactl', ['unload-module', id], { timeout: 1500 }).catch(() => {});
     };
 
+    const hasExplicitAppFilter = Boolean(options?.appAudioPid || options?.appAudioName);
+    let activeFilter: PipeWireIncludeFilter | null = null;
+    if (options?.sourceKind === 'window') {
+      if (hasExplicitAppFilter) {
+        activeFilter = {
+          pid: options?.appAudioPid ?? undefined,
+          appName: options?.appAudioName ?? undefined,
+        };
+      } else if (options?.sourceName) {
+        activeFilter = { appName: options.sourceName };
+      }
+    }
+
+    const backendLabel = activeFilter ? 'pipewire-app-parec' : 'pipewire-excluded-parec';
+
     try {
-      const { stdout } = await execFileAsync(
-        'pactl',
-        [
-          'load-module',
-          'module-null-sink',
-          `sink_name=${sinkName}`,
-          'rate=48000',
-          'channels=2',
-          'channel_map=front-left,front-right',
-          'sink_properties=device.description=NullMesh_Capture_Mix',
-        ],
-        { timeout: 2000 }
-      );
-      moduleId = stdout.trim();
-      if (!moduleId) {
-        return { active: false, backend: 'pipewire-excluded-parec', error: 'Empty module id' };
+      // Load null-sink without forced rate=48000 and with priority.driver=0 so the
+      // hardware DAC remains master clock and PipeWire doesn't stutter game audio.
+      let loadStdout = '';
+      try {
+        const res = await execFileAsync(
+          'pactl',
+          [
+            'load-module',
+            'module-null-sink',
+            `sink_name=${sinkName}`,
+            'channels=2',
+            'channel_map=front-left,front-right',
+            'sink_properties=device.description=NullMesh_Capture_Mix priority.driver=0',
+          ],
+          { timeout: 2000 }
+        );
+        loadStdout = res.stdout;
+      } catch {
+        const fallbackRes = await execFileAsync(
+          'pactl',
+          [
+            'load-module',
+            'module-null-sink',
+            `sink_name=${sinkName}`,
+            'channels=2',
+            'channel_map=front-left,front-right',
+            'sink_properties=device.description=NullMesh_Capture_Mix',
+          ],
+          { timeout: 2000 }
+        );
+        loadStdout = fallbackRes.stdout;
       }
 
-      const syncLinks = async () => {
+      moduleId = loadStdout.trim();
+      if (!moduleId) {
+        return { active: false, backend: backendLabel, error: 'Empty module id' };
+      }
+
+      const syncLinks = async (isInitial: boolean) => {
         const { stdout: dumpRaw } = await execFileAsync('pw-dump', [], {
           maxBuffer: 16 * 1024 * 1024,
           timeout: 2000,
         });
         const dump = JSON.parse(dumpRaw) as unknown;
-        const plan = planPipeWireExclusionLinks(
-          dump,
-          sinkName,
-          this.collectLinuxExcludedPids(getExcludedPids)
-        );
+        const excluded = this.collectLinuxExcludedPids(getExcludedPids);
+        let plan = planPipeWireExclusionLinks(dump, sinkName, excluded, activeFilter);
         if (!plan.captureSinkFound) return;
+
+        // If an inferred window-title filter matched 0 apps on initial scan,
+        // fall back cleanly to capturing all non-NullMesh desktop apps.
+        if (isInitial && activeFilter && !hasExplicitAppFilter && plan.includedNodes === 0) {
+          activeFilter = null;
+          plan = planPipeWireExclusionLinks(dump, sinkName, excluded, null);
+        }
+
         for (const link of plan.linksToCreate) {
           await execFileAsync(
             'pw-link',
@@ -319,7 +401,7 @@ export class NativeAudioLoopbackManager {
         }
       };
 
-      await syncLinks();
+      await syncLinks(true);
 
       const res = await tryLinuxCandidate(
         'parec',
@@ -328,11 +410,11 @@ export class NativeAudioLoopbackManager {
           '--rate=48000',
           '--channels=2',
           '--format=float32le',
-          '--latency-msec=20',
+          '--latency-msec=60',
           '-d',
           `${sinkName}.monitor`,
         ],
-        'pipewire-excluded-parec',
+        activeFilter ? 'pipewire-app-parec' : 'pipewire-excluded-parec',
         false
       );
       if (!res.active) {
@@ -342,17 +424,17 @@ export class NativeAudioLoopbackManager {
 
       this.linuxNullSinkModuleId = moduleId;
       this.linuxNullSinkName = sinkName;
-      void syncLinks().catch(() => {});
+      void syncLinks(false).catch(() => {});
       this.linuxSyncTimer = setInterval(() => {
         if (this.linuxNullSinkName !== sinkName) return;
-        void syncLinks().catch(() => {});
-      }, 1500);
+        void syncLinks(false).catch(() => {});
+      }, 4000);
       return res;
     } catch (err) {
       await unloadModule(moduleId);
       return {
         active: false,
-        backend: 'pipewire-excluded-parec',
+        backend: backendLabel,
         error: err instanceof Error ? err.message : String(err),
       };
     }

@@ -37,23 +37,39 @@ namespace NullMesh.WasapiLoopback
         [DllImport("winmm.dll", ExactSpelling = true)]
         private static extern uint timeEndPeriod(uint uPeriod);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
         [MTAThread]
         public static int Main(string[] args)
         {
-            uint targetPid = 0;
-            uint loopbackMode = 1; // 1 = PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+            uint excludePid = 0;
+            uint includePid = 0;
+            long includeHwnd = 0;
 
             for (int i = 0; i < args.Length; i++)
             {
                 if (args[i] == "--exclude-pid" && i + 1 < args.Length)
                 {
-                    uint.TryParse(args[++i], out targetPid);
-                    loopbackMode = 1;
+                    uint.TryParse(args[++i], out excludePid);
                 }
                 else if (args[i] == "--include-pid" && i + 1 < args.Length)
                 {
-                    uint.TryParse(args[++i], out targetPid);
-                    loopbackMode = 0;
+                    uint.TryParse(args[++i], out includePid);
+                }
+                else if (args[i] == "--include-hwnd" && i + 1 < args.Length)
+                {
+                    long.TryParse(args[++i], out includeHwnd);
+                }
+            }
+
+            if (includeHwnd != 0)
+            {
+                uint hwndPid = 0;
+                GetWindowThreadProcessId(new IntPtr(includeHwnd), out hwndPid);
+                if (hwndPid != 0 && hwndPid != excludePid)
+                {
+                    includePid = hwndPid;
                 }
             }
 
@@ -84,11 +100,22 @@ namespace NullMesh.WasapiLoopback
             CaptureFormat inputFormat = new CaptureFormat();
             string activeTier = null;
 
-            // Tier 1: Windows 10 2004+ / 11 Process Loopback (excludes NullMesh's own PID to prevent peer echo)
-            if (targetPid != 0)
+            // Tier 1a: Target-app-only Process Loopback (when sharing a specific application window)
+            if (includePid != 0)
+            {
+                string tier1aErr;
+                audioClient = TryInitProcessLoopback(includePid, 0, out inputFormat, out tier1aErr);
+                if (audioClient != null)
+                {
+                    activeTier = "app-loopback";
+                }
+            }
+
+            // Tier 1b: Full-desktop Process Loopback (excludes NullMesh's own PID to prevent peer echo)
+            if (audioClient == null && excludePid != 0)
             {
                 string tier1Err;
-                audioClient = TryInitProcessLoopback(targetPid, loopbackMode, out inputFormat, out tier1Err);
+                audioClient = TryInitProcessLoopback(excludePid, 1, out inputFormat, out tier1Err);
                 if (audioClient != null)
                 {
                     activeTier = "process-loopback";
@@ -321,6 +348,14 @@ namespace NullMesh.WasapiLoopback
 
         private static void StreamAudioLoop(IAudioCaptureClient captureClient, CaptureFormat fmt, Stream stdout)
         {
+            try
+            {
+                Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
+            }
+            catch
+            {
+            }
+
             byte[] outChunk = new byte[CHUNK_BYTES];
             float[] stereoAccum = new float[CHUNK_FRAMES * 2 * 16];
             int stereoAccumFrames = 0;

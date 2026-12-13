@@ -124,6 +124,10 @@ export type PeerDataChannelPayload =
   | {
       kind: 'epoch-sync';
       epoch: number;
+    }
+  | {
+      kind: 'watching-streams';
+      broadcasterPeerIds: string[];
     };
 
 export function isValidRoomToken(token: unknown): token is string {
@@ -167,6 +171,11 @@ export function isValidDataChannelPayload(msg: unknown): msg is PeerDataChannelP
       );
     case 'epoch-sync':
       return typeof candidate.epoch === 'number';
+    case 'watching-streams':
+      return (
+        Array.isArray(candidate.broadcasterPeerIds) &&
+        candidate.broadcasterPeerIds.every((id) => typeof id === 'string')
+      );
     default:
       return false;
   }

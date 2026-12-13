@@ -119,6 +119,14 @@ class NullMeshLoopbackProcessor extends AudioWorkletProcessor {
 registerProcessor('nullmesh-loopback-processor', NullMeshLoopbackProcessor);
 `;
 
+export interface LoopbackCaptureOptions {
+  sourceId?: string | null;
+  sourceKind?: 'screen' | 'window';
+  sourceName?: string | null;
+  appAudioName?: string | null;
+  appAudioPid?: number | null;
+}
+
 export interface NativeLoopbackTrackResult {
   track: MediaStreamTrack | null;
   backend: string;
@@ -161,14 +169,14 @@ export class NativeLoopbackAudioTrack {
     };
   }
 
-  async start(): Promise<NativeLoopbackTrackResult> {
+  async start(options?: LoopbackCaptureOptions): Promise<NativeLoopbackTrackResult> {
     await this.stop();
 
     if (!window.nullmeshAPI?.isElectron) {
       return { track: null, backend: 'browser', error: 'Not running in Electron' };
     }
 
-    const startRes = await window.nullmeshAPI.startNativeAudioLoopback();
+    const startRes = await window.nullmeshAPI.startNativeAudioLoopback(options);
     if (!startRes.active) {
       return {
         track: null,

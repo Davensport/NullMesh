@@ -1,7 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { PlatformCaptureInfo } from '@nullmesh/core';
 import type { DesktopCaptureSourceItem } from './platformCapture.js';
-import type { LoopbackStartResult } from './nativeAudioLoopback.js';
+import type {
+  LoopbackStartOptions,
+  LoopbackStartResult,
+} from './nativeAudioLoopback.js';
+import type { PipeWireAudioApp } from './pipewireExclusion.js';
 import type { PublicTunnelResult } from './publicTunnel.js';
 
 export interface EmbeddedSignalingStatus {
@@ -21,8 +25,9 @@ export interface NullMeshDesktopAPI {
   onPttStateChange(listener: (pressed: boolean) => void): () => void;
   startEmbeddedSignaling(host?: string, port?: number): Promise<EmbeddedSignalingStatus>;
   stopEmbeddedSignaling(): Promise<void>;
-  startNativeAudioLoopback(): Promise<LoopbackStartResult>;
+  startNativeAudioLoopback(options?: LoopbackStartOptions): Promise<LoopbackStartResult>;
   stopNativeAudioLoopback(): Promise<void>;
+  listAudioApplications(): Promise<PipeWireAudioApp[]>;
   startPublicTunnel(port?: number): Promise<PublicTunnelResult>;
   stopPublicTunnel(): Promise<void>;
   readClipboardText(): Promise<string>;
@@ -76,8 +81,10 @@ const api: NullMeshDesktopAPI = {
   startEmbeddedSignaling: (host, port) =>
     ipcRenderer.invoke('nullmesh:start-embedded-signaling', host, port),
   stopEmbeddedSignaling: () => ipcRenderer.invoke('nullmesh:stop-embedded-signaling'),
-  startNativeAudioLoopback: () => ipcRenderer.invoke('nullmesh:start-native-audio-loopback'),
+  startNativeAudioLoopback: (options?: LoopbackStartOptions) =>
+    ipcRenderer.invoke('nullmesh:start-native-audio-loopback', options),
   stopNativeAudioLoopback: () => ipcRenderer.invoke('nullmesh:stop-native-audio-loopback'),
+  listAudioApplications: () => ipcRenderer.invoke('nullmesh:list-audio-apps'),
   startPublicTunnel: (port) => ipcRenderer.invoke('nullmesh:start-public-tunnel', port),
   stopPublicTunnel: () => ipcRenderer.invoke('nullmesh:stop-public-tunnel'),
   readClipboardText: () => ipcRenderer.invoke('nullmesh:read-clipboard'),

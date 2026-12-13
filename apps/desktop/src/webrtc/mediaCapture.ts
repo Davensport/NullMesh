@@ -5,6 +5,10 @@ export interface CaptureOptions {
   presetId: VideoPresetId;
   captureSystemAudio: boolean;
   sourceId?: string | null;
+  sourceKind?: 'screen' | 'window';
+  sourceName?: string | null;
+  appAudioName?: string | null;
+  appAudioPid?: number | null;
 }
 
 export interface ScreenShareCaptureResult {
@@ -70,7 +74,13 @@ export class MediaCaptureManager {
       });
 
       if (options.captureSystemAudio) {
-        const loopback = await this.nativeLoopback.start();
+        const loopback = await this.nativeLoopback.start({
+          sourceId: options.sourceId,
+          sourceKind: options.sourceKind,
+          sourceName: options.sourceName,
+          appAudioName: options.appAudioName,
+          appAudioPid: options.appAudioPid,
+        });
         if (loopback.track) {
           stream.addTrack(loopback.track);
           audioBackend = loopback.backend;
