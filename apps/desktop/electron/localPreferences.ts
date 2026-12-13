@@ -31,6 +31,7 @@ export interface LocalPreferences {
   pttAccelerator?: string;
   muteAccelerator?: string;
   deafenAccelerator?: string;
+  debugLogAccelerator?: string;
   soundCuesEnabled?: boolean;
   voiceCompressorEnabled?: boolean;
 }
@@ -150,6 +151,9 @@ export function sanitizeLocalPreferences(raw: unknown): LocalPreferences {
 
   const deafenAccelerator = sanitizeString(src.deafenAccelerator, 64);
   if (deafenAccelerator !== undefined) out.deafenAccelerator = deafenAccelerator;
+
+  const debugLogAccelerator = sanitizeString(src.debugLogAccelerator, 64);
+  if (debugLogAccelerator !== undefined) out.debugLogAccelerator = debugLogAccelerator;
 
   if (typeof src.soundCuesEnabled === 'boolean') out.soundCuesEnabled = src.soundCuesEnabled;
   if (typeof src.voiceCompressorEnabled === 'boolean') {

@@ -1585,7 +1585,7 @@ export const RoomGate: React.FC<RoomGateProps> = ({
               }}
             >
               <Download size={12} />
-              {debugExported ? 'Debug Log Exported!' : 'Export Debug Log (RAM-Only)'}
+              {debugExported ? 'Saved to Downloads!' : 'Export Debug Log (Ctrl+5)'}
             </button>
           )}
         </div>

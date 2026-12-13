@@ -77,6 +77,7 @@ let embeddedSignaling: NullMeshSignalingServer | null = null;
 let registeredPttAccelerator: string | null = null;
 let registeredMuteAccelerator: string | null = null;
 let registeredDeafenAccelerator: string | null = null;
+let registeredDebugLogAccelerator: string | null = null;
 let pttReleaseTimer: NodeJS.Timeout | null = null;
 let scrubbedOnExit = false;
 const nativeLoopback = new NativeAudioLoopbackManager();
@@ -234,14 +235,6 @@ function registerIpcHandlers(): void {
       globalShortcut.unregister(registeredPttAccelerator);
       registeredPttAccelerator = null;
     }
-    if (registeredMuteAccelerator) {
-      globalShortcut.unregister(registeredMuteAccelerator);
-      registeredMuteAccelerator = null;
-    }
-    if (registeredDeafenAccelerator) {
-      globalShortcut.unregister(registeredDeafenAccelerator);
-      registeredDeafenAccelerator = null;
-    }
     if (!accelerator) return true;
 
     try {
@@ -268,7 +261,7 @@ function registerIpcHandlers(): void {
   const bindToggleHotkey = (
     current: string | null,
     accelerator: string | null,
-    action: 'toggle-mute' | 'toggle-deafen'
+    action: 'toggle-mute' | 'toggle-deafen' | 'export-debug-log'
   ): { ok: boolean; bound: string | null } => {
     if (current) {
       globalShortcut.unregister(current);
@@ -299,6 +292,31 @@ function registerIpcHandlers(): void {
     registeredDeafenAccelerator = res.bound;
     return res.ok;
   });
+
+  ipcMain.handle('nullmesh:set-debug-log-hotkey', (_event, accelerator: string | null) => {
+    const res = bindToggleHotkey(
+      registeredDebugLogAccelerator,
+      accelerator,
+      'export-debug-log'
+    );
+    registeredDebugLogAccelerator = res.bound;
+    return res.ok;
+  });
+
+  ipcMain.handle(
+    'nullmesh:save-debug-log',
+    (_event, payload: { filename: string; content: string }) => {
+      const downloadsDir = app.getPath('downloads');
+      const cleanName = path
+        .basename(payload.filename || 'nullmesh-debug.txt')
+        .replace(/[<>:"/\\|?*]+/g, '-');
+      const finalName = cleanName.endsWith('.txt') ? cleanName : `${cleanName}.txt`;
+      const fullPath = path.join(downloadsDir, finalName);
+      fs.mkdirSync(downloadsDir, { recursive: true });
+      fs.writeFileSync(fullPath, payload.content, { encoding: 'utf8', mode: 0o600 });
+      return { saved: true, filename: finalName, filePath: fullPath };
+    }
+  );
 
   ipcMain.handle('nullmesh:check-update', async () => {
     const currentVersion = desktopPkg.version;
@@ -557,6 +575,10 @@ function registerIpcHandlers(): void {
     if (registeredDeafenAccelerator) {
       globalShortcut.unregister(registeredDeafenAccelerator);
       registeredDeafenAccelerator = null;
+    }
+    if (registeredDebugLogAccelerator) {
+      globalShortcut.unregister(registeredDebugLogAccelerator);
+      registeredDebugLogAccelerator = null;
     }
 
     if (embeddedSignaling) {

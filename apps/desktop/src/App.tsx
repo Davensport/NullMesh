@@ -25,6 +25,11 @@ export const App: React.FC = () => {
   const [pttAccelerator, setPttAccelerator] = useState('CommandOrControl+Shift+Space');
   const [muteAccelerator, setMuteAccelerator] = useState('');
   const [deafenAccelerator, setDeafenAccelerator] = useState('');
+  const [debugLogAccelerator, setDebugLogAccelerator] = useState('CommandOrControl+5');
+  const [debugToast, setDebugToast] = useState<string | null>(null);
+  const debugToastTimerRef = useRef<number | null>(null);
+  const platformInfoRef = useRef<PlatformCaptureInfo | null>(null);
+  platformInfoRef.current = platformInfo;
   const [updateInfo, setUpdateInfo] = useState<{
     updateAvailable: boolean;
     currentVersion: string;
@@ -112,6 +117,7 @@ export const App: React.FC = () => {
           pttAccelerator,
           muteAccelerator,
           deafenAccelerator,
+          debugLogAccelerator,
           soundCuesEnabled: client.soundCues.isEnabled(),
           inputDeviceId: cfg.inputDeviceId ?? '',
           outputDeviceId: cfg.outputDeviceId ?? '',
@@ -130,13 +136,24 @@ export const App: React.FC = () => {
         await window.nullmeshAPI.clearSoundboardClips();
       }
     },
-    [client, pttAccelerator, muteAccelerator, deafenAccelerator, resolveDeviceLabels]
+    [
+      client,
+      pttAccelerator,
+      muteAccelerator,
+      deafenAccelerator,
+      debugLogAccelerator,
+      resolveDeviceLabels,
+    ]
   );
 
   useEffect(() => {
     if (!window.nullmeshAPI?.isElectron) return;
+    let customDebugBound = false;
     void window.nullmeshAPI.loadLocalPrefs().then((res) => {
-      if (!res.enabled) return;
+      if (!res.enabled) {
+        void window.nullmeshAPI?.setDebugLogHotkey('CommandOrControl+5');
+        return;
+      }
       rememberRef.current = true;
       setRememberSettings(true);
       savedPrefsRef.current = res.prefs;
@@ -192,6 +209,14 @@ export const App: React.FC = () => {
           void window.nullmeshAPI?.setDeafenHotkey(res.prefs.deafenAccelerator);
         }
       }
+      if (res.prefs.debugLogAccelerator !== undefined) {
+        customDebugBound = true;
+        setDebugLogAccelerator(res.prefs.debugLogAccelerator);
+        void window.nullmeshAPI?.setDebugLogHotkey(res.prefs.debugLogAccelerator || null);
+      }
+      if (!customDebugBound) {
+        void window.nullmeshAPI?.setDebugLogHotkey('CommandOrControl+5');
+      }
       if (res.prefs.soundCuesEnabled !== undefined) {
         client.setSoundCuesEnabled(res.prefs.soundCuesEnabled);
       }
@@ -241,6 +266,35 @@ export const App: React.FC = () => {
     };
   }, [client]);
 
+  const handleExportDebugLog = useCallback(async () => {
+    const content = client.exportDebugLog(platformInfoRef.current);
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    const filename = `nullmesh-debug-v${__NULLMESH_VERSION__}-${ts}.txt`;
+    if (window.nullmeshAPI?.isElectron) {
+      try {
+        const res = await window.nullmeshAPI.saveDebugLogToDownloads({ filename, content });
+        setDebugToast(`Saved debug log to Downloads: ${res.filename}`);
+        if (debugToastTimerRef.current !== null) {
+          window.clearTimeout(debugToastTimerRef.current);
+        }
+        debugToastTimerRef.current = window.setTimeout(() => {
+          setDebugToast(null);
+          debugToastTimerRef.current = null;
+        }, 3500);
+        return;
+      } catch {
+        // Fall back to Blob download if Downloads write fails
+      }
+    }
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, [client]);
+
   // Global hotkeys listener (Electron globalShortcut + in-window PTT/Panic fallback)
   useEffect(() => {
     let unsubPtt: (() => void) | undefined;
@@ -250,6 +304,10 @@ export const App: React.FC = () => {
         client.audio.setPttPressed(pressed);
       });
       unsubHotkey = window.nullmeshAPI.onHotkeyAction((action) => {
+        if (action === 'export-debug-log') {
+          void handleExportDebugLog();
+          return;
+        }
         const snap = client.getSnapshot();
         if (!snap.connected) return;
         if (action === 'toggle-mute') {
@@ -264,6 +322,17 @@ export const App: React.FC = () => {
       if (ev.ctrlKey && ev.shiftKey && ev.key === 'Backspace') {
         ev.preventDefault();
         void client.panicWipe(false);
+        return;
+      }
+      if (
+        !window.nullmeshAPI?.isElectron &&
+        (ev.ctrlKey || ev.metaKey) &&
+        !ev.altKey &&
+        !ev.shiftKey &&
+        ev.key === '5'
+      ) {
+        ev.preventDefault();
+        void handleExportDebugLog();
         return;
       }
       if (audioConfig.transmissionMode === 'ptt' && ev.code === 'Space' && ev.ctrlKey) {
@@ -285,7 +354,7 @@ export const App: React.FC = () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [client, audioConfig.transmissionMode]);
+  }, [client, audioConfig.transmissionMode, handleExportDebugLog]);
 
   useEffect(() => {
     if (!state.connected || state.musicBot.active) {
@@ -363,7 +432,7 @@ export const App: React.FC = () => {
   };
 
   const bindGlobalHotkey = async (
-    kind: 'ptt' | 'mute' | 'deafen',
+    kind: 'ptt' | 'mute' | 'deafen' | 'debug-log',
     accel: string
   ) => {
     const clean = accel.trim();
@@ -379,12 +448,18 @@ export const App: React.FC = () => {
         await window.nullmeshAPI.setMuteHotkey(clean || null);
       }
       persistPrefsIfEnabled({ muteAccelerator: clean });
-    } else {
+    } else if (kind === 'deafen') {
       setDeafenAccelerator(clean);
       if (window.nullmeshAPI?.isElectron) {
         await window.nullmeshAPI.setDeafenHotkey(clean || null);
       }
       persistPrefsIfEnabled({ deafenAccelerator: clean });
+    } else {
+      setDebugLogAccelerator(clean);
+      if (window.nullmeshAPI?.isElectron) {
+        await window.nullmeshAPI.setDebugLogHotkey(clean || null);
+      }
+      persistPrefsIfEnabled({ debugLogAccelerator: clean });
     }
   };
 
@@ -399,19 +474,6 @@ export const App: React.FC = () => {
       });
       return;
     }
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const handleExportDebugLog = () => {
-    const content = client.exportDebugLog(platformInfo);
-    const ts = new Date().toISOString().replace(/[:.]/g, '-');
-    const filename = `nullmesh-debug-v${__NULLMESH_VERSION__}-${ts}.txt`;
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -459,9 +521,33 @@ export const App: React.FC = () => {
     setSavedRooms([]);
   }, []);
 
+  const debugToastBanner = debugToast ? (
+    <div
+      style={{
+        position: 'fixed',
+        bottom: 18,
+        left: '50%',
+        transform: 'translateX(-50%)',
+        zIndex: 9999,
+        padding: '8px 14px',
+        borderRadius: 10,
+        background: 'rgba(13, 17, 26, 0.94)',
+        border: '1px solid rgba(24, 224, 247, 0.45)',
+        boxShadow: '0 8px 28px rgba(0, 0, 0, 0.55)',
+        color: '#7deeff',
+        fontSize: 12,
+        fontWeight: 600,
+        pointerEvents: 'none',
+      }}
+    >
+      {debugToast}
+    </div>
+  ) : null;
+
   if (!state.connected) {
     return (
-      <RoomGate
+      <>
+        <RoomGate
         platformInfo={platformInfo}
         joining={state.joining}
         error={state.error}
@@ -476,7 +562,7 @@ export const App: React.FC = () => {
         onClearRoomVault={handleClearRoomVault}
         onToggleRememberSettings={handleToggleRememberSettings}
         onUpdateSavedPrefs={(patch) => persistPrefsIfEnabled(patch)}
-        onExportDebugLog={handleExportDebugLog}
+        onExportDebugLog={() => void handleExportDebugLog()}
         updateInfo={updateInfo}
         onJoinOrCreate={async (cfg) => {
           if (cfg.inputDeviceId !== undefined) setInitialInputDeviceId(cfg.inputDeviceId);
@@ -497,6 +583,8 @@ export const App: React.FC = () => {
           setAudioConfig(client.audio.getConfig());
         }}
       />
+      {debugToastBanner}
+      </>
     );
   }
 
@@ -616,6 +704,7 @@ export const App: React.FC = () => {
         pttAccelerator={pttAccelerator}
         muteAccelerator={muteAccelerator}
         deafenAccelerator={deafenAccelerator}
+        debugLogAccelerator={debugLogAccelerator}
         soundCuesEnabled={state.soundCuesEnabled}
         onClose={() => {
           client.audio.setMicTestEnabled(false);
@@ -640,12 +729,14 @@ export const App: React.FC = () => {
         onUpdatePttHotkey={(accel) => bindGlobalHotkey('ptt', accel)}
         onUpdateMuteHotkey={(accel) => bindGlobalHotkey('mute', accel)}
         onUpdateDeafenHotkey={(accel) => bindGlobalHotkey('deafen', accel)}
-        onExportDebugLog={handleExportDebugLog}
+        onUpdateDebugLogHotkey={(accel) => bindGlobalHotkey('debug-log', accel)}
+        onExportDebugLog={() => void handleExportDebugLog()}
         onStartShareWithSource={async (opts) => {
           setModalState((s) => ({ ...s, open: false }));
           await client.startScreenShare(opts);
         }}
       />
+      {debugToastBanner}
     </div>
   );
 };

@@ -32,7 +32,14 @@ export interface NullMeshDesktopAPI {
   onPttStateChange(listener: (pressed: boolean) => void): () => void;
   setMuteHotkey(accelerator: string | null): Promise<boolean>;
   setDeafenHotkey(accelerator: string | null): Promise<boolean>;
-  onHotkeyAction(listener: (action: 'toggle-mute' | 'toggle-deafen') => void): () => void;
+  setDebugLogHotkey(accelerator: string | null): Promise<boolean>;
+  onHotkeyAction(
+    listener: (action: 'toggle-mute' | 'toggle-deafen' | 'export-debug-log') => void
+  ): () => void;
+  saveDebugLogToDownloads(payload: {
+    filename: string;
+    content: string;
+  }): Promise<{ saved: boolean; filename: string; filePath: string }>;
   checkForUpdate(): Promise<{
     updateAvailable: boolean;
     currentVersion: string;
@@ -115,14 +122,17 @@ const api: NullMeshDesktopAPI = {
   },
   setMuteHotkey: (accelerator) => ipcRenderer.invoke('nullmesh:set-mute-hotkey', accelerator),
   setDeafenHotkey: (accelerator) => ipcRenderer.invoke('nullmesh:set-deafen-hotkey', accelerator),
+  setDebugLogHotkey: (accelerator) =>
+    ipcRenderer.invoke('nullmesh:set-debug-log-hotkey', accelerator),
   onHotkeyAction: (listener) => {
     const handler = (
       _event: Electron.IpcRendererEvent,
-      action: 'toggle-mute' | 'toggle-deafen'
+      action: 'toggle-mute' | 'toggle-deafen' | 'export-debug-log'
     ) => listener(action);
     ipcRenderer.on('nullmesh:hotkey-action', handler);
     return () => ipcRenderer.removeListener('nullmesh:hotkey-action', handler);
   },
+  saveDebugLogToDownloads: (payload) => ipcRenderer.invoke('nullmesh:save-debug-log', payload),
   checkForUpdate: () => ipcRenderer.invoke('nullmesh:check-update'),
   startEmbeddedSignaling: (host, port) =>
     ipcRenderer.invoke('nullmesh:start-embedded-signaling', host, port),

@@ -21,6 +21,7 @@ interface MediaSettingsModalProps {
   pttAccelerator: string;
   muteAccelerator: string;
   deafenAccelerator: string;
+  debugLogAccelerator: string;
   soundCuesEnabled: boolean;
   rememberSettings?: boolean;
   onToggleRememberSettings?: (enabled: boolean) => Promise<void> | void;
@@ -38,6 +39,7 @@ interface MediaSettingsModalProps {
   onUpdatePttHotkey: (accel: string) => Promise<void>;
   onUpdateMuteHotkey: (accel: string) => Promise<void>;
   onUpdateDeafenHotkey: (accel: string) => Promise<void>;
+  onUpdateDebugLogHotkey: (accel: string) => Promise<void>;
   onExportDebugLog?: () => void;
   onStartShareWithSource: (opts: {
     sourceId: string | null;
@@ -71,6 +73,7 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
   pttAccelerator,
   muteAccelerator,
   deafenAccelerator,
+  debugLogAccelerator,
   soundCuesEnabled,
   rememberSettings = false,
   onToggleRememberSettings,
@@ -82,6 +85,7 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
   onUpdatePttHotkey,
   onUpdateMuteHotkey,
   onUpdateDeafenHotkey,
+  onUpdateDebugLogHotkey,
   onExportDebugLog,
   onStartShareWithSource,
 }) => {
@@ -103,6 +107,7 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
   const [pttDraft, setPttDraft] = useState(pttAccelerator);
   const [muteDraft, setMuteDraft] = useState(muteAccelerator);
   const [deafenDraft, setDeafenDraft] = useState(deafenAccelerator);
+  const [debugLogDraft, setDebugLogDraft] = useState(debugLogAccelerator);
 
   useEffect(() => {
     setPttDraft(pttAccelerator);
@@ -115,6 +120,10 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
   useEffect(() => {
     setDeafenDraft(deafenAccelerator);
   }, [deafenAccelerator]);
+
+  useEffect(() => {
+    setDebugLogDraft(debugLogAccelerator);
+  }, [debugLogAccelerator]);
 
   const loadSourcesAndDevices = async () => {
     try {
@@ -684,6 +693,13 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                         placeholder: 'CommandOrControl+Shift+D',
                         onSave: onUpdateDeafenHotkey,
                       },
+                      {
+                        label: 'Global Debug Log -> Downloads',
+                        value: debugLogDraft,
+                        setValue: setDebugLogDraft,
+                        placeholder: 'CommandOrControl+5',
+                        onSave: onUpdateDebugLogHotkey,
+                      },
                     ] as const
                   ).map((hk) => (
                     <div key={hk.label} className="field-group">
@@ -897,7 +913,7 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                   }}
                 >
                   <Download size={12} />
-                  {debugExported ? 'Exported!' : 'Export Debug Log'}
+                  {debugExported ? 'Saved to Downloads!' : 'Export Debug Log (Ctrl+5)'}
                 </button>
               </div>
             )}

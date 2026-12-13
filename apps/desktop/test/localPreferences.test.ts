@@ -44,6 +44,7 @@ describe('Opt-In Local Preferences (Zero-Trace Safe)', () => {
       pttAccelerator: 'CommandOrControl+Shift+Space',
       muteAccelerator: 'CommandOrControl+Shift+M',
       deafenAccelerator: 'CommandOrControl+Shift+D',
+      debugLogAccelerator: 'CommandOrControl+5',
       soundCuesEnabled: false,
       voiceCompressorEnabled: true,
       // Sensitive / session fields must never survive sanitization
@@ -70,6 +71,7 @@ describe('Opt-In Local Preferences (Zero-Trace Safe)', () => {
       pttAccelerator: 'CommandOrControl+Shift+Space',
       muteAccelerator: 'CommandOrControl+Shift+M',
       deafenAccelerator: 'CommandOrControl+Shift+D',
+      debugLogAccelerator: 'CommandOrControl+5',
       soundCuesEnabled: false,
       voiceCompressorEnabled: true,
     });
