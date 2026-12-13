@@ -8,6 +8,7 @@ import {
   dialog,
   globalShortcut,
   ipcMain,
+  safeStorage,
   session,
 } from 'electron';
 import {
@@ -41,6 +42,12 @@ import {
   type LocalPreferences,
   type SavedSoundboardClip,
 } from './localPreferences.js';
+import {
+  loadRoomVault,
+  saveRoomVault,
+  scrubAndDeleteRoomVault,
+  type SavedPermanentRoom,
+} from './roomVault.js';
 
 // 1. Configure zero-trace ephemeral paths & Chromium switches BEFORE app.whenReady()
 const runtimeDir = createEphemeralRuntimeDir(process.platform, process.env);
@@ -471,6 +478,18 @@ function registerIpcHandlers(): void {
     return scrubAndDeleteSoundboardClips();
   });
 
+  ipcMain.handle('nullmesh:load-room-vault', () => {
+    return loadRoomVault(safeStorage);
+  });
+
+  ipcMain.handle('nullmesh:save-room-vault', (_event, rooms: SavedPermanentRoom[]) => {
+    return saveRoomVault(rooms, safeStorage);
+  });
+
+  ipcMain.handle('nullmesh:clear-room-vault', () => {
+    return scrubAndDeleteRoomVault();
+  });
+
   ipcMain.handle(
     'nullmesh:one-off-export',
     async (
@@ -502,6 +521,7 @@ function registerIpcHandlers(): void {
     nativeLoopback.stop();
     musicBot.stop(mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined);
     publicTunnel.stop();
+    scrubAndDeleteRoomVault();
     for (const child of popoutWindows.values()) {
       if (!child.isDestroyed()) child.destroy();
     }

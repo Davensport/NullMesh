@@ -119,6 +119,39 @@ export {
 } from './media/musicBotCommands.js';
 
 export {
+  BASE32_ALPHABET,
+  bytesToBase32,
+  base32ToBytes,
+  generateTotpSecretBase32,
+  formatTotpSecretGrouped,
+  computeTotpCode,
+  verifyTotpCode,
+  getTotpSecondsRemaining,
+  buildOtpAuthUri,
+} from './crypto/totp.js';
+
+export {
+  MIN_PASSPHRASE_LENGTH,
+  PBKDF2_ITERATIONS,
+  RELAY_TAG_WINDOW_SEC,
+  DEFAULT_NOSTR_RELAYS,
+  generateStrongPassphrase,
+  deriveSecretFromPassphrase,
+  getRelaySlotIndex,
+  deriveRotatingRelayTag,
+  deriveRelaySubscriptionTags,
+} from './crypto/permanentRoom.js';
+
+export {
+  getPublicKeyHex,
+  generateNostrKeypair,
+  signBip340Hex,
+  verifyBip340Hex,
+  createSignedNostrEvent,
+  type NostrEvent,
+} from './crypto/nostrSchnorr.js';
+
+export {
   isValidRoomToken,
   isValidPeerId,
   isValidDataChannelPayload,

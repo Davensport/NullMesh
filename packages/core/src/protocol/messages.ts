@@ -13,6 +13,8 @@ export type BlindSignalingPayload =
       displayName: string;
       x25519PublicKey: string;
       epoch: number;
+      requestReply?: boolean;
+      totpCode?: string;
     }
   | {
       kind: 'sdp';

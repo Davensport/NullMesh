@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PlatformCaptureInfo } from '@nullmesh/core';
 import type { LocalPreferences, SavedSoundboardClip } from '../electron/localPreferences.js';
+import type { SavedPermanentRoom } from '../electron/roomVault.js';
 import { NullMeshClient, type MeshUiState } from './webrtc/peerMesh.js';
 import type { AudioPipelineConfig } from './webrtc/audioPipeline.js';
 import { RoomGate } from './components/RoomGate.js';
@@ -41,9 +42,12 @@ export const App: React.FC = () => {
   const [rememberSettings, setRememberSettings] = useState(false);
   const [savedPrefs, setSavedPrefs] = useState<LocalPreferences>({});
   const [customSoundClips, setCustomSoundClips] = useState<SavedSoundboardClip[]>([]);
+  const [vaultAvailable, setVaultAvailable] = useState(false);
+  const [savedRooms, setSavedRooms] = useState<SavedPermanentRoom[]>([]);
   const rememberRef = useRef(false);
   const savedPrefsRef = useRef<LocalPreferences>({});
   const customClipsRef = useRef<SavedSoundboardClip[]>([]);
+  const savedRoomsRef = useRef<SavedPermanentRoom[]>([]);
 
   const persistPrefsIfEnabled = useCallback(
     (patch: LocalPreferences, forceEnabled?: boolean) => {
@@ -195,6 +199,12 @@ export const App: React.FC = () => {
         customClipsRef.current = clips;
         setCustomSoundClips(clips);
       });
+    });
+
+    void window.nullmeshAPI?.loadRoomVault().then((vault) => {
+      setVaultAvailable(vault.available);
+      savedRoomsRef.current = vault.rooms;
+      setSavedRooms(vault.rooms);
     });
   }, [client]);
 
@@ -411,6 +421,44 @@ export const App: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
+  const handleSavePermanentRoom = useCallback(
+    async (room: SavedPermanentRoom): Promise<{ ok: boolean; error?: string }> => {
+      if (!window.nullmeshAPI?.isElectron) {
+        return { ok: false, error: 'Encrypted vault is only available in the desktop app.' };
+      }
+      const existing = savedRoomsRef.current.filter(
+        (r) =>
+          r.id !== room.id &&
+          !(r.name.toLowerCase() === room.name.toLowerCase() && r.passphrase === room.passphrase)
+      );
+      const next = [room, ...existing].slice(0, 16);
+      const res = await window.nullmeshAPI.saveRoomVault(next);
+      if (res.ok) {
+        savedRoomsRef.current = res.rooms;
+        setSavedRooms(res.rooms);
+      }
+      return { ok: res.ok, error: res.error };
+    },
+    []
+  );
+
+  const handleDeletePermanentRoom = useCallback(async (roomId: string) => {
+    if (!window.nullmeshAPI?.isElectron) return;
+    const next = savedRoomsRef.current.filter((r) => r.id !== roomId);
+    const res = await window.nullmeshAPI.saveRoomVault(next);
+    if (res.ok) {
+      savedRoomsRef.current = res.rooms;
+      setSavedRooms(res.rooms);
+    }
+  }, []);
+
+  const handleClearRoomVault = useCallback(async () => {
+    if (!window.nullmeshAPI?.isElectron) return;
+    await window.nullmeshAPI.clearRoomVault();
+    savedRoomsRef.current = [];
+    setSavedRooms([]);
+  }, []);
+
   if (!state.connected) {
     return (
       <RoomGate
@@ -421,6 +469,11 @@ export const App: React.FC = () => {
         initialOutputDeviceId={initialOutputDeviceId}
         rememberSettings={rememberSettings}
         savedPrefs={savedPrefs}
+        vaultAvailable={vaultAvailable}
+        savedRooms={savedRooms}
+        onSavePermanentRoom={handleSavePermanentRoom}
+        onDeletePermanentRoom={handleDeletePermanentRoom}
+        onClearRoomVault={handleClearRoomVault}
         onToggleRememberSettings={handleToggleRememberSettings}
         onUpdateSavedPrefs={(patch) => persistPrefsIfEnabled(patch)}
         onExportDebugLog={handleExportDebugLog}
@@ -471,8 +524,21 @@ export const App: React.FC = () => {
         onInstallMusicBotDeps={() => void handleInstallMusicBotDeps()}
         musicBotDepsNotice={musicBotDepsNotice}
         onLeave={() => void client.leaveRoom()}
-        onPanicWipe={() => void client.panicWipe(false)}
+        onPanicWipe={() => {
+          savedRoomsRef.current = [];
+          setSavedRooms([]);
+          void client.panicWipe(false);
+        }}
         onReconnect={() => void client.reconnectNow()}
+        onCopyPermanentPassphrase={async () => {
+          const phrase = client.getPermanentPassphraseForCopy();
+          if (!phrase) return false;
+          if (window.nullmeshAPI?.isElectron) {
+            return window.nullmeshAPI.writeClipboardText(phrase);
+          }
+          await navigator.clipboard.writeText(phrase);
+          return true;
+        }}
         onRenameDisplayName={async (name) => {
           await client.updateDisplayName(name);
           persistPrefsIfEnabled({ displayName: name.trim().slice(0, 32) });

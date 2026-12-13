@@ -1,5 +1,6 @@
 import {
   AUDIO_PROFILES,
+  DEFAULT_NOSTR_RELAYS,
   DiagnosticLogStore,
   EphemeralChatStore,
   EphemeralIdentity,
@@ -12,12 +13,14 @@ import {
   ScreenShareSlotGuard,
   VIDEO_PRESETS,
   ZeroizeBuffer,
+  computeTotpCode,
   createInitialMusicBotState,
   decryptEnvelope,
   decryptVideoFrame,
   deriveRendezvousToken,
   deriveRoomMediaKeyMaterial,
   deriveRoomSignalingKey,
+  deriveSecretFromPassphrase,
   encryptEnvelope,
   encryptVideoFrame,
   formatDurationSec,
@@ -30,6 +33,7 @@ import {
   parseMusicCommand,
   parseRoomInviteDetails,
   prioritizeVideoCodecInSdp,
+  verifyTotpCode,
   type AudioProfileId,
   type BlindSignalingPayload,
   type ClientToServerSignal,
@@ -54,6 +58,7 @@ import { MediaCaptureManager } from './mediaCapture.js';
 import { MusicBotAudioTrack } from './musicBotAudio.js';
 import { SoundCuePlayer, type SoundCueType } from './soundCues.js';
 import { SoundboardPlayer } from './soundboard.js';
+import { NostrSignalingTransport } from './nostrSignaling.js';
 import SFrameWorker from './sframeWorker.ts?worker&inline';
 import type { SFrameWorkerCommand } from './sframeWorker.js';
 
@@ -80,6 +85,12 @@ export interface MeshUiState {
   signalingState: 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
   reconnectAttempt: number;
   error: string | null;
+  roomMode: 'ephemeral' | 'permanent';
+  permanentRoomName: string | null;
+  permanentHasTotp: boolean;
+  permanentTotpSecret: string | null;
+  nostrRelaysConnected: number;
+  nostrRelaysTotal: number;
   localPeerId: string;
   displayName: string;
   inviteUri: string;
@@ -126,6 +137,11 @@ export interface MeshUiState {
 export interface JoinRoomConfig {
   displayName: string;
   signalingUrl: string;
+  roomMode?: 'ephemeral' | 'permanent';
+  permanentRoomName?: string;
+  permanentPassphrase?: string;
+  permanentTotpSecret?: string;
+  permanentRelays?: string[];
   inviteInput?: string; // Omit to create a brand-new room
   publicOnline?: boolean; // Automatically open hidden WSS tunnel for 1-click friend invites
   iceServers: RTCIceServer[];
@@ -225,6 +241,15 @@ export class NullMeshClient {
   private signalingKey: CryptoKey | null = null;
   private identity: EphemeralIdentity | null = null;
   private ws: WebSocket | null = null;
+  private roomMode: 'ephemeral' | 'permanent' = 'ephemeral';
+  private permanentRoomName: string | null = null;
+  private permanentPassphrase: string | null = null;
+  private permanentTotpSecret: string | null = null;
+  private nostrTransport: NostrSignalingTransport | null = null;
+  private nostrRelaysConnected = 0;
+  private nostrRelaysTotal = 0;
+  private nostrHelloRetryTimer: number | null = null;
+  private readonly peerFailureEvictTimers = new Map<string, number>();
   private sframeWorker: Worker | null = null;
   private localSframeEngine: SFrameCryptoEngine | null = null;
   private useEncodedStreamsFallback = false;
@@ -401,6 +426,12 @@ export class NullMeshClient {
       signalingState: this.signalingState,
       reconnectAttempt: this.reconnectAttempt,
       error: this.error,
+      roomMode: this.roomMode,
+      permanentRoomName: this.permanentRoomName,
+      permanentHasTotp: Boolean(this.permanentTotpSecret),
+      permanentTotpSecret: this.permanentTotpSecret,
+      nostrRelaysConnected: this.nostrRelaysConnected,
+      nostrRelaysTotal: this.nostrRelaysTotal,
       localPeerId: this.localPeerId,
       displayName: this.displayName,
       inviteUri: this.inviteUri,
@@ -567,6 +598,10 @@ export class NullMeshClient {
     this.emit();
   }
 
+  getPermanentPassphraseForCopy(): string | null {
+    return this.permanentPassphrase;
+  }
+
   async createOrJoinRoom(config: JoinRoomConfig): Promise<void> {
     await this.leaveRoom();
 
@@ -597,10 +632,24 @@ export class NullMeshClient {
     this.emit();
 
     try {
-      const isCreatingRoom = !config.inviteInput || config.inviteInput.trim().length === 0;
+      const isPermanent = config.roomMode === 'permanent';
+      const isCreatingRoom =
+        !isPermanent && (!config.inviteInput || config.inviteInput.trim().length === 0);
       let tunnelWarning: string | null = null;
 
-      if (!isCreatingRoom) {
+      if (isPermanent) {
+        const passphrase = config.permanentPassphrase?.trim() ?? '';
+        const totpSecret = config.permanentTotpSecret?.trim() || undefined;
+        this.roomMode = 'permanent';
+        this.permanentRoomName = config.permanentRoomName?.trim() || 'Permanent Room';
+        this.permanentPassphrase = passphrase;
+        this.permanentTotpSecret = totpSecret ?? null;
+        this.roomSecret = await deriveSecretFromPassphrase(passphrase, totpSecret);
+        this.rendezvousToken = await deriveRendezvousToken(this.roomSecret);
+        this.inviteUri = '';
+        this.publicSignalingUrl = null;
+      } else if (!isCreatingRoom) {
+        this.roomMode = 'ephemeral';
         const parsed = parseRoomInviteDetails(config.inviteInput!);
         this.roomSecret = parsed.secret;
         this.rendezvousToken = await deriveRendezvousToken(this.roomSecret);
@@ -610,6 +659,7 @@ export class NullMeshClient {
         this.publicSignalingUrl = parsed.signalingUrl;
         this.inviteUri = formatRoomInviteUri(this.roomSecret, this.signalingUrl);
       } else {
+        this.roomMode = 'ephemeral';
         const created = await generateRoomInvite(this.signalingUrl);
         this.roomSecret = created.secret;
         this.rendezvousToken = created.rendezvousToken;
@@ -624,15 +674,20 @@ export class NullMeshClient {
       this.initSFrameWorker();
       await this.syncSFrameEpoch(this.room.currentEpoch, false);
 
-      this.diagLog.log('lifecycle', isCreatingRoom ? 'Creating room' : 'Joining room', {
-        localPeerId: this.localPeerId,
-        displayName: this.displayName,
-        preferredCodec: this.preferredCodec,
-        audioProfileId: this.audioProfileId,
-        inputDeviceId: config.inputDeviceId || 'default',
-        outputDeviceId: config.outputDeviceId || 'default',
-        sframeMode: this.sframeStats.mode,
-      });
+      this.diagLog.log(
+        'lifecycle',
+        isPermanent ? 'Joining permanent room' : isCreatingRoom ? 'Creating room' : 'Joining room',
+        {
+          roomMode: this.roomMode,
+          localPeerId: this.localPeerId,
+          displayName: this.displayName,
+          preferredCodec: this.preferredCodec,
+          audioProfileId: this.audioProfileId,
+          inputDeviceId: config.inputDeviceId || 'default',
+          outputDeviceId: config.outputDeviceId || 'default',
+          sframeMode: this.sframeStats.mode,
+        }
+      );
 
       // Start local microphone pipeline gracefully (allow listen-only if no mic is attached)
       let micNotice: string | null = null;
@@ -661,40 +716,123 @@ export class NullMeshClient {
         this.diagLog.log('error', 'Local microphone init failed', { error: micNotice });
       }
 
-      // Auto-start embedded local zero-log signaling + optional hidden public tunnel when creating in Electron
-      const isLocal8443 =
-        this.signalingUrl === 'ws://127.0.0.1:8443' ||
-        this.signalingUrl === 'ws://localhost:8443';
+      // Connect signaling: permanent mode uses ephemeral Nostr relays, ephemeral mode uses WS/tunnel
       let autoCopiedInvite = false;
-      if (window.nullmeshAPI?.isElectron && isCreatingRoom && isLocal8443) {
-        const sig = await window.nullmeshAPI.startEmbeddedSignaling('0.0.0.0', 8443);
-        this.signalingUrl = `ws://127.0.0.1:${sig.port}`;
+      if (isPermanent) {
+        const relays =
+          config.permanentRelays && config.permanentRelays.length > 0
+            ? config.permanentRelays
+            : [...DEFAULT_NOSTR_RELAYS];
+        this.nostrRelaysTotal = relays.length;
+        this.nostrRelaysConnected = 0;
 
-        if (config.publicOnline !== false) {
-          const tunnel = await window.nullmeshAPI.startPublicTunnel(sig.port);
-          if (tunnel.active && tunnel.wssUrl) {
-            this.publicSignalingUrl = tunnel.wssUrl;
-            this.inviteUri = formatRoomInviteUri(this.roomSecret, tunnel.wssUrl);
-            autoCopiedInvite = await window.nullmeshAPI.writeClipboardText(this.inviteUri);
-          } else {
-            tunnelWarning = tunnel.error ?? 'Public tunnel unavailable; LAN/local invite active.';
+        this.nostrTransport = new NostrSignalingTransport({
+          relayUrls: relays,
+          roomSecret: this.roomSecret,
+          rendezvousToken: this.rendezvousToken,
+          signalingKey: this.signalingKey,
+          localPeerId: this.localPeerId,
+          callbacks: {
+            onSignal: (fromPeerId, payload) => {
+              this.signalQueue = this.signalQueue
+                .then(async () => {
+                  await this.handleDecryptedBlindSignal(fromPeerId, payload);
+                })
+                .catch((err) => {
+                  this.diagLog.log('error', 'Permanent relay signal handle error', {
+                    fromPeerId,
+                    message: err instanceof Error ? err.message : String(err),
+                  });
+                });
+            },
+            onRelayStatusChange: (connectedCount, totalCount) => {
+              this.nostrRelaysConnected = connectedCount;
+              this.nostrRelaysTotal = totalCount;
+              if (this.connected && !this.intentionalLeave) {
+                this.signalingState = connectedCount > 0 ? 'connected' : 'reconnecting';
+                if (connectedCount > 0) {
+                  this.error = null;
+                  this.reconnectAttempt = 0;
+                }
+                this.emit();
+              }
+            },
+            onLog: (message, details) => {
+              this.diagLog.log('signaling', message, details);
+            },
+          },
+        });
+
+        await this.nostrTransport.connect();
+        const relayStatus = this.nostrTransport.getStatus();
+        this.nostrRelaysConnected = relayStatus.connected;
+        this.nostrRelaysTotal = relayStatus.total;
+        this.signalingState = relayStatus.connected > 0 ? 'connected' : 'reconnecting';
+
+        const sendInitialHello = async () => {
+          if (!this.nostrTransport || !this.identity || !this.room) return;
+          const totpCode = this.permanentTotpSecret
+            ? await computeTotpCode(this.permanentTotpSecret)
+            : undefined;
+          await this.sendBlindSignal('*', {
+            kind: 'hello',
+            displayName: this.displayName,
+            x25519PublicKey: this.identity.publicKeyBase64Url,
+            epoch: this.room.currentEpoch,
+            requestReply: true,
+            ...(totpCode ? { totpCode } : {}),
+          });
+        };
+
+        await sendInitialHello();
+        this.nostrHelloRetryTimer = window.setTimeout(() => {
+          this.nostrHelloRetryTimer = null;
+          if (this.connected && this.roomMode === 'permanent') {
+            void sendInitialHello();
+          }
+        }, 1200);
+
+        this.chatStore.push({
+          id: randomId('sys'),
+          senderId: 'system',
+          senderName: 'NullMesh',
+          text: `Permanent zero-trace room active via ${relayStatus.connected}/${relayStatus.total} ephemeral relays — no links or tunnels needed.`,
+          system: true,
+        });
+      } else {
+        const isLocal8443 =
+          this.signalingUrl === 'ws://127.0.0.1:8443' ||
+          this.signalingUrl === 'ws://localhost:8443';
+        if (window.nullmeshAPI?.isElectron && isCreatingRoom && isLocal8443) {
+          const sig = await window.nullmeshAPI.startEmbeddedSignaling('0.0.0.0', 8443);
+          this.signalingUrl = `ws://127.0.0.1:${sig.port}`;
+
+          if (config.publicOnline !== false) {
+            const tunnel = await window.nullmeshAPI.startPublicTunnel(sig.port);
+            if (tunnel.active && tunnel.wssUrl) {
+              this.publicSignalingUrl = tunnel.wssUrl;
+              this.inviteUri = formatRoomInviteUri(this.roomSecret, tunnel.wssUrl);
+              autoCopiedInvite = await window.nullmeshAPI.writeClipboardText(this.inviteUri);
+            } else {
+              tunnelWarning = tunnel.error ?? 'Public tunnel unavailable; LAN/local invite active.';
+            }
           }
         }
+
+        await this.connectSignaling();
+
+        this.chatStore.push({
+          id: randomId('sys'),
+          senderId: 'system',
+          senderName: 'NullMesh',
+          text: this.publicSignalingUrl
+            ? autoCopiedInvite
+              ? `Online room ready! Invite link copied to clipboard — paste it to your friends for 1-click join (cap ${MAX_ROOM_PEERS} peers).`
+              : `Online room ready! Click Copy Invite to share with up to ${MAX_ROOM_PEERS - 1} friends.`
+            : `Local/LAN E2EE room active (cap ${MAX_ROOM_PEERS} peers).`,
+          system: true,
+        });
       }
-
-      await this.connectSignaling();
-
-      this.chatStore.push({
-        id: randomId('sys'),
-        senderId: 'system',
-        senderName: 'NullMesh',
-        text: this.publicSignalingUrl
-          ? autoCopiedInvite
-            ? `Online room ready! Invite link copied to clipboard — paste it to your friends for 1-click join (cap ${MAX_ROOM_PEERS} peers).`
-            : `Online room ready! Click Copy Invite to share with up to ${MAX_ROOM_PEERS - 1} friends.`
-          : `Local/LAN E2EE room active (cap ${MAX_ROOM_PEERS} peers).`,
-        system: true,
-      });
       if (tunnelWarning) {
         this.chatStore.push({
           id: randomId('sys'),
@@ -985,6 +1123,39 @@ export class NullMeshClient {
 
   async reconnectNow(): Promise<void> {
     if (!this.connected || this.intentionalLeave) return;
+    if (this.roomMode === 'permanent' && this.nostrTransport) {
+      this.signalingState = 'reconnecting';
+      this.reconnectAttempt = Math.max(1, this.reconnectAttempt + 1);
+      this.error = 'Reconnecting to ephemeral relays...';
+      this.emit();
+      try {
+        await this.nostrTransport.reconnectAll();
+        const st = this.nostrTransport.getStatus();
+        this.nostrRelaysConnected = st.connected;
+        this.nostrRelaysTotal = st.total;
+        this.signalingState = st.connected > 0 ? 'connected' : 'reconnecting';
+        this.error = null;
+        if (this.identity && this.room) {
+          const totpCode = this.permanentTotpSecret
+            ? await computeTotpCode(this.permanentTotpSecret)
+            : undefined;
+          await this.sendBlindSignal('*', {
+            kind: 'hello',
+            displayName: this.displayName,
+            x25519PublicKey: this.identity.publicKeyBase64Url,
+            epoch: this.room.currentEpoch,
+            requestReply: true,
+            ...(totpCode ? { totpCode } : {}),
+          });
+        }
+        this.emit();
+      } catch (err) {
+        this.error = err instanceof Error ? err.message : String(err);
+        this.emit();
+      }
+      return;
+    }
+
     this.clearReconnectTimer();
     this.stopWsKeepalive();
     const oldWs = this.ws;
@@ -1150,6 +1321,10 @@ export class NullMeshClient {
   }
 
   private async sendBlindSignal(to: string, payload: BlindSignalingPayload): Promise<void> {
+    if (this.roomMode === 'permanent' && this.nostrTransport) {
+      await this.nostrTransport.send(to, payload);
+      return;
+    }
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.signalingKey) return;
     const envelope = await encryptEnvelope(
       this.signalingKey,
@@ -1185,10 +1360,34 @@ export class NullMeshClient {
       );
     }
 
+    await this.handleDecryptedBlindSignal(fromPeerId, payload);
+  }
+
+  private async handleDecryptedBlindSignal(
+    fromPeerId: string,
+    payload: BlindSignalingPayload
+  ): Promise<void> {
+    if (payload.kind === 'bye') {
+      await this.handlePeerDisconnected(fromPeerId);
+      return;
+    }
+
+    if (payload.kind === 'hello' && this.roomMode === 'permanent' && this.permanentTotpSecret) {
+      const valid = await verifyTotpCode(this.permanentTotpSecret, payload.totpCode ?? '');
+      if (!valid) {
+        this.diagLog.log('signaling', `Rejected hello from ${fromPeerId}: invalid or expired TOTP`);
+        return;
+      }
+    }
+
+    const wasExisting = this.peerCtx.has(fromPeerId);
     const ctx = await this.ensurePeerContext(fromPeerId);
     if (!ctx) return;
 
     if (payload.kind === 'hello') {
+      if (!wasExisting && this.roomMode === 'permanent') {
+        this.playSoundCue('peer-join');
+      }
       await this.attachRemoteX25519Key(ctx, payload.x25519PublicKey, payload.displayName);
       await this.reconcileRemoteEpoch(fromPeerId, payload.epoch, true);
       this.diagLog.log('signaling', `Received hello from ${fromPeerId}`, {
@@ -1196,6 +1395,21 @@ export class NullMeshClient {
         remoteEpoch: payload.epoch,
         localEpoch: this.room?.currentEpoch ?? 1,
       });
+
+      if (this.roomMode === 'permanent' && payload.requestReply && this.identity && this.room) {
+        const totpCode = this.permanentTotpSecret
+          ? await computeTotpCode(this.permanentTotpSecret)
+          : undefined;
+        await this.sendBlindSignal(fromPeerId, {
+          kind: 'hello',
+          displayName: this.displayName,
+          x25519PublicKey: this.identity.publicKeyBase64Url,
+          epoch: this.room.currentEpoch,
+          requestReply: false,
+          ...(totpCode ? { totpCode } : {}),
+        });
+      }
+
       this.emit();
       return;
     }
@@ -1322,10 +1536,6 @@ export class NullMeshClient {
         .catch(() => {});
       await ctx.sdpChain;
       return;
-    }
-
-    if (payload.kind === 'bye') {
-      await this.handlePeerDisconnected(fromPeerId);
     }
   }
 
@@ -1457,6 +1667,11 @@ export class NullMeshClient {
           clearTimeout(ctx.iceRestartTimer);
           ctx.iceRestartTimer = null;
         }
+        const evictTimer = this.peerFailureEvictTimers.get(remotePeerId);
+        if (evictTimer !== undefined) {
+          clearTimeout(evictTimer);
+          this.peerFailureEvictTimers.delete(remotePeerId);
+        }
       } else if (st === 'failed' || iceSt === 'failed') {
         if (ctx.iceRestartTimer !== null) {
           clearTimeout(ctx.iceRestartTimer);
@@ -1466,6 +1681,23 @@ export class NullMeshClient {
           ctx.lastIceRestartMs = performance.now();
           this.diagLog.log('webrtc', `Triggering ICE restart (failed) for ${remotePeerId}`);
           void this.runNegotiation(ctx, true, true);
+        }
+        if (
+          this.roomMode === 'permanent' &&
+          !this.peerFailureEvictTimers.has(remotePeerId)
+        ) {
+          const timer = window.setTimeout(() => {
+            this.peerFailureEvictTimers.delete(remotePeerId);
+            const cur = this.peerCtx.get(remotePeerId);
+            if (!cur) return;
+            const cState = cur.pc.connectionState;
+            const iState = cur.pc.iceConnectionState;
+            if (cState === 'failed' || iState === 'failed' || cState === 'closed') {
+              this.diagLog.log('webrtc', `Evicting unresponsive peer ${remotePeerId}`);
+              void this.handlePeerDisconnected(remotePeerId);
+            }
+          }, 15_000);
+          this.peerFailureEvictTimers.set(remotePeerId, timer);
         }
       } else if (st === 'disconnected' || iceSt === 'disconnected') {
         if (ctx.iceRestartTimer === null && ctx.readyToNegotiate) {
@@ -3203,6 +3435,11 @@ export class NullMeshClient {
   }
 
   private async handlePeerDisconnected(peerId: string): Promise<void> {
+    const evictTimer = this.peerFailureEvictTimers.get(peerId);
+    if (evictTimer !== undefined) {
+      clearTimeout(evictTimer);
+      this.peerFailureEvictTimers.delete(peerId);
+    }
     const ctx = this.peerCtx.get(peerId);
     if (ctx) {
       if (ctx.pendingOfferFallbackTimer !== null) {
@@ -3580,7 +3817,8 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.24',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.25',
+      roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,
       reconnectAttempt: this.reconnectAttempt,
@@ -3616,6 +3854,14 @@ export class NullMeshClient {
     this.intentionalLeave = true;
     this.clearReconnectTimer();
     this.stopWsKeepalive();
+    if (this.nostrHelloRetryTimer !== null) {
+      clearTimeout(this.nostrHelloRetryTimer);
+      this.nostrHelloRetryTimer = null;
+    }
+    for (const timer of this.peerFailureEvictTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.peerFailureEvictTimers.clear();
     if (this.onlineHandler && typeof window !== 'undefined') {
       window.removeEventListener('online', this.onlineHandler);
       this.onlineHandler = null;
@@ -3637,6 +3883,16 @@ export class NullMeshClient {
         localPeerId: this.localPeerId,
         sframe: { ...this.sframeStats },
       });
+    }
+
+    if (this.nostrTransport) {
+      try {
+        await this.nostrTransport.send('*', { kind: 'bye' });
+      } catch {
+        // ignore
+      }
+      this.nostrTransport.close();
+      this.nostrTransport = null;
     }
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -3726,6 +3982,12 @@ export class NullMeshClient {
     this.inviteUri = '';
     this.rendezvousToken = '';
     this.publicSignalingUrl = null;
+    this.roomMode = 'ephemeral';
+    this.permanentRoomName = null;
+    this.permanentPassphrase = null;
+    this.permanentTotpSecret = null;
+    this.nostrRelaysConnected = 0;
+    this.nostrRelaysTotal = 0;
     this.connected = false;
     this.signalingState = 'disconnected';
     this.reconnectAttempt = 0;

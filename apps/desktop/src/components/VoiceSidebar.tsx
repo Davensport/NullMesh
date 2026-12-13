@@ -26,8 +26,17 @@ import {
   ListMusic,
   X,
   Plus,
+  KeyRound,
+  Smartphone,
 } from 'lucide-react';
-import { VIDEO_PRESETS, formatDurationSec, type VideoPresetId } from '@nullmesh/core';
+import {
+  VIDEO_PRESETS,
+  buildOtpAuthUri,
+  computeTotpCode,
+  formatDurationSec,
+  getTotpSecondsRemaining,
+  type VideoPresetId,
+} from '@nullmesh/core';
 import type { SavedSoundboardClip } from '../../electron/localPreferences.js';
 import type { MeshUiState } from '../webrtc/peerMesh.js';
 import { BUILTIN_SOUNDBOARD_CLIPS, type SoundboardClip } from '../webrtc/soundboard.js';
@@ -60,6 +69,7 @@ interface VoiceSidebarProps {
   onLeave: () => void;
   onPanicWipe: () => void;
   onReconnect?: () => void;
+  onCopyPermanentPassphrase?: () => Promise<boolean> | boolean;
   onRenameDisplayName?: (name: string) => Promise<void>;
   updateInfo?: {
     updateAvailable: boolean;
@@ -96,6 +106,7 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
   onLeave,
   onPanicWipe,
   onReconnect,
+  onCopyPermanentPassphrase,
   onRenameDisplayName,
   updateInfo,
   customSoundClips = [],
@@ -107,6 +118,9 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
   onSoundboardMuteToggle,
 }) => {
   const [copied, setCopied] = useState(false);
+  const [copiedUri, setCopiedUri] = useState(false);
+  const [liveTotpCode, setLiveTotpCode] = useState('------');
+  const [totpRemainingSec, setTotpRemainingSec] = useState(30);
   const [streamMenuOpen, setStreamMenuOpen] = useState(false);
   const [soundboardOpen, setSoundboardOpen] = useState(false);
   const [soundError, setSoundError] = useState<string | null>(null);
@@ -137,6 +151,32 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
     const id = window.setInterval(() => setMusicNowMs(Date.now()), 1000);
     return () => clearInterval(id);
   }, [state.musicBot.active, state.musicBot.nowPlaying, state.musicBot.paused, state.musicBot.startedAtMs]);
+
+  useEffect(() => {
+    const secret = state.permanentTotpSecret;
+    if (state.roomMode !== 'permanent' || !state.permanentHasTotp || !secret) {
+      setLiveTotpCode('------');
+      return;
+    }
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const code = await computeTotpCode(secret);
+        if (!cancelled) {
+          setLiveTotpCode(code);
+          setTotpRemainingSec(getTotpSecondsRemaining());
+        }
+      } catch {
+        // ignore
+      }
+    };
+    void tick();
+    const id = window.setInterval(() => void tick(), 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [state.roomMode, state.permanentHasTotp, state.permanentTotpSecret]);
 
   useEffect(() => {
     if (!state.localScreenSharing) {
@@ -206,20 +246,129 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
           </span>
         </div>
 
-        <div className="invite-box">
-          <span className="invite-text" title={state.inviteUri}>
-            {state.publicSignalingUrl ? 'Public Link Ready' : state.inviteUri}
-          </span>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            style={{ padding: '4px 8px', fontSize: 11, whiteSpace: 'nowrap' }}
-            onClick={() => void copyInvite()}
-          >
-            {copied ? <Check size={12} color="#5fe094" /> : <Copy size={12} />}
-            {copied ? 'Copied!' : 'Copy Invite'}
-          </button>
-        </div>
+        {state.roomMode === 'permanent' ? (
+          <>
+            <div className="invite-box">
+              <span
+                className="invite-text"
+                style={{ display: 'flex', alignItems: 'center', gap: 5 }}
+                title={`Permanent room via ${state.nostrRelaysConnected}/${state.nostrRelaysTotal} ephemeral relays`}
+              >
+                <KeyRound size={12} color="#5fe094" />
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {state.permanentRoomName || 'Permanent Room'}
+                </span>
+                <span className="pill" style={{ fontSize: 10, padding: '1px 5px' }}>
+                  Relays {state.nostrRelaysConnected}/{state.nostrRelaysTotal}
+                </span>
+              </span>
+              {onCopyPermanentPassphrase && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ padding: '4px 8px', fontSize: 11, whiteSpace: 'nowrap' }}
+                  onClick={async () => {
+                    const ok = await onCopyPermanentPassphrase();
+                    if (ok) {
+                      setCopied(true);
+                      setTimeout(() => setCopied(false), 1800);
+                    }
+                  }}
+                >
+                  {copied ? <Check size={12} color="#5fe094" /> : <Copy size={12} />}
+                  {copied ? 'Copied!' : 'Copy Key'}
+                </button>
+              )}
+            </div>
+
+            {state.permanentHasTotp && state.permanentTotpSecret && (
+              <div
+                style={{
+                  marginTop: 7,
+                  padding: '6px 9px',
+                  borderRadius: 8,
+                  background: 'rgba(14, 165, 233, 0.1)',
+                  border: '1px solid rgba(56, 189, 248, 0.35)',
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <Smartphone size={12} color="#38bdf8" />
+                    <strong
+                      style={{
+                        fontFamily: 'monospace',
+                        letterSpacing: 1.5,
+                        fontSize: 13,
+                        color: '#38bdf8',
+                      }}
+                    >
+                      {liveTotpCode.length === 6
+                        ? `${liveTotpCode.slice(0, 3)} ${liveTotpCode.slice(3)}`
+                        : liveTotpCode}
+                    </strong>
+                    <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                      {totpRemainingSec}s
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ padding: '2px 7px', fontSize: 10.5 }}
+                    onClick={async () => {
+                      if (!state.permanentTotpSecret) return;
+                      try {
+                        const uri = buildOtpAuthUri(
+                          state.permanentRoomName || 'Permanent Room',
+                          state.permanentTotpSecret
+                        );
+                        if (window.nullmeshAPI?.isElectron) {
+                          await window.nullmeshAPI.writeClipboardText(uri);
+                        } else {
+                          await navigator.clipboard.writeText(uri);
+                        }
+                        setCopiedUri(true);
+                        setTimeout(() => setCopiedUri(false), 1600);
+                      } catch {
+                        // ignore
+                      }
+                    }}
+                  >
+                    {copiedUri ? <Check size={10} color="#5fe094" /> : <Copy size={10} />}
+                    {copiedUri ? 'Copied' : 'Auth URI'}
+                  </button>
+                </div>
+                <div className="music-progress-track" style={{ marginTop: 5, height: 3 }}>
+                  <div
+                    className="music-progress-fill"
+                    style={{ width: `${Math.max(3, (totpRemainingSec / 30) * 100)}%` }}
+                  />
+                </div>
+              </div>
+            )}
+          </>
+        ) : (
+          <div className="invite-box">
+            <span className="invite-text" title={state.inviteUri}>
+              {state.publicSignalingUrl ? 'Public Link Ready' : state.inviteUri}
+            </span>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ padding: '4px 8px', fontSize: 11, whiteSpace: 'nowrap' }}
+              onClick={() => void copyInvite()}
+            >
+              {copied ? <Check size={12} color="#5fe094" /> : <Copy size={12} />}
+              {copied ? 'Copied!' : 'Copy Invite'}
+            </button>
+          </div>
+        )}
 
         {updateInfo?.updateAvailable && updateInfo.latestVersion && (
           <div

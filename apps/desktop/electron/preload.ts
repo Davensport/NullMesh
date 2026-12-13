@@ -13,6 +13,7 @@ import type {
   LocalPreferencesLoadResult,
   SavedSoundboardClip,
 } from './localPreferences.js';
+import type { RoomVaultLoadResult, SavedPermanentRoom } from './roomVault.js';
 
 export interface EmbeddedSignalingStatus {
   running: boolean;
@@ -50,6 +51,11 @@ export interface NullMeshDesktopAPI {
   loadSoundboardClips(): Promise<SavedSoundboardClip[]>;
   saveSoundboardClips(clips: SavedSoundboardClip[]): Promise<SavedSoundboardClip[]>;
   clearSoundboardClips(): Promise<{ scrubbed: boolean }>;
+  loadRoomVault(): Promise<RoomVaultLoadResult>;
+  saveRoomVault(
+    rooms: SavedPermanentRoom[]
+  ): Promise<{ ok: boolean; rooms: SavedPermanentRoom[]; error?: string }>;
+  clearRoomVault(): Promise<{ scrubbed: boolean }>;
   setPopoutPin(frameName: string, alwaysOnTop: boolean): Promise<boolean>;
   readClipboardText(): Promise<string>;
   writeClipboardText(text: string): Promise<boolean>;
@@ -133,6 +139,9 @@ const api: NullMeshDesktopAPI = {
   loadSoundboardClips: () => ipcRenderer.invoke('nullmesh:load-soundboard'),
   saveSoundboardClips: (clips) => ipcRenderer.invoke('nullmesh:save-soundboard', clips),
   clearSoundboardClips: () => ipcRenderer.invoke('nullmesh:clear-soundboard'),
+  loadRoomVault: () => ipcRenderer.invoke('nullmesh:load-room-vault'),
+  saveRoomVault: (rooms) => ipcRenderer.invoke('nullmesh:save-room-vault', rooms),
+  clearRoomVault: () => ipcRenderer.invoke('nullmesh:clear-room-vault'),
   setPopoutPin: (frameName, alwaysOnTop) =>
     ipcRenderer.invoke('nullmesh:set-popout-pin', frameName, alwaysOnTop),
   readClipboardText: () => ipcRenderer.invoke('nullmesh:read-clipboard'),

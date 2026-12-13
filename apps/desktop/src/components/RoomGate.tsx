@@ -14,15 +14,33 @@ import {
   Mic,
   Square,
   Download,
+  KeyRound,
+  Eye,
+  EyeOff,
+  RefreshCw,
+  Trash2,
+  Copy,
+  Check,
+  Smartphone,
 } from 'lucide-react';
-import type {
-  AudioProfileId,
-  PlatformCaptureInfo,
-  VideoCodecPreference,
-  VideoPresetId,
+import {
+  DEFAULT_NOSTR_RELAYS,
+  MIN_PASSPHRASE_LENGTH,
+  buildOtpAuthUri,
+  computeTotpCode,
+  formatTotpSecretGrouped,
+  generateStrongPassphrase,
+  generateTotpSecretBase32,
+  getTotpSecondsRemaining,
+  verifyTotpCode,
+  type AudioProfileId,
+  type PlatformCaptureInfo,
+  type VideoCodecPreference,
+  type VideoPresetId,
 } from '@nullmesh/core';
 import type { JoinRoomConfig } from '../webrtc/peerMesh.js';
 import type { LocalPreferences } from '../../electron/localPreferences.js';
+import type { SavedPermanentRoom } from '../../electron/roomVault.js';
 
 interface RoomGateProps {
   platformInfo: PlatformCaptureInfo | null;
@@ -32,6 +50,11 @@ interface RoomGateProps {
   initialOutputDeviceId?: string;
   rememberSettings?: boolean;
   savedPrefs?: LocalPreferences;
+  vaultAvailable?: boolean;
+  savedRooms?: SavedPermanentRoom[];
+  onSavePermanentRoom?: (room: SavedPermanentRoom) => Promise<{ ok: boolean; error?: string }>;
+  onDeletePermanentRoom?: (roomId: string) => Promise<void> | void;
+  onClearRoomVault?: () => Promise<void> | void;
   onToggleRememberSettings?: (enabled: boolean, currentPrefs: LocalPreferences) => Promise<void> | void;
   onUpdateSavedPrefs?: (patch: LocalPreferences) => void;
   onExportDebugLog?: () => void;
@@ -51,17 +74,40 @@ export const RoomGate: React.FC<RoomGateProps> = ({
   initialOutputDeviceId = '',
   rememberSettings = false,
   savedPrefs,
+  vaultAvailable = false,
+  savedRooms = [],
+  onSavePermanentRoom,
+  onDeletePermanentRoom,
+  onClearRoomVault,
   onToggleRememberSettings,
   onUpdateSavedPrefs,
   onExportDebugLog,
   onJoinOrCreate,
   updateInfo,
 }) => {
+  const [entryTab, setEntryTab] = useState<'permanent' | 'ephemeral'>('permanent');
   const [displayName, setDisplayName] = useState('');
   const [inviteInput, setInviteInput] = useState('');
   const [clipboardInvite, setClipboardInvite] = useState<string | null>(null);
   const [publicOnline, setPublicOnline] = useState(true);
   const [showAdvanced, setShowAdvanced] = useState(false);
+
+  const [permRoomName, setPermRoomName] = useState('');
+  const [permPassphrase, setPermPassphrase] = useState('');
+  const [showPassphrase, setShowPassphrase] = useState(false);
+  const [permTotpEnabled, setPermTotpEnabled] = useState(false);
+  const [permTotpSecret, setPermTotpSecret] = useState('');
+  const [requireTotpOnJoin, setRequireTotpOnJoin] = useState(false);
+  const [saveToVault, setSaveToVault] = useState(false);
+  const [liveTotpCode, setLiveTotpCode] = useState('------');
+  const [totpRemainingSec, setTotpRemainingSec] = useState(30);
+  const [copiedAuthUri, setCopiedAuthUri] = useState(false);
+  const [copiedPassphrase, setCopiedPassphrase] = useState(false);
+  const [permError, setPermError] = useState<string | null>(null);
+  const [promptRoomId, setPromptRoomId] = useState<string | null>(null);
+  const [promptTotpInput, setPromptTotpInput] = useState('');
+  const [promptTotpError, setPromptTotpError] = useState<string | null>(null);
+  const [relayUrlsText, setRelayUrlsText] = useState(DEFAULT_NOSTR_RELAYS.join(', '));
   const [inputDeviceId, setInputDeviceId] = useState(initialInputDeviceId);
   const [outputDeviceId, setOutputDeviceId] = useState(initialOutputDeviceId);
   const [audioDevices, setAudioDevices] = useState<{
@@ -332,11 +378,137 @@ export const RoomGate: React.FC<RoomGateProps> = ({
     return servers;
   };
 
+  const parseRelayUrls = (): string[] =>
+    relayUrlsText
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.startsWith('wss://') || s.startsWith('ws://'));
+
+  useEffect(() => {
+    if (!permTotpEnabled || !permTotpSecret.trim()) {
+      setLiveTotpCode('------');
+      return;
+    }
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const code = await computeTotpCode(permTotpSecret);
+        if (!cancelled) {
+          setLiveTotpCode(code);
+          setTotpRemainingSec(getTotpSecondsRemaining());
+        }
+      } catch {
+        if (!cancelled) {
+          setLiveTotpCode('INVALID');
+        }
+      }
+    };
+    void tick();
+    const id = window.setInterval(() => void tick(), 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [permTotpEnabled, permTotpSecret]);
+
+  const submitPermanent = async (opts: {
+    name: string;
+    passphrase: string;
+    totpSecret?: string;
+    relays?: string[];
+    saveToVault?: boolean;
+    requireTotp?: boolean;
+  }) => {
+    setPermError(null);
+    const cleanPass = opts.passphrase.trim();
+    if (cleanPass.length < MIN_PASSPHRASE_LENGTH) {
+      setPermError(`Passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters.`);
+      return;
+    }
+    const cleanTotp = opts.totpSecret?.trim() || undefined;
+    if (cleanTotp) {
+      try {
+        await computeTotpCode(cleanTotp);
+      } catch (err) {
+        setPermError(err instanceof Error ? err.message : 'Invalid Base32 authenticator secret');
+        return;
+      }
+    }
+
+    stopMicTest();
+    const relays = opts.relays && opts.relays.length > 0 ? opts.relays : parseRelayUrls();
+
+    if (opts.saveToVault && onSavePermanentRoom) {
+      const saveRes = await onSavePermanentRoom({
+        id: `room-${Date.now().toString(36)}`,
+        name: opts.name.trim() || 'Squad Room',
+        passphrase: cleanPass,
+        ...(cleanTotp ? { totpSecret: cleanTotp } : {}),
+        requireTotpOnJoin: Boolean(cleanTotp && opts.requireTotp),
+        relays,
+        createdAtMs: Date.now(),
+      });
+      if (!saveRes.ok && saveRes.error) {
+        setPermError(saveRes.error);
+        return;
+      }
+    }
+
+    await onJoinOrCreate({
+      displayName,
+      signalingUrl,
+      roomMode: 'permanent',
+      permanentRoomName: opts.name.trim() || 'Permanent Room',
+      permanentPassphrase: cleanPass,
+      permanentTotpSecret: cleanTotp,
+      permanentRelays: relays,
+      iceServers: buildIceServers(),
+      maxScreenSlots,
+      preferredCodec,
+      screenPresetId,
+      audioProfileId,
+      uplinkCapKbps,
+      inputDeviceId: inputDeviceId || undefined,
+      outputDeviceId: outputDeviceId || undefined,
+      noiseSuppression: savedPrefs?.noiseSuppression,
+      echoCancellation: savedPrefs?.echoCancellation,
+      autoGainControl: savedPrefs?.autoGainControl,
+      voiceCompressorEnabled: savedPrefs?.voiceCompressorEnabled,
+      transmissionMode: savedPrefs?.transmissionMode,
+      vadThresholdDb: savedPrefs?.vadThresholdDb,
+    });
+  };
+
+  const handleEnterSavedRoom = async (room: SavedPermanentRoom) => {
+    setPromptTotpError(null);
+    if (room.requireTotpOnJoin && room.totpSecret) {
+      if (promptRoomId !== room.id) {
+        setPromptRoomId(room.id);
+        setPromptTotpInput('');
+        return;
+      }
+      const valid = await verifyTotpCode(room.totpSecret, promptTotpInput);
+      if (!valid) {
+        setPromptTotpError('Invalid or expired 6-digit authenticator code.');
+        return;
+      }
+    }
+    setPromptRoomId(null);
+    setPromptTotpInput('');
+    await submitPermanent({
+      name: room.name,
+      passphrase: room.passphrase,
+      totpSecret: room.totpSecret,
+      relays: room.relays,
+    });
+  };
+
   const submit = async (createNew: boolean, explicitInvite?: string) => {
     stopMicTest();
     await onJoinOrCreate({
       displayName,
       signalingUrl,
+      roomMode: 'ephemeral',
       inviteInput: createNew ? undefined : (explicitInvite ?? inviteInput),
       publicOnline,
       iceServers: buildIceServers(),
@@ -396,13 +568,13 @@ export const RoomGate: React.FC<RoomGateProps> = ({
           </div>
 
           <p className="gate-subtitle">
-            RAM-only rooms with zero logs, zero disk writes, and unrestricted AV1 screen sharing.
-            Create a room to get one shareable invite link, or paste a friend&apos;s link below.
+            RAM-only rooms with zero logs, zero disk writes, and unrestricted screen sharing. Join a
+            permanent passphrase room anytime with zero links, or spin up a 1-time invite tunnel.
           </p>
 
-          {error && (
+          {(error || permError) && (
             <div className="error-banner" style={{ marginBottom: 14 }}>
-              {error}
+              {permError || error}
             </div>
           )}
 
@@ -564,123 +736,582 @@ export const RoomGate: React.FC<RoomGateProps> = ({
             </label>
           )}
 
-          {/* 1-Click Create Room Box */}
+          {/* Room Entry Mode Switcher */}
           <div
             style={{
-              background: 'var(--bg-panel)',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: 12,
-              padding: 14,
+              display: 'grid',
+              gridTemplateColumns: '1fr 1fr',
+              gap: 8,
               marginBottom: 12,
+              padding: 4,
+              borderRadius: 10,
+              background: 'rgba(15, 23, 42, 0.7)',
+              border: '1px solid var(--border)',
             }}
           >
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                marginBottom: 10,
-                gap: 8,
-              }}
-            >
-              <strong style={{ fontSize: 13.5 }}>Host a New Room</strong>
-              {window.nullmeshAPI?.isElectron && (
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <button
-                    type="button"
-                    className={`btn ${publicOnline ? 'btn-primary' : 'btn-secondary'}`}
-                    style={{ padding: '4px 9px', fontSize: 11 }}
-                    onClick={() => setPublicOnline(true)}
-                  >
-                    <Globe size={12} />
-                    Online Link
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn ${!publicOnline ? 'btn-primary' : 'btn-secondary'}`}
-                    style={{ padding: '4px 9px', fontSize: 11 }}
-                    onClick={() => setPublicOnline(false)}
-                  >
-                    <Wifi size={12} />
-                    LAN / Local
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 10 }}>
-              {window.nullmeshAPI?.isElectron && publicOnline
-                ? 'Automatically opens a private invite link so friends anywhere can join in 1 click—no port forwarding needed.'
-                : 'Runs strictly on your local network / custom signaling URL.'}
-            </div>
-
             <button
               type="button"
-              className="btn btn-primary"
-              style={{ width: '100%' }}
-              disabled={joining}
-              onClick={() => void submit(true)}
+              className={`btn ${entryTab === 'permanent' ? 'btn-primary' : 'btn-secondary'}`}
+              style={{ fontSize: 12.5, padding: '8px 10px' }}
+              onClick={() => setEntryTab('permanent')}
             >
-              <PlusCircle size={16} />
-              {joining
-                ? publicOnline && window.nullmeshAPI?.isElectron
-                  ? 'Opening Room & Invite Link...'
-                  : 'Starting Room...'
-                : 'Create Room'}
+              <KeyRound size={14} />
+              Permanent Room (No Link)
+            </button>
+            <button
+              type="button"
+              className={`btn ${entryTab === 'ephemeral' ? 'btn-primary' : 'btn-secondary'}`}
+              style={{ fontSize: 12.5, padding: '8px 10px' }}
+              onClick={() => setEntryTab('ephemeral')}
+            >
+              <Globe size={14} />
+              Quick Invite Link
             </button>
           </div>
 
-          {/* 1-Click Join Room Box */}
-          <div
-            style={{
-              background: 'var(--bg-panel)',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: 12,
-              padding: 14,
-              marginBottom: 12,
-            }}
-          >
+          {clipboardInvite && entryTab === 'permanent' && (
             <div
               style={{
+                marginBottom: 12,
+                padding: '8px 11px',
+                borderRadius: 10,
+                background: 'rgba(56, 189, 248, 0.1)',
+                border: '1px solid rgba(56, 189, 248, 0.35)',
                 display: 'flex',
-                justifyContent: 'space-between',
                 alignItems: 'center',
-                marginBottom: 8,
+                justifyContent: 'space-between',
+                gap: 10,
+                fontSize: 12,
               }}
             >
-              <strong style={{ fontSize: 13.5 }}>Join a Friend&apos;s Room</strong>
+              <span>Copied `nullmesh://join` invite link detected</span>
               <button
                 type="button"
-                className={`btn ${clipboardInvite ? 'btn-primary' : 'btn-secondary'}`}
-                style={{ padding: '4px 10px', fontSize: 11.5 }}
+                className="btn btn-primary"
+                style={{ padding: '5px 10px', fontSize: 11.5, whiteSpace: 'nowrap' }}
                 disabled={joining}
-                onClick={() =>
-                  void (clipboardInvite ? submit(false, clipboardInvite) : handlePasteAndJoin())
-                }
+                onClick={() => void submit(false, clipboardInvite)}
               >
-                <ClipboardPaste size={13} />
-                {clipboardInvite ? 'Join Copied Room (1-Click)' : 'Paste & Join'}
+                <ClipboardPaste size={12} />
+                Join Link
               </button>
             </div>
-            <div className="input-row">
-              <input
-                className="text-input"
-                value={inviteInput}
-                onChange={(e) => setInviteInput(e.target.value)}
-                placeholder="Or paste nullmesh://join?... invite link"
-              />
-              <button
-                type="button"
-                className="btn btn-secondary"
-                style={{ whiteSpace: 'nowrap' }}
-                disabled={joining || !inviteInput.trim()}
-                onClick={() => void submit(false)}
+          )}
+
+          {entryTab === 'permanent' ? (
+            <>
+              {savedRooms.length > 0 && (
+                <div
+                  style={{
+                    background: 'var(--bg-panel)',
+                    border: '1px solid var(--border-subtle)',
+                    borderRadius: 12,
+                    padding: 12,
+                    marginBottom: 12,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      marginBottom: 8,
+                    }}
+                  >
+                    <strong style={{ fontSize: 13 }}>Saved Rooms (OS Keychain Encrypted)</strong>
+                    {onClearRoomVault && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ padding: '3px 8px', fontSize: 11 }}
+                        onClick={() => void onClearRoomVault()}
+                        title="Scrub all saved rooms from disk"
+                      >
+                        Wipe Vault
+                      </button>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {savedRooms.map((room) => (
+                      <div
+                        key={room.id}
+                        style={{
+                          padding: '8px 10px',
+                          borderRadius: 9,
+                          background: 'rgba(15, 23, 42, 0.65)',
+                          border: '1px solid var(--border)',
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <span>{room.name}</span>
+                              {room.totpSecret ? (
+                                <span className="pill pill-cyan">
+                                  {room.requireTotpOnJoin ? '2FA Prompt' : '2FA Key'}
+                                </span>
+                              ) : (
+                                <span className="pill pill-green">1-Click</span>
+                              )}
+                            </div>
+                          </div>
+                          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              style={{ padding: '5px 10px', fontSize: 11.5 }}
+                              disabled={joining}
+                              onClick={() => void handleEnterSavedRoom(room)}
+                            >
+                              <LogIn size={12} />
+                              Enter
+                            </button>
+                            {onDeletePermanentRoom && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary"
+                                style={{ padding: '5px 7px' }}
+                                title="Delete saved room"
+                                onClick={() => void onDeletePermanentRoom(room.id)}
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        {promptRoomId === room.id && (
+                          <form
+                            style={{ marginTop: 8, display: 'flex', gap: 6, alignItems: 'center' }}
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              void handleEnterSavedRoom(room);
+                            }}
+                          >
+                            <input
+                              className="text-input"
+                              style={{ fontSize: 12, padding: '6px 8px' }}
+                              value={promptTotpInput}
+                              onChange={(e) => setPromptTotpInput(e.target.value)}
+                              placeholder="Enter 6-digit authenticator code"
+                              maxLength={8}
+                              autoFocus
+                            />
+                            <button
+                              type="submit"
+                              className="btn btn-primary"
+                              style={{ padding: '6px 10px', fontSize: 11.5, whiteSpace: 'nowrap' }}
+                              disabled={joining}
+                            >
+                              Unlock
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              style={{ padding: '6px 8px', fontSize: 11.5 }}
+                              onClick={() => {
+                                setPromptRoomId(null);
+                                setPromptTotpError(null);
+                              }}
+                            >
+                              Cancel
+                            </button>
+                          </form>
+                        )}
+                        {promptRoomId === room.id && promptTotpError && (
+                          <div style={{ fontSize: 11, color: '#f87171', marginTop: 4 }}>
+                            {promptTotpError}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div
+                style={{
+                  background: 'var(--bg-panel)',
+                  border: '1px solid var(--border-subtle)',
+                  borderRadius: 12,
+                  padding: 14,
+                  marginBottom: 12,
+                }}
               >
-                <LogIn size={15} />
-                Join
-              </button>
-            </div>
-          </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                  <strong style={{ fontSize: 13.5 }}>Join / Create Permanent Room</strong>
+                  <span className="pill pill-green">Zero Links · Ephemeral Relays</span>
+                </div>
+
+                <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginBottom: 10, lineHeight: 1.4 }}>
+                  Share this secret passphrase (and optional 2FA key) once with friends. Whoever joins
+                  first opens the room automatically via rotating encrypted dead-drops.
+                </div>
+
+                <div className="field-group" style={{ marginBottom: 8 }}>
+                  <label className="field-label">Room Label (Local Only, Optional)</label>
+                  <input
+                    className="text-input"
+                    value={permRoomName}
+                    onChange={(e) => setPermRoomName(e.target.value)}
+                    placeholder="e.g. Squad HQ"
+                    maxLength={48}
+                  />
+                </div>
+
+                <div className="field-group" style={{ marginBottom: 8 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                    <label className="field-label" style={{ marginBottom: 0 }}>
+                      Secret Room Passphrase (Shared Key)
+                    </label>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      {permPassphrase.trim() && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          style={{ padding: '2px 7px', fontSize: 10.5 }}
+                          onClick={async () => {
+                            try {
+                              if (window.nullmeshAPI?.isElectron) {
+                                await window.nullmeshAPI.writeClipboardText(permPassphrase.trim());
+                              } else {
+                                await navigator.clipboard.writeText(permPassphrase.trim());
+                              }
+                              setCopiedPassphrase(true);
+                              setTimeout(() => setCopiedPassphrase(false), 1600);
+                            } catch {
+                              // ignore
+                            }
+                          }}
+                        >
+                          {copiedPassphrase ? <Check size={11} color="#5fe094" /> : <Copy size={11} />}
+                          {copiedPassphrase ? 'Copied' : 'Copy'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ padding: '2px 7px', fontSize: 10.5 }}
+                        onClick={() => {
+                          setPermPassphrase(generateStrongPassphrase());
+                          setShowPassphrase(true);
+                        }}
+                      >
+                        <RefreshCw size={11} />
+                        Generate
+                      </button>
+                    </div>
+                  </div>
+                  <div className="input-row">
+                    <input
+                      type={showPassphrase ? 'text' : 'password'}
+                      className="text-input"
+                      value={permPassphrase}
+                      onChange={(e) => setPermPassphrase(e.target.value)}
+                      placeholder="Enter shared passphrase (min 6 chars) or click Generate"
+                      maxLength={256}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      style={{ padding: '0 10px' }}
+                      title={showPassphrase ? 'Hide passphrase' : 'Show passphrase'}
+                      onClick={() => setShowPassphrase((v) => !v)}
+                    >
+                      {showPassphrase ? <EyeOff size={14} /> : <Eye size={14} />}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Optional 30s Rotating TOTP Authenticator Lock */}
+                <div
+                  style={{
+                    marginBottom: 8,
+                    padding: '9px 10px',
+                    borderRadius: 9,
+                    background: 'rgba(15, 23, 42, 0.55)',
+                    border: permTotpEnabled
+                      ? '1px solid rgba(56, 189, 248, 0.45)'
+                      : '1px solid var(--border)',
+                  }}
+                >
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 12, fontWeight: 600 }}>
+                    <input
+                      type="checkbox"
+                      checked={permTotpEnabled}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setPermTotpEnabled(checked);
+                        if (checked && !permTotpSecret.trim()) {
+                          setPermTotpSecret(generateTotpSecretBase32());
+                        }
+                      }}
+                    />
+                    <Smartphone size={13} color="#38bdf8" />
+                    Enable 30s Rotating Authenticator Lock (2FA)
+                  </label>
+
+                  {permTotpEnabled && (
+                    <div style={{ marginTop: 8 }}>
+                      <div style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
+                        <input
+                          className="text-input"
+                          style={{ fontSize: 11.5, fontFamily: 'monospace' }}
+                          value={permTotpSecret}
+                          onChange={(e) => setPermTotpSecret(e.target.value.toUpperCase())}
+                          placeholder="Base32 Authenticator Secret"
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          style={{ padding: '5px 8px', fontSize: 11, whiteSpace: 'nowrap' }}
+                          onClick={() => setPermTotpSecret(generateTotpSecretBase32())}
+                        >
+                          <RefreshCw size={11} />
+                          New Key
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          style={{ padding: '5px 8px', fontSize: 11, whiteSpace: 'nowrap' }}
+                          onClick={async () => {
+                            try {
+                              const uri = buildOtpAuthUri(
+                                permRoomName || 'Permanent Room',
+                                permTotpSecret
+                              );
+                              if (window.nullmeshAPI?.isElectron) {
+                                await window.nullmeshAPI.writeClipboardText(uri);
+                              } else {
+                                await navigator.clipboard.writeText(uri);
+                              }
+                              setCopiedAuthUri(true);
+                              setTimeout(() => setCopiedAuthUri(false), 1800);
+                            } catch {
+                              // ignore
+                            }
+                          }}
+                        >
+                          {copiedAuthUri ? <Check size={11} color="#5fe094" /> : <Copy size={11} />}
+                          {copiedAuthUri ? 'Copied URI' : 'Auth URI'}
+                        </button>
+                      </div>
+
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          padding: '6px 9px',
+                          borderRadius: 7,
+                          background: 'rgba(14, 165, 233, 0.08)',
+                          border: '1px solid rgba(56, 189, 248, 0.25)',
+                          fontSize: 11.5,
+                        }}
+                      >
+                        <div>
+                          <span style={{ color: 'var(--text-muted)', marginRight: 6 }}>Live 6-Digit Code:</span>
+                          <strong style={{ letterSpacing: 2, fontFamily: 'monospace', color: '#38bdf8', fontSize: 13 }}>
+                            {liveTotpCode.length === 6
+                              ? `${liveTotpCode.slice(0, 3)} ${liveTotpCode.slice(3)}`
+                              : liveTotpCode}
+                          </strong>
+                        </div>
+                        <span className="pill">{totpRemainingSec}s</span>
+                      </div>
+
+                      {permTotpSecret.trim() && (
+                        <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 4, fontFamily: 'monospace' }}>
+                          Key: {formatTotpSecretGrouped(permTotpSecret)}
+                        </div>
+                      )}
+
+                      {saveToVault && (
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 7, marginTop: 7, fontSize: 11.5, cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={requireTotpOnJoin}
+                            onChange={(e) => setRequireTotpOnJoin(e.target.checked)}
+                          />
+                          Require typing this 6-digit code every time I enter from Saved Rooms
+                        </label>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <label
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 8,
+                    marginBottom: 10,
+                    fontSize: 11.5,
+                    color: vaultAvailable ? 'var(--text-secondary)' : 'var(--text-muted)',
+                    cursor: vaultAvailable ? 'pointer' : 'not-allowed',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    disabled={!vaultAvailable}
+                    checked={vaultAvailable && saveToVault}
+                    onChange={(e) => setSaveToVault(e.target.checked)}
+                    style={{ marginTop: 2 }}
+                  />
+                  <span>
+                    {vaultAvailable
+                      ? 'Save encrypted to OS keychain for 1-click entry (erased on Panic Wipe)'
+                      : 'OS keychain vault unavailable — Zero-Disk RAM mode active'}
+                  </span>
+                </label>
+
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ width: '100%' }}
+                  disabled={joining || permPassphrase.trim().length < MIN_PASSPHRASE_LENGTH}
+                  onClick={() =>
+                    void submitPermanent({
+                      name: permRoomName,
+                      passphrase: permPassphrase,
+                      totpSecret: permTotpEnabled ? permTotpSecret : undefined,
+                      saveToVault: vaultAvailable && saveToVault,
+                      requireTotp: requireTotpOnJoin,
+                    })
+                  }
+                >
+                  <KeyRound size={15} />
+                  {joining ? 'Connecting via Ephemeral Relays...' : 'Enter Permanent Room'}
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              {/* 1-Click Create Room Box */}
+              <div
+                style={{
+                  background: 'var(--bg-panel)',
+                  border: '1px solid var(--border-subtle)',
+                  borderRadius: 12,
+                  padding: 14,
+                  marginBottom: 12,
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    marginBottom: 10,
+                    gap: 8,
+                  }}
+                >
+                  <strong style={{ fontSize: 13.5 }}>Host a New Room</strong>
+                  {window.nullmeshAPI?.isElectron && (
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        className={`btn ${publicOnline ? 'btn-primary' : 'btn-secondary'}`}
+                        style={{ padding: '4px 9px', fontSize: 11 }}
+                        onClick={() => setPublicOnline(true)}
+                      >
+                        <Globe size={12} />
+                        Online Link
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn ${!publicOnline ? 'btn-primary' : 'btn-secondary'}`}
+                        style={{ padding: '4px 9px', fontSize: 11 }}
+                        onClick={() => setPublicOnline(false)}
+                      >
+                        <Wifi size={12} />
+                        LAN / Local
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 10 }}>
+                  {window.nullmeshAPI?.isElectron && publicOnline
+                    ? 'Automatically opens a private invite link so friends anywhere can join in 1 click—no port forwarding needed.'
+                    : 'Runs strictly on your local network / custom signaling URL.'}
+                </div>
+
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ width: '100%' }}
+                  disabled={joining}
+                  onClick={() => void submit(true)}
+                >
+                  <PlusCircle size={16} />
+                  {joining
+                    ? publicOnline && window.nullmeshAPI?.isElectron
+                      ? 'Opening Room & Invite Link...'
+                      : 'Starting Room...'
+                    : 'Create Room'}
+                </button>
+              </div>
+
+              {/* 1-Click Join Room Box */}
+              <div
+                style={{
+                  background: 'var(--bg-panel)',
+                  border: '1px solid var(--border-subtle)',
+                  borderRadius: 12,
+                  padding: 14,
+                  marginBottom: 12,
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    marginBottom: 8,
+                  }}
+                >
+                  <strong style={{ fontSize: 13.5 }}>Join a Friend&apos;s Room</strong>
+                  <button
+                    type="button"
+                    className={`btn ${clipboardInvite ? 'btn-primary' : 'btn-secondary'}`}
+                    style={{ padding: '4px 10px', fontSize: 11.5 }}
+                    disabled={joining}
+                    onClick={() =>
+                      void (clipboardInvite ? submit(false, clipboardInvite) : handlePasteAndJoin())
+                    }
+                  >
+                    <ClipboardPaste size={13} />
+                    {clipboardInvite ? 'Join Copied Room (1-Click)' : 'Paste & Join'}
+                  </button>
+                </div>
+                <div className="input-row">
+                  <input
+                    className="text-input"
+                    value={inviteInput}
+                    onChange={(e) => setInviteInput(e.target.value)}
+                    placeholder="Or paste nullmesh://join?... invite link"
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ whiteSpace: 'nowrap' }}
+                    disabled={joining || !inviteInput.trim()}
+                    onClick={() => void submit(false)}
+                  >
+                    <LogIn size={15} />
+                    Join
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
 
           {/* Collapsible Advanced Settings */}
           <button
@@ -798,12 +1429,23 @@ export const RoomGate: React.FC<RoomGateProps> = ({
               </div>
 
               <div className="field-group" style={{ marginBottom: 8 }}>
-                <label className="field-label">Custom Signaling URL (Optional)</label>
+                <label className="field-label">Custom Signaling URL (Quick Invite Mode)</label>
                 <input
                   className="text-input"
                   value={signalingUrl}
                   onChange={(e) => setSignalingUrl(e.target.value)}
                   placeholder="ws://127.0.0.1:8443"
+                />
+              </div>
+
+              <div className="field-group" style={{ marginBottom: 8 }}>
+                <label className="field-label">Ephemeral Relays (Permanent Rooms)</label>
+                <input
+                  className="text-input"
+                  style={{ fontSize: 12 }}
+                  value={relayUrlsText}
+                  onChange={(e) => setRelayUrlsText(e.target.value)}
+                  placeholder={DEFAULT_NOSTR_RELAYS.join(', ')}
                 />
               </div>
 
@@ -858,8 +1500,18 @@ export const RoomGate: React.FC<RoomGateProps> = ({
 
           <div className="status-row">
             <span>Disk Persistence</span>
-            <span className={`pill ${rememberSettings ? 'pill-amber' : 'pill-green'}`}>
-              {rememberSettings ? 'LOCAL PREFS ONLY' : 'DISABLED (RAM-ONLY)'}
+            <span
+              className={`pill ${
+                rememberSettings || savedRooms.length > 0 ? 'pill-amber' : 'pill-green'
+              }`}
+            >
+              {rememberSettings && savedRooms.length > 0
+                ? 'PREFS + ENCRYPTED VAULT'
+                : savedRooms.length > 0
+                  ? 'ENCRYPTED VAULT'
+                  : rememberSettings
+                    ? 'LOCAL PREFS ONLY'
+                    : 'DISABLED (RAM-ONLY)'}
             </span>
           </div>
           <div className="status-row">
