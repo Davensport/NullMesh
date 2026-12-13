@@ -19,6 +19,7 @@ interface NostrWirePacket {
   from: string;
   to: string;
   seq: number;
+  sentAtMs?: number;
   payload: BlindSignalingPayload;
 }
 
@@ -128,14 +129,20 @@ export class NostrSignalingTransport {
     return changed;
   }
 
-  private sendReq(ws: WebSocket): void {
-    if (ws.readyState !== WebSocket.OPEN || !this.currentTag) return;
+  private sendReq(state: RelaySocketState): void {
+    const ws = state.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !this.currentTag) return;
+    state.eose = false;
     try {
       ws.send(
         JSON.stringify([
           'REQ',
           this.subId,
-          { kinds: [NOSTR_EPHEMERAL_KIND], '#t': this.subscriptionTags },
+          {
+            kinds: [NOSTR_EPHEMERAL_KIND],
+            '#t': this.subscriptionTags,
+            since: Math.floor(Date.now() / 1000),
+          },
         ])
       );
     } catch {
@@ -146,7 +153,7 @@ export class NostrSignalingTransport {
   private resubscribeAllRelays(): void {
     for (const st of this.relays.values()) {
       if (st.ws && st.ws.readyState === WebSocket.OPEN) {
-        this.sendReq(st.ws);
+        this.sendReq(st);
       }
     }
   }
@@ -255,7 +262,7 @@ export class NostrSignalingTransport {
       }
       state.connected = true;
       state.reconnectAttempt = 0;
-      this.sendReq(ws);
+      this.sendReq(state);
       this.emitRelayStatus();
       this.callbacks.onLog(`Connected to ephemeral relay ${state.url}`);
       onFirstOpen?.();
@@ -319,6 +326,10 @@ export class NostrSignalingTransport {
     }
 
     if (frameType !== 'EVENT' || parsed.length < 3) return;
+    if (!state.eose) {
+      // Drop historical/cached events replayed by relays before EOSE
+      return;
+    }
     const ev = parsed[2] as Partial<NostrEvent> | undefined;
     if (
       !ev ||
@@ -364,6 +375,13 @@ export class NostrSignalingTransport {
       return;
     }
 
+    if (
+      typeof packet.sentAtMs === 'number' &&
+      Math.abs(Date.now() - packet.sentAtMs) > 120_000
+    ) {
+      return;
+    }
+
     if (packet.from === this.localPeerId) {
       return;
     }
@@ -389,6 +407,7 @@ export class NostrSignalingTransport {
           from: this.localPeerId,
           to,
           seq,
+          sentAtMs: Date.now(),
           payload,
         };
         const envelope = await encryptEnvelope(

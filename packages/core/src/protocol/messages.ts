@@ -15,6 +15,7 @@ export type BlindSignalingPayload =
       epoch: number;
       requestReply?: boolean;
       totpCode?: string;
+      clientInstanceId?: string;
     }
   | {
       kind: 'sdp';

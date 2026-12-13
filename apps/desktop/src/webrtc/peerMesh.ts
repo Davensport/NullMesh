@@ -249,7 +249,10 @@ export class NullMeshClient {
   private nostrRelaysConnected = 0;
   private nostrRelaysTotal = 0;
   private nostrHelloRetryTimer: number | null = null;
+  private readonly clientInstanceId = randomId('cli');
+  private readonly peerClientInstanceIds = new Map<string, string>();
   private readonly peerFailureEvictTimers = new Map<string, number>();
+  private readonly peerConnectTimeoutTimers = new Map<string, number>();
   private sframeWorker: Worker | null = null;
   private localSframeEngine: SFrameCryptoEngine | null = null;
   private useEncodedStreamsFallback = false;
@@ -780,6 +783,7 @@ export class NullMeshClient {
             x25519PublicKey: this.identity.publicKeyBase64Url,
             epoch: this.room.currentEpoch,
             requestReply: true,
+            clientInstanceId: this.clientInstanceId,
             ...(totpCode ? { totpCode } : {}),
           });
         };
@@ -796,7 +800,7 @@ export class NullMeshClient {
           id: randomId('sys'),
           senderId: 'system',
           senderName: 'NullMesh',
-          text: `Permanent zero-trace room active via ${relayStatus.connected}/${relayStatus.total} ephemeral relays — no links or tunnels needed.`,
+          text: 'Permanent zero-trace room active via ephemeral relays — no links or tunnels needed.',
           system: true,
         });
       } else {
@@ -1145,6 +1149,7 @@ export class NullMeshClient {
             x25519PublicKey: this.identity.publicKeyBase64Url,
             epoch: this.room.currentEpoch,
             requestReply: true,
+            clientInstanceId: this.clientInstanceId,
             ...(totpCode ? { totpCode } : {}),
           });
         }
@@ -1285,6 +1290,7 @@ export class NullMeshClient {
                 displayName: this.displayName,
                 x25519PublicKey: this.identity!.publicKeyBase64Url,
                 epoch: this.room!.currentEpoch,
+                clientInstanceId: this.clientInstanceId,
               });
               this.emit();
               return;
@@ -1300,6 +1306,7 @@ export class NullMeshClient {
                 displayName: this.displayName,
                 x25519PublicKey: this.identity!.publicKeyBase64Url,
                 epoch: this.room!.currentEpoch,
+                clientInstanceId: this.clientInstanceId,
               });
               return;
             }
@@ -1372,11 +1379,28 @@ export class NullMeshClient {
       return;
     }
 
-    if (payload.kind === 'hello' && this.roomMode === 'permanent' && this.permanentTotpSecret) {
-      const valid = await verifyTotpCode(this.permanentTotpSecret, payload.totpCode ?? '');
-      if (!valid) {
-        this.diagLog.log('signaling', `Rejected hello from ${fromPeerId}: invalid or expired TOTP`);
+    if (payload.kind === 'hello') {
+      if (payload.clientInstanceId && payload.clientInstanceId === this.clientInstanceId) {
         return;
+      }
+      if (this.roomMode === 'permanent' && this.permanentTotpSecret) {
+        const valid = await verifyTotpCode(this.permanentTotpSecret, payload.totpCode ?? '');
+        if (!valid) {
+          this.diagLog.log('signaling', `Rejected hello from ${fromPeerId}: invalid or expired TOTP`);
+          return;
+        }
+      }
+      if (payload.clientInstanceId) {
+        const staleIds: string[] = [];
+        for (const [oldPeerId, instId] of this.peerClientInstanceIds.entries()) {
+          if (oldPeerId !== fromPeerId && instId === payload.clientInstanceId) {
+            staleIds.push(oldPeerId);
+          }
+        }
+        for (const oldPeerId of staleIds) {
+          this.diagLog.log('signaling', `Evicting replaced peer session ${oldPeerId} -> ${fromPeerId}`);
+          await this.handlePeerDisconnected(oldPeerId);
+        }
       }
     }
 
@@ -1385,6 +1409,9 @@ export class NullMeshClient {
     if (!ctx) return;
 
     if (payload.kind === 'hello') {
+      if (payload.clientInstanceId) {
+        this.peerClientInstanceIds.set(fromPeerId, payload.clientInstanceId);
+      }
       if (!wasExisting && this.roomMode === 'permanent') {
         this.playSoundCue('peer-join');
       }
@@ -1406,6 +1433,7 @@ export class NullMeshClient {
           x25519PublicKey: this.identity.publicKeyBase64Url,
           epoch: this.room.currentEpoch,
           requestReply: false,
+          clientInstanceId: this.clientInstanceId,
           ...(totpCode ? { totpCode } : {}),
         });
       }
@@ -1628,6 +1656,24 @@ export class NullMeshClient {
     // Register synchronously before any await so concurrent signals never recreate/drop this peer
     this.peerCtx.set(remotePeerId, ctx);
 
+    if (this.roomMode === 'permanent' && !this.peerConnectTimeoutTimers.has(remotePeerId)) {
+      const connectTimer = window.setTimeout(() => {
+        this.peerConnectTimeoutTimers.delete(remotePeerId);
+        const cur = this.peerCtx.get(remotePeerId);
+        if (!cur) return;
+        const cState = cur.pc.connectionState;
+        const iState = cur.pc.iceConnectionState;
+        if (cState !== 'connected' && iState !== 'connected' && iState !== 'completed') {
+          this.diagLog.log('webrtc', `Pruned stale unconnecting peer ${remotePeerId}`, {
+            pc: cState,
+            ice: iState,
+          });
+          void this.handlePeerDisconnected(remotePeerId);
+        }
+      }, 15_000);
+      this.peerConnectTimeoutTimers.set(remotePeerId, connectTimer);
+    }
+
     this.diagLog.log('webrtc', `Created PeerConnection for ${remotePeerId}`, {
       role: polite ? 'responder(polite)' : 'initiator(impolite)',
       mediaEpoch: addRes.mediaEpoch,
@@ -1671,6 +1717,11 @@ export class NullMeshClient {
         if (evictTimer !== undefined) {
           clearTimeout(evictTimer);
           this.peerFailureEvictTimers.delete(remotePeerId);
+        }
+        const connectTimer = this.peerConnectTimeoutTimers.get(remotePeerId);
+        if (connectTimer !== undefined) {
+          clearTimeout(connectTimer);
+          this.peerConnectTimeoutTimers.delete(remotePeerId);
         }
       } else if (st === 'failed' || iceSt === 'failed') {
         if (ctx.iceRestartTimer !== null) {
@@ -3440,6 +3491,12 @@ export class NullMeshClient {
       clearTimeout(evictTimer);
       this.peerFailureEvictTimers.delete(peerId);
     }
+    const connectTimer = this.peerConnectTimeoutTimers.get(peerId);
+    if (connectTimer !== undefined) {
+      clearTimeout(connectTimer);
+      this.peerConnectTimeoutTimers.delete(peerId);
+    }
+    this.peerClientInstanceIds.delete(peerId);
     const ctx = this.peerCtx.get(peerId);
     if (ctx) {
       if (ctx.pendingOfferFallbackTimer !== null) {
@@ -3817,7 +3874,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.25',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.26',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,
@@ -3862,6 +3919,11 @@ export class NullMeshClient {
       clearTimeout(timer);
     }
     this.peerFailureEvictTimers.clear();
+    for (const timer of this.peerConnectTimeoutTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.peerConnectTimeoutTimers.clear();
+    this.peerClientInstanceIds.clear();
     if (this.onlineHandler && typeof window !== 'undefined') {
       window.removeEventListener('online', this.onlineHandler);
       this.onlineHandler = null;
@@ -3888,6 +3950,7 @@ export class NullMeshClient {
     if (this.nostrTransport) {
       try {
         await this.nostrTransport.send('*', { kind: 'bye' });
+        await new Promise((resolve) => setTimeout(resolve, 80));
       } catch {
         // ignore
       }
