@@ -175,6 +175,9 @@ export class AudioPipeline {
       this.voiceCompressor.attack.setValueAtTime(0.003, this.ctx.currentTime);
       this.voiceCompressor.release.setValueAtTime(0.18, this.ctx.currentTime);
       this.voiceCompressor.connect(this.masterOutputGain);
+      if (this.config.outputDeviceId) {
+        void this.applyOutputDevice(this.config.outputDeviceId);
+      }
     }
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume();
@@ -266,10 +269,24 @@ export class AudioPipeline {
         video: false,
       });
     } catch {
-      this.rawMicStream = await navigator.mediaDevices.getUserMedia({
-        audio: baseConstraints,
-        video: false,
-      });
+      try {
+        this.rawMicStream = await navigator.mediaDevices.getUserMedia({
+          audio: baseConstraints,
+          video: false,
+        });
+      } catch (err) {
+        if (!this.config.inputDeviceId) {
+          throw err;
+        }
+        // Stale or unplugged deviceId from an earlier ephemeral session: fall back to OS default mic
+        const fallbackConstraints = { ...baseConstraints };
+        delete fallbackConstraints.deviceId;
+        this.rawMicStream = await navigator.mediaDevices.getUserMedia({
+          audio: fallbackConstraints,
+          video: false,
+        });
+        this.config = { ...this.config, inputDeviceId: '' };
+      }
     }
 
     const track = this.rawMicStream.getAudioTracks()[0]!;
@@ -398,6 +415,11 @@ export class AudioPipeline {
     }
     this.applyGateState();
     return { track: this.getLocalTrack(), trackReplaced: false };
+  }
+
+  async setOutputDevice(deviceId: string): Promise<void> {
+    this.config = { ...this.config, outputDeviceId: deviceId };
+    await this.applyOutputDevice(deviceId);
   }
 
   private async applyOutputDevice(deviceId: string): Promise<void> {

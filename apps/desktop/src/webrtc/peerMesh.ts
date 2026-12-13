@@ -153,7 +153,9 @@ export interface ResumeRoomPayload {
   muted?: boolean;
   deafened?: boolean;
   inputDeviceId?: string;
+  inputDeviceLabel?: string;
   outputDeviceId?: string;
+  outputDeviceLabel?: string;
   preferredCodec?: VideoCodecPreference;
   screenPresetId?: VideoPresetId;
   audioProfileId?: AudioProfileId;
@@ -729,6 +731,8 @@ export class NullMeshClient {
     chatOpen?: boolean;
     voiceHudOpen?: boolean;
     voiceHudSpeakersOnly?: boolean;
+    inputDeviceLabel?: string;
+    outputDeviceLabel?: string;
   }): ResumeRoomPayload | null {
     if (!this.connected) return null;
     const audioCfg = this.audio.getConfig();
@@ -767,12 +771,18 @@ export class NullMeshClient {
         }
       : undefined;
 
+    const resolvedInputLabel =
+      extra?.inputDeviceLabel?.trim() || this.audio.getLocalTrack()?.label || undefined;
+    const resolvedOutputLabel = extra?.outputDeviceLabel?.trim() || undefined;
+
     const common: Omit<ResumeRoomPayload, 'roomMode'> = {
       displayName: this.displayName,
       muted: this.audio.isMuted(),
       deafened: this.audio.isDeafened(),
       inputDeviceId: audioCfg.inputDeviceId,
+      ...(resolvedInputLabel ? { inputDeviceLabel: resolvedInputLabel } : {}),
       outputDeviceId: audioCfg.outputDeviceId,
+      ...(resolvedOutputLabel ? { outputDeviceLabel: resolvedOutputLabel } : {}),
       preferredCodec: this.preferredCodec,
       screenPresetId: this.screenPresetId,
       audioProfileId: this.audioProfileId,
@@ -999,15 +1009,18 @@ export class NullMeshClient {
           vadThresholdDb: config.vadThresholdDb ?? currentAudioCfg.vadThresholdDb,
         });
         this.diagLog.log('audio', 'Local microphone initialized', this.audio.getDiagnostics());
-        if (config.outputDeviceId) {
-          void this.soundboard.setOutputDevice(config.outputDeviceId);
-          void this.musicAudio.setOutputDevice(config.outputDeviceId);
-        }
       } catch (micErr) {
         this.audio.setMuted(true);
         micNotice =
-          micErr instanceof Error ? micErr.message : 'No microphone input detected; joined muted.';
+          micErr instanceof Error
+            ? micErr.message || micErr.name || 'Microphone unavailable'
+            : 'No microphone input detected; joined muted.';
         this.diagLog.log('error', 'Local microphone init failed', { error: micNotice });
+      }
+      if (config.outputDeviceId) {
+        void this.audio.setOutputDevice(config.outputDeviceId);
+        void this.soundboard.setOutputDevice(config.outputDeviceId);
+        void this.musicAudio.setOutputDevice(config.outputDeviceId);
       }
 
       // Connect signaling: permanent mode uses ephemeral Nostr relays, ephemeral mode uses WS/tunnel
@@ -4484,7 +4497,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.41',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.42',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,

@@ -4,6 +4,7 @@ import type { LocalPreferences, SavedSoundboardClip } from '../electron/localPre
 import type { SavedPermanentRoom } from '../electron/roomVault.js';
 import { NullMeshClient, type MeshUiState, type ResumeRoomPayload } from './webrtc/peerMesh.js';
 import type { AudioPipelineConfig } from './webrtc/audioPipeline.js';
+import { enumerateAndResolveAudioDevices } from './webrtc/audioDeviceMatch.js';
 import { buildVoiceHudPayload } from './webrtc/voiceHud.js';
 import { RoomGate } from './components/RoomGate.js';
 import { VoiceSidebar, type MusicBotDepsNotice } from './components/VoiceSidebar.js';
@@ -30,6 +31,7 @@ export const App: React.FC = () => {
   voiceHudSpeakersOnlyRef.current = voiceHudSpeakersOnly;
   const voiceHudDefaultOpenRef = useRef(false);
   const resumeOverrideVoiceHudRef = useRef<boolean | null>(null);
+  const resumeInFlightRef = useRef(false);
   const wasConnectedRef = useRef(false);
   const [modalState, setModalState] = useState<{
     open: boolean;
@@ -171,7 +173,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!window.nullmeshAPI?.isElectron) return;
     let customDebugBound = false;
-    void window.nullmeshAPI.loadLocalPrefs().then((res) => {
+    void window.nullmeshAPI.loadLocalPrefs().then(async (res) => {
       if (!res.enabled) {
         void window.nullmeshAPI?.setDebugLogHotkey('CommandOrControl+5');
         return;
@@ -181,15 +183,31 @@ export const App: React.FC = () => {
       savedPrefsRef.current = res.prefs;
       setSavedPrefs(res.prefs);
 
+      const resolvedPrefsAudio = await enumerateAndResolveAudioDevices(
+        {
+          inputDeviceId: res.prefs.inputDeviceId,
+          inputDeviceLabel: res.prefs.inputDeviceLabel,
+          outputDeviceId: res.prefs.outputDeviceId,
+          outputDeviceLabel: res.prefs.outputDeviceLabel,
+        },
+        false
+      );
+
       const audioPatch: Partial<AudioPipelineConfig> = {};
       if (res.prefs.audioProfileId) audioPatch.profileId = res.prefs.audioProfileId;
-      if (res.prefs.inputDeviceId !== undefined) {
+      if (resolvedPrefsAudio.inputMatchedBy === 'id' || resolvedPrefsAudio.inputMatchedBy === 'label') {
+        audioPatch.inputDeviceId = resolvedPrefsAudio.inputDeviceId;
+        if (!resumeInFlightRef.current) setInitialInputDeviceId(resolvedPrefsAudio.inputDeviceId);
+      } else if (res.prefs.inputDeviceId === '' || res.prefs.inputDeviceId === 'default' || res.prefs.inputDeviceId === 'communications') {
         audioPatch.inputDeviceId = res.prefs.inputDeviceId;
-        setInitialInputDeviceId(res.prefs.inputDeviceId);
+        if (!resumeInFlightRef.current) setInitialInputDeviceId(res.prefs.inputDeviceId);
       }
-      if (res.prefs.outputDeviceId !== undefined) {
+      if (resolvedPrefsAudio.outputMatchedBy === 'id' || resolvedPrefsAudio.outputMatchedBy === 'label') {
+        audioPatch.outputDeviceId = resolvedPrefsAudio.outputDeviceId;
+        if (!resumeInFlightRef.current) setInitialOutputDeviceId(resolvedPrefsAudio.outputDeviceId);
+      } else if (res.prefs.outputDeviceId === '' || res.prefs.outputDeviceId === 'default' || res.prefs.outputDeviceId === 'communications') {
         audioPatch.outputDeviceId = res.prefs.outputDeviceId;
-        setInitialOutputDeviceId(res.prefs.outputDeviceId);
+        if (!resumeInFlightRef.current) setInitialOutputDeviceId(res.prefs.outputDeviceId);
       }
       if (res.prefs.noiseSuppression !== undefined) {
         audioPatch.noiseSuppression = res.prefs.noiseSuppression;
@@ -214,7 +232,13 @@ export const App: React.FC = () => {
         audioPatch.vadThresholdDb = res.prefs.vadThresholdDb;
       }
 
-      if (Object.keys(audioPatch).length > 0) {
+      const currentSnap = client.getSnapshot();
+      if (
+        !resumeInFlightRef.current &&
+        !currentSnap.connected &&
+        !currentSnap.joining &&
+        Object.keys(audioPatch).length > 0
+      ) {
         void client.audio.updateConfig(audioPatch).then(() => {
           setAudioConfig(client.audio.getConfig());
         });
@@ -315,37 +339,58 @@ export const App: React.FC = () => {
           if (!resume || (resume.roomMode !== 'permanent' && resume.roomMode !== 'ephemeral')) {
             return;
           }
-          if (typeof resume.voiceHudSpeakersOnly === 'boolean') {
-            setVoiceHudSpeakersOnly(resume.voiceHudSpeakersOnly);
+          resumeInFlightRef.current = true;
+          try {
+            if (typeof resume.voiceHudSpeakersOnly === 'boolean') {
+              setVoiceHudSpeakersOnly(resume.voiceHudSpeakersOnly);
+            }
+            resumeOverrideVoiceHudRef.current =
+              typeof resume.voiceHudOpen === 'boolean' ? resume.voiceHudOpen : null;
+
+            const resolvedAudio = await enumerateAndResolveAudioDevices({
+              inputDeviceId: resume.inputDeviceId,
+              inputDeviceLabel: resume.inputDeviceLabel || savedPrefsRef.current.inputDeviceLabel,
+              outputDeviceId: resume.outputDeviceId,
+              outputDeviceLabel: resume.outputDeviceLabel || savedPrefsRef.current.outputDeviceLabel,
+            });
+            setInitialInputDeviceId(resolvedAudio.inputDeviceId);
+            setInitialOutputDeviceId(resolvedAudio.outputDeviceId);
+            if (rememberRef.current) {
+              persistPrefsIfEnabled({
+                inputDeviceId: resolvedAudio.inputDeviceId,
+                outputDeviceId: resolvedAudio.outputDeviceId,
+              });
+            }
+
+            await client.createOrJoinRoom({
+              displayName: resume.displayName || 'Peer',
+              signalingUrl: 'ws://127.0.0.1:8443',
+              roomMode: resume.roomMode,
+              permanentRoomName: resume.permanentRoomName,
+              permanentPassphrase: resume.permanentPassphrase,
+              permanentTotpSecret: resume.permanentTotpSecret,
+              permanentRelays: resume.permanentRelays,
+              inviteInput: resume.inviteUri,
+              iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+              maxScreenSlots: resume.maxScreenSlots ?? 6,
+              preferredCodec: resume.preferredCodec,
+              screenPresetId: resume.screenPresetId,
+              audioProfileId: resume.audioProfileId,
+              uplinkCapKbps: resume.uplinkCapKbps,
+              inputDeviceId: resolvedAudio.inputDeviceId,
+              outputDeviceId: resolvedAudio.outputDeviceId,
+              noiseSuppression: resume.noiseSuppression,
+              voiceIsolation: resume.voiceIsolation,
+              smartNoiseGate: resume.smartNoiseGate,
+              echoCancellation: resume.echoCancellation,
+              autoGainControl: resume.autoGainControl,
+              voiceCompressorEnabled: resume.voiceCompressorEnabled,
+              transmissionMode: resume.transmissionMode,
+              vadThresholdDb: resume.vadThresholdDb,
+            });
+          } finally {
+            resumeInFlightRef.current = false;
           }
-          resumeOverrideVoiceHudRef.current =
-            typeof resume.voiceHudOpen === 'boolean' ? resume.voiceHudOpen : null;
-          await client.createOrJoinRoom({
-            displayName: resume.displayName || 'Peer',
-            signalingUrl: 'ws://127.0.0.1:8443',
-            roomMode: resume.roomMode,
-            permanentRoomName: resume.permanentRoomName,
-            permanentPassphrase: resume.permanentPassphrase,
-            permanentTotpSecret: resume.permanentTotpSecret,
-            permanentRelays: resume.permanentRelays,
-            inviteInput: resume.inviteUri,
-            iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
-            maxScreenSlots: resume.maxScreenSlots ?? 6,
-            preferredCodec: resume.preferredCodec,
-            screenPresetId: resume.screenPresetId,
-            audioProfileId: resume.audioProfileId,
-            uplinkCapKbps: resume.uplinkCapKbps,
-            inputDeviceId: resume.inputDeviceId,
-            outputDeviceId: resume.outputDeviceId,
-            noiseSuppression: resume.noiseSuppression,
-            voiceIsolation: resume.voiceIsolation,
-            smartNoiseGate: resume.smartNoiseGate,
-            echoCancellation: resume.echoCancellation,
-            autoGainControl: resume.autoGainControl,
-            voiceCompressorEnabled: resume.voiceCompressorEnabled,
-            transmissionMode: resume.transmissionMode,
-            vadThresholdDb: resume.vadThresholdDb,
-          });
           if (typeof resume.chatOpen === 'boolean') {
             setChatOpen(resume.chatOpen);
           }
@@ -459,10 +504,20 @@ export const App: React.FC = () => {
     if (!window.nullmeshAPI?.isElectron || updatingApp) return;
     setUpdatingApp(true);
     setUpdateError(null);
+    const cfg = client.audio.getConfig();
+    const liveLabels = await resolveDeviceLabels(cfg.inputDeviceId, cfg.outputDeviceId);
+    const inputDeviceLabel =
+      liveLabels.inputDeviceLabel ||
+      client.audio.getLocalTrack()?.label ||
+      savedPrefsRef.current.inputDeviceLabel;
+    const outputDeviceLabel =
+      liveLabels.outputDeviceLabel || savedPrefsRef.current.outputDeviceLabel;
     const resume = client.getResumeRoomPayload({
       chatOpen: chatOpenRef.current,
       voiceHudOpen: voiceHudOpenRef.current,
       voiceHudSpeakersOnly: voiceHudSpeakersOnlyRef.current,
+      inputDeviceLabel,
+      outputDeviceLabel,
     });
     if (voiceHudOpenRef.current) {
       await window.nullmeshAPI.setVoiceHudOpen(false).catch(() => {});
@@ -484,7 +539,7 @@ export const App: React.FC = () => {
       setUpdatingApp(false);
       setUpdateError(err instanceof Error ? err.message : 'Failed to start updater.');
     }
-  }, [client, updatingApp]);
+  }, [client, resolveDeviceLabels, updatingApp]);
 
   const handleExportDebugLog = useCallback(async () => {
     const content = client.exportDebugLog(platformInfoRef.current);
