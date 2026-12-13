@@ -111,6 +111,8 @@ export const App: React.FC = () => {
           transmissionMode: cfg.transmissionMode,
           vadThresholdDb: cfg.vadThresholdDb,
           noiseSuppression: cfg.noiseSuppression,
+          voiceIsolation: cfg.voiceIsolation,
+          smartNoiseGate: cfg.smartNoiseGate,
           echoCancellation: cfg.echoCancellation,
           autoGainControl: cfg.autoGainControl,
           voiceCompressorEnabled: cfg.voiceCompressorEnabled,
@@ -171,6 +173,12 @@ export const App: React.FC = () => {
       }
       if (res.prefs.noiseSuppression !== undefined) {
         audioPatch.noiseSuppression = res.prefs.noiseSuppression;
+      }
+      if (res.prefs.voiceIsolation !== undefined) {
+        audioPatch.voiceIsolation = res.prefs.voiceIsolation;
+      }
+      if (res.prefs.smartNoiseGate !== undefined) {
+        audioPatch.smartNoiseGate = res.prefs.smartNoiseGate;
       }
       if (res.prefs.echoCancellation !== undefined) {
         audioPatch.echoCancellation = res.prefs.echoCancellation;
@@ -423,6 +431,8 @@ export const App: React.FC = () => {
       outputDeviceId: updated.outputDeviceId ?? '',
       ...labels,
       noiseSuppression: updated.noiseSuppression,
+      voiceIsolation: updated.voiceIsolation,
+      smartNoiseGate: updated.smartNoiseGate,
       echoCancellation: updated.echoCancellation,
       autoGainControl: updated.autoGainControl,
       voiceCompressorEnabled: updated.voiceCompressorEnabled,
@@ -625,6 +635,15 @@ export const App: React.FC = () => {
             return window.nullmeshAPI.writeClipboardText(phrase);
           }
           await navigator.clipboard.writeText(phrase);
+          return true;
+        }}
+        onCreateGuestPass={async () => {
+          const pass = await client.createPermanentGuestPass();
+          if (!pass) return false;
+          if (window.nullmeshAPI?.isElectron) {
+            return window.nullmeshAPI.writeClipboardText(pass.uri);
+          }
+          await navigator.clipboard.writeText(pass.uri);
           return true;
         }}
         onRenameDisplayName={async (name) => {

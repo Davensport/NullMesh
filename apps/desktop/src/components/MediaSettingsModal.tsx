@@ -249,15 +249,38 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
     </div>
   );
 
+  const startShareWith = (src: DesktopCaptureSourceItem | null) => {
+    const chosenAudioApp = audioApps.find((a) => a.id === selectedAudioAppId);
+    void onStartShareWithSource({
+      sourceId: isWaylandPortal ? null : (src?.id ?? null),
+      sourceKind: shareTab,
+      sourceName: isWaylandPortal ? null : (src?.name ?? null),
+      presetId: sharePreset,
+      captureSystemAudio,
+      appAudioName:
+        shareTab === 'window' && isWaylandPortal
+          ? (chosenAudioApp?.appName ?? null)
+          : null,
+      appAudioPid:
+        shareTab === 'window' && isWaylandPortal
+          ? (chosenAudioApp?.pid ?? null)
+          : null,
+    });
+  };
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+      <div
+        className={mode === 'share-picker' ? 'modal-card share-picker-modal' : 'modal-card'}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div
           style={{
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
-            marginBottom: 16,
+            flexShrink: 0,
+            marginBottom: mode === 'share-picker' ? 10 : 16,
           }}
         >
           <h2 style={{ margin: 0, fontSize: 18 }}>
@@ -273,15 +296,8 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
         </div>
 
         {mode === 'share-picker' ? (
-          <div
-            style={{
-              background: 'var(--bg-panel)',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: 12,
-              padding: 14,
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div className="share-picker-shell">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexShrink: 0 }}>
               <strong style={{ fontSize: 13.5 }}>Choose What to Stream</strong>
               {window.nullmeshAPI?.isElectron && (
                 <button
@@ -296,7 +312,7 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
               )}
             </div>
 
-            <div className="share-tabs">
+            <div className="share-tabs" style={{ flexShrink: 0 }}>
               <button
                 type="button"
                 className={`share-tab-btn ${shareTab === 'screen' ? 'active' : ''}`}
@@ -318,7 +334,7 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
             </div>
 
             {isWaylandPortal ? (
-              <div style={{ margin: '8px 0 12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ margin: '8px 0 12px', display: 'flex', flexDirection: 'column', gap: 8, overflowY: 'auto', flex: '1 1 auto' }}>
                 <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', margin: 0 }}>
                   {shareTab === 'screen'
                     ? 'Entire Screen captures your monitor via Wayland xdg-desktop-portal and shares desktop audio (excluding NullMesh).'
@@ -343,13 +359,15 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                 )}
               </div>
             ) : tabSources.length > 0 ? (
-              <div className="source-grid">
+              <div className="source-grid scrollable">
                 {tabSources.map((src) => (
                   <button
                     type="button"
                     key={src.id}
                     className={`source-card ${activeSource?.id === src.id ? 'selected' : ''}`}
+                    title="Click to select, double-click to start streaming"
                     onClick={() => setSelectedSourceId(src.id)}
+                    onDoubleClick={() => startShareWith(src)}
                   >
                     <img src={src.thumbnailDataUrl} alt={src.name} />
                     <div
@@ -377,69 +395,54 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                 ))}
               </div>
             ) : (
-              <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', margin: '8px 0 12px' }}>
+              <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', margin: '8px 0 12px', flex: '1 1 auto' }}>
                 {sources.length > 0
                   ? `No open ${shareTab === 'screen' ? 'monitors' : 'application windows'} detected. Click Refresh Sources.`
                   : 'Browser display capture mode: your OS/browser picker will appear when sharing starts.'}
               </p>
             )}
 
-            {renderPresetSelector(
-              sharePreset,
-              (val) => {
-                setSharePreset(val);
-                void onUpdateMediaPrefs({ screenPresetId: val });
-              },
-              'Stream Quality Preset'
-            )}
+            <div className="share-picker-footer">
+              {renderPresetSelector(
+                sharePreset,
+                (val) => {
+                  setSharePreset(val);
+                  void onUpdateMediaPrefs({ screenPresetId: val });
+                },
+                'Stream Quality Preset'
+              )}
 
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 12,
-                marginTop: 14,
-                paddingTop: 12,
-                borderTop: '1px solid var(--border-subtle)',
-              }}
-            >
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
-                <input
-                  type="checkbox"
-                  checked={captureSystemAudio}
-                  onChange={(e) => setCaptureSystemAudio(e.target.checked)}
-                />
-                {shareTab === 'window'
-                  ? 'Application Audio Only'
-                  : 'System Audio (Excludes NullMesh)'}
-              </label>
-
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => {
-                  const chosenAudioApp = audioApps.find((a) => a.id === selectedAudioAppId);
-                  void onStartShareWithSource({
-                    sourceId: isWaylandPortal ? null : (activeSource?.id ?? null),
-                    sourceKind: shareTab,
-                    sourceName: isWaylandPortal ? null : (activeSource?.name ?? null),
-                    presetId: sharePreset,
-                    captureSystemAudio,
-                    appAudioName:
-                      shareTab === 'window' && isWaylandPortal
-                        ? (chosenAudioApp?.appName ?? null)
-                        : null,
-                    appAudioPid:
-                      shareTab === 'window' && isWaylandPortal
-                        ? (chosenAudioApp?.pid ?? null)
-                        : null,
-                  });
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  marginTop: 12,
+                  paddingTop: 10,
+                  borderTop: '1px solid var(--border-subtle)',
                 }}
               >
-                <MonitorUp size={15} />
-                {state.localScreenSharing ? 'Switch Source' : 'Start Streaming'}
-              </button>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
+                  <input
+                    type="checkbox"
+                    checked={captureSystemAudio}
+                    onChange={(e) => setCaptureSystemAudio(e.target.checked)}
+                  />
+                  {shareTab === 'window'
+                    ? 'Application Audio Only'
+                    : 'System Audio (Excludes NullMesh)'}
+                </label>
+
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => startShareWith(activeSource)}
+                >
+                  <MonitorUp size={15} />
+                  {state.localScreenSharing ? 'Switch Source' : 'Start Streaming'}
+                </button>
+              </div>
             </div>
           </div>
         ) : (
@@ -554,6 +557,32 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                     />
                     Noise Suppression
                   </label>
+                  <label
+                    style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+                    title="Requests OS/Chromium AI voice isolation + high-pass & keyboard-click suppression"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={audioConfig.voiceIsolation}
+                      onChange={(e) =>
+                        void onUpdateAudioConfig({ voiceIsolation: e.target.checked })
+                      }
+                    />
+                    Voice Isolation (OS / Neural)
+                  </label>
+                  <label
+                    style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+                    title="Blocks short keyboard clicks and sub-bass breath puffs while keeping voice clear"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={audioConfig.smartNoiseGate}
+                      onChange={(e) =>
+                        void onUpdateAudioConfig({ smartNoiseGate: e.target.checked })
+                      }
+                    />
+                    Smart Keyboard &amp; Breath Filter
+                  </label>
                   <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     <input
                       type="checkbox"
@@ -654,11 +683,76 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
 
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                   <div className="field-group" style={{ gridColumn: '1 / -1' }}>
-                    <label className="field-label">
-                      VAD Threshold (
-                      {audioConfig.vadThresholdDb <= -64 ? 'Open Mic' : `${audioConfig.vadThresholdDb} dB`}{' '}
-                      · Live {state.localMicDb} dB)
-                    </label>
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 8,
+                        marginBottom: 4,
+                      }}
+                    >
+                      <label className="field-label" style={{ marginBottom: 0 }}>
+                        Mic Sensitivity / Voice Gate (
+                        {audioConfig.vadThresholdDb <= -64
+                          ? 'Open Mic'
+                          : `${audioConfig.vadThresholdDb} dB`}{' '}
+                        · Live {state.localMicDb} dB)
+                      </label>
+                      <span
+                        className={`pill ${
+                          audioConfig.vadThresholdDb <= -64
+                            ? 'pill-cyan'
+                            : state.localSpeaking
+                              ? 'pill-green'
+                              : ''
+                        }`}
+                        style={{ fontSize: 10.5 }}
+                      >
+                        {audioConfig.vadThresholdDb <= -64
+                          ? 'Open Mic'
+                          : state.localSpeaking
+                            ? 'Transmitting'
+                            : 'Gated (Blocked)'}
+                      </span>
+                    </div>
+
+                    <div
+                      style={{
+                        position: 'relative',
+                        height: 10,
+                        borderRadius: 999,
+                        background: 'rgba(255, 255, 255, 0.08)',
+                        overflow: 'hidden',
+                        marginBottom: 6,
+                      }}
+                    >
+                      <div
+                        style={{
+                          height: '100%',
+                          width: `${Math.max(0, Math.min(100, ((state.localMicDb + 65) / 50) * 100))}%`,
+                          background: state.localSpeaking
+                            ? 'linear-gradient(90deg, #22c55e, #06b6d4)'
+                            : 'rgba(148, 163, 184, 0.45)',
+                          transition: 'width 60ms linear',
+                        }}
+                      />
+                      {audioConfig.vadThresholdDb > -64 && (
+                        <div
+                          title={`Gate threshold: ${audioConfig.vadThresholdDb} dB`}
+                          style={{
+                            position: 'absolute',
+                            top: 0,
+                            bottom: 0,
+                            left: `${Math.max(0, Math.min(100, ((audioConfig.vadThresholdDb + 65) / 50) * 100))}%`,
+                            width: 2,
+                            background: '#ffffff',
+                            boxShadow: '0 0 6px #38bdf8',
+                          }}
+                        />
+                      )}
+                    </div>
+
                     <input
                       type="range"
                       min={-65}
@@ -668,6 +762,25 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                         void onUpdateAudioConfig({ vadThresholdDb: Number(e.target.value) })
                       }
                     />
+
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
+                      {[
+                        { label: 'Open Mic (-65)', db: -65 },
+                        { label: 'Sensitive (-52)', db: -52 },
+                        { label: 'Balanced · Anti-Breath (-44)', db: -44 },
+                        { label: 'Strict · Loud Keyboard (-36)', db: -36 },
+                      ].map((preset) => (
+                        <button
+                          key={preset.db}
+                          type="button"
+                          className={`btn ${audioConfig.vadThresholdDb === preset.db ? 'btn-primary' : 'btn-secondary'}`}
+                          style={{ padding: '3px 8px', fontSize: 10.5 }}
+                          onClick={() => void onUpdateAudioConfig({ vadThresholdDb: preset.db })}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
 
                   {(

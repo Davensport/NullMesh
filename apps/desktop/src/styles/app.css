@@ -1077,11 +1077,47 @@ textarea {
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.7);
 }
 
+.modal-card.share-picker-modal {
+  max-height: min(88vh, 680px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 18px 20px;
+}
+
+.share-picker-shell {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
 .source-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
   gap: 10px;
   margin: 10px 0 16px;
+}
+
+.source-grid.scrollable {
+  flex: 1 1 auto;
+  min-height: 120px;
+  overflow-y: auto;
+  padding-right: 4px;
+  align-content: start;
+  margin: 8px 0 10px;
+}
+
+.share-picker-footer {
+  flex-shrink: 0;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 10px;
+  margin-top: 2px;
 }
 
 .share-tabs {

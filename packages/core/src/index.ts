@@ -137,12 +137,22 @@ export {
   MIN_PASSPHRASE_LENGTH,
   PBKDF2_ITERATIONS,
   RELAY_TAG_WINDOW_SEC,
+  GUEST_PASS_URI_PREFIX,
+  DEFAULT_GUEST_PASS_TTL_MS,
   DEFAULT_NOSTR_RELAYS,
   generateStrongPassphrase,
   deriveSecretFromPassphrase,
   getRelaySlotIndex,
   deriveRotatingRelayTag,
   deriveRelaySubscriptionTags,
+  isGuestPassUri,
+  deriveGuestSignalingKeyBytes,
+  importGuestSignalingKey,
+  computeGuestPassMac,
+  verifyGuestPassMac,
+  createPermanentGuestPassUri,
+  parsePermanentGuestPassUri,
+  type PermanentGuestPass,
 } from './crypto/permanentRoom.js';
 
 export {

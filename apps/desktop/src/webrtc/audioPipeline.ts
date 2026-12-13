@@ -5,11 +5,91 @@ export interface AudioPipelineConfig {
   outputDeviceId?: string;
   profileId: AudioProfileId;
   noiseSuppression: boolean;
+  voiceIsolation: boolean;
+  smartNoiseGate: boolean;
   echoCancellation: boolean;
   autoGainControl: boolean;
   transmissionMode: 'vad' | 'ptt';
   vadThresholdDb: number; // -65 .. -15 dB (-65 = open mic)
   voiceCompressorEnabled: boolean;
+}
+
+export interface SmartVoiceFrameMetrics {
+  broadbandDb: number;
+  voiceBandDb: number;
+  lowRumbleDb: number;
+  highClickDb: number;
+  isSpeechCandidate: boolean;
+}
+
+function bandLevelDb(
+  freqDb: Float32Array,
+  sampleRate: number,
+  minHz: number,
+  maxHz: number
+): number {
+  if (freqDb.length === 0 || sampleRate <= 0) return -100;
+  const nyquist = sampleRate / 2;
+  const hzPerBin = nyquist / freqDb.length;
+  const startBin = Math.max(0, Math.floor(minHz / hzPerBin));
+  const endBin = Math.min(freqDb.length - 1, Math.ceil(maxHz / hzPerBin));
+  if (endBin < startBin) return -100;
+
+  let powerSum = 0;
+  for (let i = startBin; i <= endBin; i++) {
+    const db = freqDb[i]!;
+    if (Number.isFinite(db) && db > -110) {
+      powerSum += Math.pow(10, db / 10);
+    }
+  }
+  if (powerSum <= 1e-12) return -100;
+  return Math.min(0, Math.max(-100, 10 * Math.log10(powerSum)));
+}
+
+/**
+ * Discriminates human speech (180-3400 Hz) from sub-bass breath puffs / desk
+ * thumps (<140 Hz) and high-frequency mechanical keyboard clicks (4.2-14 kHz).
+ */
+export function evaluateSmartVoiceFrame(
+  timeDomain: Float32Array,
+  freqDb: Float32Array,
+  sampleRate: number,
+  thresholdDb: number,
+  smartNoiseGate: boolean
+): SmartVoiceFrameMetrics {
+  let sum = 0;
+  for (let i = 0; i < timeDomain.length; i++) {
+    const s = timeDomain[i]!;
+    sum += s * s;
+  }
+  const rms = timeDomain.length > 0 ? Math.sqrt(sum / timeDomain.length) : 0;
+  const broadbandDb = rms > 1e-6 ? Math.max(-100, 20 * Math.log10(rms)) : -100;
+
+  const voiceBandDb = bandLevelDb(freqDb, sampleRate, 180, 3400);
+  const lowRumbleDb = bandLevelDb(freqDb, sampleRate, 20, 140);
+  const highClickDb = bandLevelDb(freqDb, sampleRate, 4200, 14000);
+
+  if (!smartNoiseGate) {
+    return {
+      broadbandDb,
+      voiceBandDb,
+      lowRumbleDb,
+      highClickDb,
+      isSpeechCandidate: broadbandDb >= thresholdDb,
+    };
+  }
+
+  const effectiveDb = Math.min(broadbandDb, voiceBandDb + 6);
+  const isClickDominant = highClickDb > voiceBandDb + 5 && broadbandDb < thresholdDb + 16;
+  const isRumbleDominant = lowRumbleDb > voiceBandDb + 8 && broadbandDb < thresholdDb + 14;
+
+  return {
+    broadbandDb,
+    voiceBandDb,
+    lowRumbleDb,
+    highClickDb,
+    isSpeechCandidate: effectiveDb >= thresholdDb && !isClickDominant && !isRumbleDominant,
+  };
 }
 
 export type RemoteAudioKind = 'voice' | 'stream' | 'music';
@@ -29,14 +109,16 @@ interface RemoteAudioGraph {
   webAudioMode: 'none' | 'direct' | 'compressed';
 }
 
-const VAD_HANGOVER_MS = 350;
+const VAD_HANGOVER_MS = 380;
+const GATE_SAMPLE_INTERVAL_MS = 25;
+const SPEECH_ATTACK_FRAMES = 2;
 
 /**
  * Native-track WebRTC + WebAudio pipeline:
  *  - Sends the direct raw getUserMedia MediaStreamTrack to RTCPeerConnection
  *    so hardware/WebRTC AEC, NS, AGC, and Opus work without AudioContext clock drift.
- *  - Side-chain AnalyserNode meters dB levels and controls `track.enabled` with
- *    a smooth 350ms hangover hold (eliminating rhythmic VAD gate clicks).
+ *  - Side-chain AnalyserNode meters voice-band vs rumble/click FFT energy every 25ms
+ *    and controls `track.enabled` with 2-frame speech confirmation + 380ms hangover.
  *  - Per-peer WebAudio playback graph with 0% - 200% gain, soft 40ms fade-in,
  *    and master Deafen mute.
  */
@@ -52,15 +134,20 @@ export class AudioPipeline {
   private micTestEnabled = false;
 
   private micAnalyseBuf: Float32Array<ArrayBuffer> | null = null;
+  private micFreqBuf: Float32Array<ArrayBuffer> | null = null;
+  private gateTimer: number | null = null;
+  private consecutiveSpeechFrames = 0;
   private readonly remotePeers = new Map<string, RemoteAudioGraph>();
 
   private config: AudioPipelineConfig = {
     profileId: 'voice-clean',
     noiseSuppression: AUDIO_PROFILES['voice-clean'].defaultNoiseSuppression,
+    voiceIsolation: true,
+    smartNoiseGate: true,
     echoCancellation: AUDIO_PROFILES['voice-clean'].defaultEchoCancellation,
     autoGainControl: AUDIO_PROFILES['voice-clean'].defaultAutoGainControl,
     transmissionMode: 'vad',
-    vadThresholdDb: -65,
+    vadThresholdDb: -44,
     voiceCompressorEnabled: true,
   };
 
@@ -142,13 +229,15 @@ export class AudioPipeline {
       this.meterStream = null;
     }
     this.disconnectMicMonitor();
+    this.stopGateTimer();
+    this.consecutiveSpeechFrames = 0;
     if (this.micSource) {
       this.micSource.disconnect();
       this.micSource = null;
     }
 
     const isMusicMode = this.config.profileId !== 'voice-clean';
-    const constraints: MediaTrackConstraints = {
+    const baseConstraints: MediaTrackConstraints = {
       channelCount: isMusicMode ? { ideal: 2 } : { ideal: 1 },
       sampleRate: { ideal: 48000 },
       noiseSuppression: this.config.noiseSuppression,
@@ -156,13 +245,32 @@ export class AudioPipeline {
       autoGainControl: this.config.autoGainControl,
     };
     if (this.config.inputDeviceId) {
-      constraints.deviceId = { exact: this.config.inputDeviceId };
+      baseConstraints.deviceId = { exact: this.config.inputDeviceId };
     }
 
-    this.rawMicStream = await navigator.mediaDevices.getUserMedia({
-      audio: constraints,
-      video: false,
-    });
+    const enhancedConstraints =
+      this.config.noiseSuppression && this.config.voiceIsolation && !isMusicMode
+        ? ({
+            ...baseConstraints,
+            voiceIsolation: true,
+            googNoiseSuppression: true,
+            googNoiseSuppression2: true,
+            googHighpassFilter: true,
+            googTypingNoiseDetection: true,
+          } as MediaTrackConstraints)
+        : baseConstraints;
+
+    try {
+      this.rawMicStream = await navigator.mediaDevices.getUserMedia({
+        audio: enhancedConstraints,
+        video: false,
+      });
+    } catch {
+      this.rawMicStream = await navigator.mediaDevices.getUserMedia({
+        audio: baseConstraints,
+        video: false,
+      });
+    }
 
     const track = this.rawMicStream.getAudioTracks()[0]!;
     // Side-chain cloned track for metering so muting/gating `track.enabled` never deadlocks the analyser
@@ -172,7 +280,9 @@ export class AudioPipeline {
     this.micSource = ctx.createMediaStreamSource(this.meterStream);
     this.micAnalyser = ctx.createAnalyser();
     this.micAnalyser.fftSize = 1024;
+    this.micAnalyser.smoothingTimeConstant = 0.25;
     this.micAnalyseBuf = new Float32Array(new ArrayBuffer(this.micAnalyser.fftSize * 4));
+    this.micFreqBuf = new Float32Array(new ArrayBuffer(this.micAnalyser.frequencyBinCount * 4));
     this.micSource.connect(this.micAnalyser);
 
     if (this.config.outputDeviceId) {
@@ -185,9 +295,24 @@ export class AudioPipeline {
 
     // Keep track open initially during startup hangover window so initial speech isn't clipped
     this.lastAboveThresholdMs = Date.now();
-    this.applyGateState();
+    this.sampleLocalMicGate();
+    this.startGateTimer();
 
     return track;
+  }
+
+  private startGateTimer(): void {
+    this.stopGateTimer();
+    this.gateTimer = globalThis.setInterval(() => {
+      this.sampleLocalMicGate();
+    }, GATE_SAMPLE_INTERVAL_MS) as unknown as number;
+  }
+
+  private stopGateTimer(): void {
+    if (this.gateTimer !== null) {
+      globalThis.clearInterval(this.gateTimer);
+      this.gateTimer = null;
+    }
   }
 
   isMicTestEnabled(): boolean {
@@ -246,6 +371,8 @@ export class AudioPipeline {
       (patch.inputDeviceId !== undefined && patch.inputDeviceId !== this.config.inputDeviceId) ||
       (patch.noiseSuppression !== undefined &&
         patch.noiseSuppression !== this.config.noiseSuppression) ||
+      (patch.voiceIsolation !== undefined &&
+        patch.voiceIsolation !== this.config.voiceIsolation) ||
       (patch.echoCancellation !== undefined &&
         patch.echoCancellation !== this.config.echoCancellation) ||
       (patch.autoGainControl !== undefined &&
@@ -330,6 +457,42 @@ export class AudioPipeline {
     return rms > 1e-6 ? Math.max(-100, 20 * Math.log10(rms)) : -100;
   }
 
+  private sampleLocalMicGate(): void {
+    if (!this.micAnalyser || !this.micAnalyseBuf) return;
+    this.micAnalyser.getFloatTimeDomainData(this.micAnalyseBuf);
+
+    const now = Date.now();
+    let isSpeechCandidate = false;
+
+    if (this.micFreqBuf && this.ctx) {
+      this.micAnalyser.getFloatFrequencyData(this.micFreqBuf);
+      const metrics = evaluateSmartVoiceFrame(
+        this.micAnalyseBuf,
+        this.micFreqBuf,
+        this.ctx.sampleRate,
+        this.config.vadThresholdDb,
+        this.config.smartNoiseGate
+      );
+      this.localLevelDb = metrics.broadbandDb;
+      isSpeechCandidate = metrics.isSpeechCandidate;
+    } else {
+      this.localLevelDb = this.computeRmsDb(this.micAnalyser, this.micAnalyseBuf);
+      isSpeechCandidate = this.localLevelDb >= this.config.vadThresholdDb;
+    }
+
+    if (isSpeechCandidate) {
+      this.consecutiveSpeechFrames += 1;
+      const requiredFrames = this.config.smartNoiseGate ? SPEECH_ATTACK_FRAMES : 1;
+      if (this.localSpeaking || this.consecutiveSpeechFrames >= requiredFrames) {
+        this.lastAboveThresholdMs = now;
+      }
+    } else {
+      this.consecutiveSpeechFrames = 0;
+    }
+
+    this.applyGateState();
+  }
+
   private applyGateState(): void {
     const now = Date.now();
     let open = false;
@@ -340,9 +503,6 @@ export class AudioPipeline {
         // Open Mic at minimum slider value
         open = true;
       } else {
-        if (this.localLevelDb >= this.config.vadThresholdDb) {
-          this.lastAboveThresholdMs = now;
-        }
         open = now - this.lastAboveThresholdMs <= VAD_HANGOVER_MS;
       }
     }
@@ -358,10 +518,7 @@ export class AudioPipeline {
    * Samples local VAD level + remote peer speaking levels (call at ~50-80ms).
    */
   tickMeters(): { localSpeaking: boolean; localDb: number; peerSpeaking: Record<string, boolean> } {
-    if (this.micAnalyser && this.micAnalyseBuf) {
-      this.localLevelDb = this.computeRmsDb(this.micAnalyser, this.micAnalyseBuf);
-      this.applyGateState();
-    }
+    this.sampleLocalMicGate();
 
     const peerSpeaking: Record<string, boolean> = {};
     for (const graph of this.remotePeers.values()) {
@@ -603,6 +760,8 @@ export class AudioPipeline {
   }
 
   destroy(): void {
+    this.stopGateTimer();
+    this.micFreqBuf = null;
     for (const key of Array.from(this.remotePeers.keys())) {
       this.detachGraphKey(key);
     }

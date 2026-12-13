@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_NOSTR_RELAYS,
+  GUEST_PASS_URI_PREFIX,
   RELAY_TAG_WINDOW_SEC,
   buildOtpAuthUri,
   computeTotpCode,
+  createPermanentGuestPassUri,
   createSignedNostrEvent,
+  deriveGuestSignalingKeyBytes,
   deriveRelaySubscriptionTags,
   deriveRotatingRelayTag,
   deriveSecretFromPassphrase,
@@ -12,8 +15,12 @@ import {
   generateStrongPassphrase,
   generateTotpSecretBase32,
   getPublicKeyHex,
+  isGuestPassUri,
+  parsePermanentGuestPassUri,
   signBip340Hex,
+  toBase64Url,
   verifyBip340Hex,
+  verifyGuestPassMac,
   verifyTotpCode,
 } from '../src/index.js';
 
@@ -141,5 +148,44 @@ describe('BIP-340 Schnorr & NIP-01 Nostr Event Signing', () => {
     expect(ev.id).toMatch(/^[a-f0-9]{64}$/);
     expect(ev.sig).toMatch(/^[a-f0-9]{128}$/);
     expect(await verifyBip340Hex(ev.id, ev.pubkey, ev.sig)).toBe(true);
+  });
+});
+
+describe('1-Time Permanent Room Guest Pass', () => {
+  it('mints and verifies a 1-time guest pass without leaking the permanent secret or passphrase', async () => {
+    const passphrase = 'amber-falcon-quartz-drift';
+    const roomSecret = await deriveSecretFromPassphrase(passphrase, 'JBSWY3DPEHPK3PXP');
+    const nowMs = 1_750_000_000_000;
+
+    const { uri, pass } = await createPermanentGuestPassUri({
+      roomSecret,
+      roomName: 'Toxic',
+      ttlMs: 15 * 60_000,
+      nowMs,
+    });
+
+    expect(uri.startsWith(GUEST_PASS_URI_PREFIX)).toBe(true);
+    expect(isGuestPassUri(uri)).toBe(true);
+    expect(uri).not.toContain(passphrase);
+    expect(uri).not.toContain(roomSecret.toBase64Url());
+
+    const parsed = parsePermanentGuestPassUri(uri);
+    expect(parsed).toEqual(pass);
+    expect(parsed.n).toBe('Toxic');
+    expect(parsed.exp).toBe(nowMs + 15 * 60_000);
+    expect(await verifyGuestPassMac(roomSecret, parsed.id, parsed.exp, parsed.mac)).toBe(true);
+
+    // Derive guest signaling key from roomSecret matches parsed.sk
+    const expectedSk = await deriveGuestSignalingKeyBytes(roomSecret, parsed.id, parsed.exp);
+    expect(toBase64Url(expectedSk)).toBe(parsed.sk);
+    expectedSk.fill(0);
+
+    // Tampering with expiry or pass id must fail MAC verification
+    expect(await verifyGuestPassMac(roomSecret, parsed.id, parsed.exp + 1, parsed.mac)).toBe(false);
+    expect(await verifyGuestPassMac(roomSecret, '0000000000000000', parsed.exp, parsed.mac)).toBe(
+      false
+    );
+
+    roomSecret.zeroize();
   });
 });

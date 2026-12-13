@@ -16,6 +16,11 @@ export type BlindSignalingPayload =
       requestReply?: boolean;
       totpCode?: string;
       clientInstanceId?: string;
+      guestSframeKey?: {
+        epoch: number;
+        keyB64: string;
+        saltB64: string;
+      };
     }
   | {
       kind: 'sdp';
@@ -32,6 +37,12 @@ export type BlindSignalingPayload =
         sdpMLineIndex?: number | null;
         usernameFragment?: string | null;
       } | null;
+    }
+  | {
+      kind: 'guest-epoch-key';
+      epoch: number;
+      keyB64: string;
+      saltB64: string;
     }
   | {
       kind: 'bye';

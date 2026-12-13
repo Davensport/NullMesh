@@ -26,6 +26,8 @@ export interface LocalPreferences {
   transmissionMode?: 'vad' | 'ptt';
   vadThresholdDb?: number;
   noiseSuppression?: boolean;
+  voiceIsolation?: boolean;
+  smartNoiseGate?: boolean;
   echoCancellation?: boolean;
   autoGainControl?: boolean;
   pttAccelerator?: string;
@@ -140,6 +142,8 @@ export function sanitizeLocalPreferences(raw: unknown): LocalPreferences {
   if (vadThresholdDb !== undefined) out.vadThresholdDb = vadThresholdDb;
 
   if (typeof src.noiseSuppression === 'boolean') out.noiseSuppression = src.noiseSuppression;
+  if (typeof src.voiceIsolation === 'boolean') out.voiceIsolation = src.voiceIsolation;
+  if (typeof src.smartNoiseGate === 'boolean') out.smartNoiseGate = src.smartNoiseGate;
   if (typeof src.echoCancellation === 'boolean') out.echoCancellation = src.echoCancellation;
   if (typeof src.autoGainControl === 'boolean') out.autoGainControl = src.autoGainControl;
 

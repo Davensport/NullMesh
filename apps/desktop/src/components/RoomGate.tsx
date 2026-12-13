@@ -32,6 +32,7 @@ import {
   generateStrongPassphrase,
   generateTotpSecretBase32,
   getTotpSecondsRemaining,
+  isGuestPassUri,
   verifyTotpCode,
   type AudioProfileId,
   type PlatformCaptureInfo,
@@ -245,7 +246,9 @@ export const RoomGate: React.FC<RoomGateProps> = ({
       if (!window.nullmeshAPI?.isElectron) return;
       try {
         const text = (await window.nullmeshAPI.readClipboardText()).trim();
-        setClipboardInvite(text.startsWith('nullmesh://join') ? text : null);
+        setClipboardInvite(
+          text.startsWith('nullmesh://join') || isGuestPassUri(text) ? text : null
+        );
       } catch {
         // ignore
       }
@@ -472,6 +475,8 @@ export const RoomGate: React.FC<RoomGateProps> = ({
       inputDeviceId: inputDeviceId || undefined,
       outputDeviceId: outputDeviceId || undefined,
       noiseSuppression: savedPrefs?.noiseSuppression,
+      voiceIsolation: savedPrefs?.voiceIsolation,
+      smartNoiseGate: savedPrefs?.smartNoiseGate,
       echoCancellation: savedPrefs?.echoCancellation,
       autoGainControl: savedPrefs?.autoGainControl,
       voiceCompressorEnabled: savedPrefs?.voiceCompressorEnabled,
@@ -506,11 +511,37 @@ export const RoomGate: React.FC<RoomGateProps> = ({
 
   const submit = async (createNew: boolean, explicitInvite?: string) => {
     stopMicTest();
+    const targetInvite = createNew ? undefined : (explicitInvite ?? inviteInput).trim();
+    if (!createNew && targetInvite && isGuestPassUri(targetInvite)) {
+      await onJoinOrCreate({
+        displayName,
+        signalingUrl,
+        roomMode: 'permanent',
+        guestPassUri: targetInvite,
+        iceServers: buildIceServers(),
+        maxScreenSlots,
+        preferredCodec,
+        screenPresetId,
+        audioProfileId,
+        uplinkCapKbps,
+        inputDeviceId: inputDeviceId || undefined,
+        outputDeviceId: outputDeviceId || undefined,
+        noiseSuppression: savedPrefs?.noiseSuppression,
+        voiceIsolation: savedPrefs?.voiceIsolation,
+        smartNoiseGate: savedPrefs?.smartNoiseGate,
+        echoCancellation: savedPrefs?.echoCancellation,
+        autoGainControl: savedPrefs?.autoGainControl,
+        voiceCompressorEnabled: savedPrefs?.voiceCompressorEnabled,
+        transmissionMode: savedPrefs?.transmissionMode,
+        vadThresholdDb: savedPrefs?.vadThresholdDb,
+      });
+      return;
+    }
     await onJoinOrCreate({
       displayName,
       signalingUrl,
       roomMode: 'ephemeral',
-      inviteInput: createNew ? undefined : (explicitInvite ?? inviteInput),
+      inviteInput: targetInvite,
       publicOnline,
       iceServers: buildIceServers(),
       maxScreenSlots,
@@ -521,6 +552,8 @@ export const RoomGate: React.FC<RoomGateProps> = ({
       inputDeviceId: inputDeviceId || undefined,
       outputDeviceId: outputDeviceId || undefined,
       noiseSuppression: savedPrefs?.noiseSuppression,
+      voiceIsolation: savedPrefs?.voiceIsolation,
+      smartNoiseGate: savedPrefs?.smartNoiseGate,
       echoCancellation: savedPrefs?.echoCancellation,
       autoGainControl: savedPrefs?.autoGainControl,
       voiceCompressorEnabled: savedPrefs?.voiceCompressorEnabled,
@@ -697,7 +730,11 @@ export const RoomGate: React.FC<RoomGateProps> = ({
               fontSize: 12,
             }}
           >
-            <span>Copied `nullmesh://join` invite link detected</span>
+            <span>
+              {isGuestPassUri(clipboardInvite)
+                ? 'Copied 1-time Guest Pass detected'
+                : 'Copied `nullmesh://join` invite link detected'}
+            </span>
             <button
               type="button"
               className="btn btn-primary"
@@ -706,7 +743,7 @@ export const RoomGate: React.FC<RoomGateProps> = ({
               onClick={() => void submit(false, clipboardInvite)}
             >
               <ClipboardPaste size={12} />
-              Join Link
+              {isGuestPassUri(clipboardInvite) ? 'Join as Guest' : 'Join Link'}
             </button>
           </div>
         )}
@@ -1514,7 +1551,7 @@ export const RoomGate: React.FC<RoomGateProps> = ({
                           className="text-input"
                           value={inviteInput}
                           onChange={(e) => setInviteInput(e.target.value)}
-                          placeholder="Or paste nullmesh://join?... invite link"
+                          placeholder="Or paste nullmesh://join?... or nullmesh://guest#... pass"
                         />
                         <button
                           type="button"

@@ -1,11 +1,14 @@
-import { ZeroizeBuffer } from '../memory/zeroize.js';
+import { ZeroizeBuffer, fromBase64Url, toBase64Url } from '../memory/zeroize.js';
 import { base32ToBytes, bytesToBase32 } from './totp.js';
 
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 
 export const MIN_PASSPHRASE_LENGTH = 6;
 export const PBKDF2_ITERATIONS = 310_000;
 export const RELAY_TAG_WINDOW_SEC = 900;
+export const GUEST_PASS_URI_PREFIX = 'nullmesh://guest#';
+export const DEFAULT_GUEST_PASS_TTL_MS = 15 * 60_000;
 
 export const DEFAULT_NOSTR_RELAYS = [
   'wss://nos.lol',
@@ -193,5 +196,220 @@ export async function deriveRelaySubscriptionTags(
     slotIndex,
     currentTag,
     tags: [prevTag, currentTag, nextTag],
+  };
+}
+
+export interface PermanentGuestPass {
+  v: 1;
+  n: string;
+  id: string;
+  exp: number;
+  t: [string, string];
+  sk: string;
+  mac: string;
+  r?: string[];
+}
+
+export function isGuestPassUri(input: string): boolean {
+  return input.trim().startsWith(GUEST_PASS_URI_PREFIX);
+}
+
+export async function deriveGuestSignalingKeyBytes(
+  roomSecret: ZeroizeBuffer,
+  passId: string,
+  expiresAtMs: number
+): Promise<Uint8Array> {
+  const hkdfKey = await globalThis.crypto.subtle.importKey(
+    'raw',
+    toArrayBuffer(roomSecret.view()),
+    'HKDF',
+    false,
+    ['deriveBits']
+  );
+  const info = textEncoder.encode(`${passId}:${expiresAtMs}`);
+  const bits = await globalThis.crypto.subtle.deriveBits(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: toArrayBuffer(textEncoder.encode('nullmesh-guest-sig-v1')),
+      info: toArrayBuffer(info),
+    },
+    hkdfKey,
+    256
+  );
+  info.fill(0);
+  return new Uint8Array(bits);
+}
+
+export async function importGuestSignalingKey(rawKeyBytes: Uint8Array): Promise<CryptoKey> {
+  return globalThis.crypto.subtle.importKey(
+    'raw',
+    toArrayBuffer(rawKeyBytes),
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+export async function computeGuestPassMac(
+  roomSecret: ZeroizeBuffer,
+  passId: string,
+  expiresAtMs: number
+): Promise<string> {
+  const hmacKey = await globalThis.crypto.subtle.importKey(
+    'raw',
+    toArrayBuffer(roomSecret.view()),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const data = textEncoder.encode(`nullmesh-guest-auth-v1:${passId}:${expiresAtMs}`);
+  const sig = new Uint8Array(
+    await globalThis.crypto.subtle.sign('HMAC', hmacKey, toArrayBuffer(data))
+  );
+  return toBase64Url(sig.subarray(0, 16));
+}
+
+export async function verifyGuestPassMac(
+  roomSecret: ZeroizeBuffer,
+  passId: string,
+  expiresAtMs: number,
+  mac: string
+): Promise<boolean> {
+  if (!passId || !Number.isFinite(expiresAtMs) || !mac) return false;
+  let actualBytes: Uint8Array;
+  try {
+    actualBytes = fromBase64Url(mac);
+  } catch {
+    return false;
+  }
+  const expectedMac = await computeGuestPassMac(roomSecret, passId, expiresAtMs);
+  const expectedBytes = fromBase64Url(expectedMac);
+  if (actualBytes.byteLength !== expectedBytes.byteLength) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < expectedBytes.byteLength; i++) {
+    diff |= actualBytes[i]! ^ expectedBytes[i]!;
+  }
+  return diff === 0;
+}
+
+export async function createPermanentGuestPassUri(opts: {
+  roomSecret: ZeroizeBuffer;
+  roomName?: string;
+  ttlMs?: number;
+  relays?: string[];
+  nowMs?: number;
+}): Promise<{ uri: string; pass: PermanentGuestPass }> {
+  const nowMs = opts.nowMs ?? Date.now();
+  const ttlMs = opts.ttlMs ?? DEFAULT_GUEST_PASS_TTL_MS;
+  const exp = nowMs + ttlMs;
+  const idBytes = new Uint8Array(8);
+  globalThis.crypto.getRandomValues(idBytes);
+  const id = bytesToHex(idBytes);
+
+  const slotIndex = getRelaySlotIndex(nowMs);
+  const [tagCurrent, tagNext, skBytes, mac] = await Promise.all([
+    deriveRotatingRelayTag(opts.roomSecret, slotIndex),
+    deriveRotatingRelayTag(opts.roomSecret, slotIndex + 1),
+    deriveGuestSignalingKeyBytes(opts.roomSecret, id, exp),
+    computeGuestPassMac(opts.roomSecret, id, exp),
+  ]);
+
+  const sk = toBase64Url(skBytes);
+  skBytes.fill(0);
+
+  const cleanRelays = opts.relays?.map((u) => u.trim()).filter(Boolean);
+  const isDefaultRelays =
+    !cleanRelays ||
+    (cleanRelays.length === DEFAULT_NOSTR_RELAYS.length &&
+      cleanRelays.every((u, idx) => u === DEFAULT_NOSTR_RELAYS[idx]));
+
+  const pass: PermanentGuestPass = {
+    v: 1,
+    n: (opts.roomName?.trim() || 'Guest Room').slice(0, 48),
+    id,
+    exp,
+    t: [tagCurrent, tagNext],
+    sk,
+    mac,
+    ...(!isDefaultRelays && cleanRelays && cleanRelays.length > 0 ? { r: cleanRelays } : {}),
+  };
+
+  const jsonBytes = textEncoder.encode(JSON.stringify(pass));
+  const uri = `${GUEST_PASS_URI_PREFIX}${toBase64Url(jsonBytes)}`;
+  return { uri, pass };
+}
+
+export function parsePermanentGuestPassUri(input: string): PermanentGuestPass {
+  const trimmed = input.trim();
+  if (!trimmed.startsWith(GUEST_PASS_URI_PREFIX)) {
+    throw new Error('Invalid NullMesh guest pass URI prefix');
+  }
+  const encoded = trimmed.slice(GUEST_PASS_URI_PREFIX.length);
+  if (!encoded || !/^[A-Za-z0-9_-]+$/.test(encoded)) {
+    throw new Error('Malformed NullMesh guest pass token');
+  }
+  let parsed: unknown;
+  try {
+    const raw = fromBase64Url(encoded);
+    parsed = JSON.parse(textDecoder.decode(raw));
+  } catch {
+    throw new Error('Corrupted NullMesh guest pass payload');
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Invalid NullMesh guest pass object');
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (
+    obj.v !== 1 ||
+    typeof obj.n !== 'string' ||
+    typeof obj.id !== 'string' ||
+    !/^[a-f0-9]{8,32}$/.test(obj.id) ||
+    typeof obj.exp !== 'number' ||
+    !Number.isFinite(obj.exp) ||
+    obj.exp <= 0 ||
+    !Array.isArray(obj.t) ||
+    obj.t.length !== 2 ||
+    typeof obj.t[0] !== 'string' ||
+    !obj.t[0] ||
+    typeof obj.t[1] !== 'string' ||
+    !obj.t[1] ||
+    typeof obj.sk !== 'string' ||
+    typeof obj.mac !== 'string'
+  ) {
+    throw new Error('Incomplete or invalid NullMesh guest pass fields');
+  }
+
+  const skBytes = fromBase64Url(obj.sk);
+  const macBytes = fromBase64Url(obj.mac);
+  const validLengths = skBytes.byteLength === 32 && macBytes.byteLength === 16;
+  skBytes.fill(0);
+  if (!validLengths) {
+    throw new Error('Invalid key or signature length in NullMesh guest pass');
+  }
+
+  let relays: string[] | undefined;
+  if (obj.r !== undefined) {
+    if (!Array.isArray(obj.r)) {
+      throw new Error('Invalid relay list in NullMesh guest pass');
+    }
+    relays = obj.r.filter(
+      (u): u is string =>
+        typeof u === 'string' && (u.startsWith('wss://') || u.startsWith('ws://'))
+    );
+  }
+
+  return {
+    v: 1,
+    n: obj.n,
+    id: obj.id,
+    exp: obj.exp,
+    t: [obj.t[0], obj.t[1]],
+    sk: obj.sk,
+    mac: obj.mac,
+    ...(relays && relays.length > 0 ? { r: relays } : {}),
   };
 }

@@ -28,6 +28,7 @@ import {
   Plus,
   KeyRound,
   Smartphone,
+  UserPlus,
 } from 'lucide-react';
 import {
   VIDEO_PRESETS,
@@ -70,6 +71,7 @@ interface VoiceSidebarProps {
   onPanicWipe: () => void;
   onReconnect?: () => void;
   onCopyPermanentPassphrase?: () => Promise<boolean> | boolean;
+  onCreateGuestPass?: () => Promise<boolean>;
   onRenameDisplayName?: (name: string) => Promise<void>;
   updateInfo?: {
     updateAvailable: boolean;
@@ -107,6 +109,7 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
   onPanicWipe,
   onReconnect,
   onCopyPermanentPassphrase,
+  onCreateGuestPass,
   onRenameDisplayName,
   updateInfo,
   customSoundClips = [],
@@ -118,6 +121,7 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
   onSoundboardMuteToggle,
 }) => {
   const [copied, setCopied] = useState(false);
+  const [guestCopied, setGuestCopied] = useState(false);
   const [copiedUri, setCopiedUri] = useState(false);
   const [liveTotpCode, setLiveTotpCode] = useState('------');
   const [totpRemainingSec, setTotpRemainingSec] = useState(30);
@@ -248,36 +252,66 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
 
         {state.roomMode === 'permanent' ? (
           <>
-            <div className="invite-box">
-              <span
-                className="invite-text"
-                style={{ display: 'flex', alignItems: 'center', gap: 5 }}
-                title={`Permanent room via ${state.nostrRelaysConnected}/${state.nostrRelaysTotal} ephemeral relays`}
-              >
-                <KeyRound size={12} color="#5fe094" />
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {state.permanentRoomName || 'Permanent Room'}
-                </span>
-                <span className="pill" style={{ fontSize: 10, padding: '1px 5px' }}>
-                  Relays {state.nostrRelaysConnected}/{state.nostrRelaysTotal}
-                </span>
-              </span>
-              {onCopyPermanentPassphrase && (
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  style={{ padding: '4px 8px', fontSize: 11, whiteSpace: 'nowrap' }}
-                  onClick={async () => {
-                    const ok = await onCopyPermanentPassphrase();
-                    if (ok) {
-                      setCopied(true);
-                      setTimeout(() => setCopied(false), 1800);
-                    }
-                  }}
+            <div className="invite-box" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                <span
+                  className="invite-text"
+                  style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}
+                  title={`Permanent room via ${state.nostrRelaysConnected}/${state.nostrRelaysTotal} ephemeral relays`}
                 >
-                  {copied ? <Check size={12} color="#5fe094" /> : <Copy size={12} />}
-                  {copied ? 'Copied!' : 'Copy Key'}
-                </button>
+                  <KeyRound size={12} color="#5fe094" />
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {state.permanentRoomName || 'Permanent Room'}
+                  </span>
+                  <span className="pill" style={{ fontSize: 10, padding: '1px 5px' }}>
+                    Relays {state.nostrRelaysConnected}/{state.nostrRelaysTotal}
+                  </span>
+                </span>
+                {state.isGuestSession && (
+                  <span className="pill pill-cyan" style={{ fontSize: 10, padding: '1px 6px' }}>
+                    1-Time Guest
+                  </span>
+                )}
+              </div>
+
+              {!state.isGuestSession && (onCreateGuestPass || onCopyPermanentPassphrase) && (
+                <div style={{ display: 'flex', gap: 6 }}>
+                  {onCreateGuestPass && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      style={{ flex: 1, padding: '4px 8px', fontSize: 11, whiteSpace: 'nowrap' }}
+                      title="Create a 1-time guest link (valid 15 min · single session · does not share your room key)"
+                      onClick={async () => {
+                        const ok = await onCreateGuestPass();
+                        if (ok) {
+                          setGuestCopied(true);
+                          setTimeout(() => setGuestCopied(false), 2000);
+                        }
+                      }}
+                    >
+                      {guestCopied ? <Check size={12} color="#5fe094" /> : <UserPlus size={12} />}
+                      {guestCopied ? 'Guest Copied!' : 'Guest Pass (1-Time)'}
+                    </button>
+                  )}
+                  {onCopyPermanentPassphrase && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      style={{ padding: '4px 8px', fontSize: 11, whiteSpace: 'nowrap' }}
+                      onClick={async () => {
+                        const ok = await onCopyPermanentPassphrase();
+                        if (ok) {
+                          setCopied(true);
+                          setTimeout(() => setCopied(false), 1800);
+                        }
+                      }}
+                    >
+                      {copied ? <Check size={12} color="#5fe094" /> : <Copy size={12} />}
+                      {copied ? 'Copied!' : 'Copy Key'}
+                    </button>
+                  )}
+                </div>
               )}
             </div>
 
