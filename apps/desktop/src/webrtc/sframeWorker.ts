@@ -93,6 +93,8 @@ const handleRtcTransform = (event: unknown) => {
   let reportedErrCount = 0;
   let encDelta = 0;
   let decDelta = 0;
+  let encErrDelta = 0;
+  let decErrDelta = 0;
 
   self.postMessage({
     type: 'sframe-attached',
@@ -102,10 +104,12 @@ const handleRtcTransform = (event: unknown) => {
   });
 
   const flushCounts = () => {
-    if (encDelta + decDelta >= 50) {
-      self.postMessage({ type: 'sframe-counts', encDelta, decDelta });
+    if (encDelta + decDelta + encErrDelta + decErrDelta >= 50) {
+      self.postMessage({ type: 'sframe-counts', encDelta, decDelta, encErrDelta, decErrDelta });
       encDelta = 0;
       decDelta = 0;
+      encErrDelta = 0;
+      decErrDelta = 0;
     }
   };
 
@@ -137,6 +141,8 @@ const handleRtcTransform = (event: unknown) => {
           flushCounts();
           controller.enqueue(frame);
         } catch (err) {
+          encErrDelta++;
+          flushCounts();
           if (reportedErrCount < 10) {
             reportedErrCount++;
             self.postMessage({
@@ -165,6 +171,8 @@ const handleRtcTransform = (event: unknown) => {
           flushCounts();
           controller.enqueue(frame);
         } catch (err) {
+          decErrDelta++;
+          flushCounts();
           if (reportedErrCount < 10) {
             reportedErrCount++;
             self.postMessage({

@@ -464,11 +464,15 @@ export class NullMeshClient {
             message?: string;
             encDelta?: number;
             decDelta?: number;
+            encErrDelta?: number;
+            decErrDelta?: number;
           }>
         ) => {
           if (ev.data?.type === 'sframe-counts') {
             this.sframeStats.encOk += ev.data.encDelta ?? 0;
             this.sframeStats.decOk += ev.data.decDelta ?? 0;
+            this.sframeStats.encErr += ev.data.encErrDelta ?? 0;
+            this.sframeStats.decErr += ev.data.decErrDelta ?? 0;
             return;
           }
           if (ev.data?.type === 'sframe-attached') {
@@ -479,10 +483,8 @@ export class NullMeshClient {
           }
           if (ev.data?.type === 'sframe-error') {
             if (ev.data.mode === 'encrypt') {
-              this.sframeStats.encErr++;
               this.sframeStats.lastEncErr = ev.data.message ?? 'worker encrypt error';
             } else {
-              this.sframeStats.decErr++;
               this.sframeStats.lastDecErr = ev.data.message ?? 'worker decrypt error';
             }
             this.diagLog.log('sframe', `Worker ${ev.data.mode} error (${ev.data.kind})`, {
@@ -1083,25 +1085,22 @@ export class NullMeshClient {
     const camStream = this.capture.getCameraStream();
     const camTrack = camStream?.getVideoTracks()[0];
     if (camTrack && camStream) {
-      ctx.cameraSender = pc.addTrack(camTrack, camStream);
+      ctx.cameraSender = pc.addTransceiver(camTrack, { direction: 'sendonly', streams: [camStream] }).sender;
       this.applyCodecPreferences(ctx.cameraSender);
       this.attachSFrameTransform(ctx.cameraSender, 'encrypt', 'video', remotePeerId);
-      this.attachTransceiverReceiverDecrypt(pc, ctx.cameraSender, 'video', remotePeerId);
     }
 
     // Attach screen share if active
     const screenStream = this.capture.getScreenStream();
     const screenTrack = screenStream?.getVideoTracks()[0];
     if (screenTrack && screenStream) {
-      ctx.screenSender = pc.addTrack(screenTrack, screenStream);
+      ctx.screenSender = pc.addTransceiver(screenTrack, { direction: 'sendonly', streams: [screenStream] }).sender;
       this.applyCodecPreferences(ctx.screenSender);
       this.attachSFrameTransform(ctx.screenSender, 'encrypt', 'video', remotePeerId);
-      this.attachTransceiverReceiverDecrypt(pc, ctx.screenSender, 'video', remotePeerId);
       const sysAudio = screenStream.getAudioTracks()[0];
       if (sysAudio) {
-        ctx.screenAudioSender = pc.addTrack(sysAudio, screenStream);
+        ctx.screenAudioSender = pc.addTransceiver(sysAudio, { direction: 'sendonly', streams: [screenStream] }).sender;
         this.attachSFrameTransform(ctx.screenAudioSender, 'encrypt', 'audio', remotePeerId);
-        this.attachTransceiverReceiverDecrypt(pc, ctx.screenAudioSender, 'audio', remotePeerId);
       }
     }
 
@@ -1612,22 +1611,22 @@ export class NullMeshClient {
           if (ctx.screenSender) {
             await ctx.screenSender.replaceTrack(videoTrack);
           } else {
-            ctx.screenSender = ctx.pc.addTrack(videoTrack, stream);
+            ctx.screenSender = ctx.pc.addTransceiver(videoTrack, { direction: 'sendonly', streams: [stream] }).sender;
             this.applyCodecPreferences(ctx.screenSender);
             this.attachSFrameTransform(ctx.screenSender, 'encrypt', 'video', ctx.peerId);
-            this.attachTransceiverReceiverDecrypt(ctx.pc, ctx.screenSender, 'video', ctx.peerId);
           }
-          await this.applySenderBitrateForPeer(ctx.peerId);
         }
         const sysAudio = stream.getAudioTracks()[0];
         if (sysAudio) {
           if (ctx.screenAudioSender) {
             await ctx.screenAudioSender.replaceTrack(sysAudio);
           } else {
-            ctx.screenAudioSender = ctx.pc.addTrack(sysAudio, stream);
+            ctx.screenAudioSender = ctx.pc.addTransceiver(sysAudio, { direction: 'sendonly', streams: [stream] }).sender;
             this.attachSFrameTransform(ctx.screenAudioSender, 'encrypt', 'audio', ctx.peerId);
-            this.attachTransceiverReceiverDecrypt(ctx.pc, ctx.screenAudioSender, 'audio', ctx.peerId);
           }
+        }
+        if (videoTrack) {
+          await this.applySenderBitrateForPeer(ctx.peerId);
         }
       }
 
@@ -1690,10 +1689,9 @@ export class NullMeshClient {
       const track = stream.getVideoTracks()[0];
       if (track) {
         for (const ctx of this.peerCtx.values()) {
-          ctx.cameraSender = ctx.pc.addTrack(track, stream);
+          ctx.cameraSender = ctx.pc.addTransceiver(track, { direction: 'sendonly', streams: [stream] }).sender;
           this.applyCodecPreferences(ctx.cameraSender);
           this.attachSFrameTransform(ctx.cameraSender, 'encrypt', 'video', ctx.peerId);
-          this.attachTransceiverReceiverDecrypt(ctx.pc, ctx.cameraSender, 'video', ctx.peerId);
         }
       }
     }
@@ -2112,7 +2110,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.8',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.9',
       connected: this.connected,
       localPeerId: this.localPeerId,
       displayName: this.displayName,
