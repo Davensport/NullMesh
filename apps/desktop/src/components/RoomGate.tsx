@@ -64,7 +64,10 @@ interface RoomGateProps {
     updateAvailable: boolean;
     currentVersion: string;
     latestVersion: string | null;
+    canSelfUpdate?: boolean;
   } | null;
+  updatingApp?: boolean;
+  onInstallUpdate?: () => void;
 }
 
 export const RoomGate: React.FC<RoomGateProps> = ({
@@ -85,6 +88,8 @@ export const RoomGate: React.FC<RoomGateProps> = ({
   onExportDebugLog,
   onJoinOrCreate,
   updateInfo,
+  updatingApp = false,
+  onInstallUpdate,
 }) => {
   const [entryTab, setEntryTab] = useState<'permanent' | 'ephemeral'>('permanent');
   const [displayName, setDisplayName] = useState('');
@@ -590,12 +595,26 @@ export const RoomGate: React.FC<RoomGateProps> = ({
                 <h1 className="gate-title">NullMesh</h1>
                 <span className="pill pill-cyan">v{__NULLMESH_VERSION__}</span>
                 {updateInfo?.updateAvailable && updateInfo.latestVersion && (
-                  <span
-                    className="pill pill-amber"
-                    title="Close NullMesh and relaunch from your shortcut to pull the latest update"
-                  >
-                    Update v{updateInfo.latestVersion} available
-                  </span>
+                  onInstallUpdate ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={updatingApp}
+                      style={{ padding: '3px 10px', fontSize: 11.5, borderRadius: 999 }}
+                      title="Pull latest update from GitHub, rebuild, and relaunch NullMesh"
+                      onClick={onInstallUpdate}
+                    >
+                      <RefreshCw size={11} />
+                      {updatingApp ? 'Updating...' : `Update to v${updateInfo.latestVersion}`}
+                    </button>
+                  ) : (
+                    <span
+                      className="pill pill-amber"
+                      title="Close NullMesh and relaunch from your shortcut to pull the latest update"
+                    >
+                      Update v{updateInfo.latestVersion} available
+                    </span>
+                  )
                 )}
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>

@@ -141,6 +141,33 @@ export interface MeshUiState {
   streamOverlays: Record<string, StreamOverlayItem[]>;
 }
 
+export interface ResumeRoomPayload {
+  roomMode: 'permanent' | 'ephemeral';
+  displayName: string;
+  permanentRoomName?: string;
+  permanentPassphrase?: string;
+  permanentTotpSecret?: string;
+  permanentRelays?: string[];
+  inviteUri?: string;
+  muted?: boolean;
+  deafened?: boolean;
+  inputDeviceId?: string;
+  outputDeviceId?: string;
+  preferredCodec?: VideoCodecPreference;
+  screenPresetId?: VideoPresetId;
+  audioProfileId?: AudioProfileId;
+  maxScreenSlots?: number;
+  uplinkCapKbps?: number;
+  noiseSuppression?: boolean;
+  voiceIsolation?: boolean;
+  smartNoiseGate?: boolean;
+  echoCancellation?: boolean;
+  autoGainControl?: boolean;
+  voiceCompressorEnabled?: boolean;
+  transmissionMode?: 'vad' | 'ptt';
+  vadThresholdDb?: number;
+}
+
 export interface JoinRoomConfig {
   displayName: string;
   signalingUrl: string;
@@ -258,6 +285,7 @@ export class NullMeshClient {
   private ws: WebSocket | null = null;
   private roomMode: 'ephemeral' | 'permanent' = 'ephemeral';
   private isGuestSession = false;
+  private hostedEmbeddedSignaling = false;
   private readonly guestPeerIds = new Set<string>();
   private activePermanentRelays: string[] = [...DEFAULT_NOSTR_RELAYS];
   private permanentRoomName: string | null = null;
@@ -647,6 +675,52 @@ export class NullMeshClient {
     return this.isGuestSession ? null : this.permanentPassphrase;
   }
 
+  getResumeRoomPayload(): ResumeRoomPayload | null {
+    if (!this.connected) return null;
+    const audioCfg = this.audio.getConfig();
+    const common: Omit<ResumeRoomPayload, 'roomMode'> = {
+      displayName: this.displayName,
+      muted: this.audio.isMuted(),
+      deafened: this.audio.isDeafened(),
+      inputDeviceId: audioCfg.inputDeviceId,
+      outputDeviceId: audioCfg.outputDeviceId,
+      preferredCodec: this.preferredCodec,
+      screenPresetId: this.screenPresetId,
+      audioProfileId: this.audioProfileId,
+      maxScreenSlots: this.slotGuard.limit,
+      uplinkCapKbps: this.bandwidth.getSummary().uplinkCapKbps,
+      noiseSuppression: audioCfg.noiseSuppression,
+      voiceIsolation: audioCfg.voiceIsolation,
+      smartNoiseGate: audioCfg.smartNoiseGate,
+      echoCancellation: audioCfg.echoCancellation,
+      autoGainControl: audioCfg.autoGainControl,
+      voiceCompressorEnabled: audioCfg.voiceCompressorEnabled,
+      transmissionMode: audioCfg.transmissionMode,
+      vadThresholdDb: audioCfg.vadThresholdDb,
+    };
+    if (this.roomMode === 'permanent') {
+      if (this.isGuestSession || !this.permanentPassphrase) {
+        return null;
+      }
+      return {
+        roomMode: 'permanent',
+        permanentRoomName: this.permanentRoomName || 'Permanent Room',
+        permanentPassphrase: this.permanentPassphrase,
+        ...(this.permanentTotpSecret ? { permanentTotpSecret: this.permanentTotpSecret } : {}),
+        permanentRelays: [...this.activePermanentRelays],
+        ...common,
+      };
+    }
+    if (this.hostedEmbeddedSignaling || !this.inviteUri) {
+      return null;
+    }
+    return {
+      roomMode: 'ephemeral',
+      inviteUri: this.inviteUri,
+      ...common,
+    };
+  }
+
   async createPermanentGuestPass(
     ttlMs = DEFAULT_GUEST_PASS_TTL_MS
   ): Promise<{ uri: string; expiresAtMs: number } | null> {
@@ -934,6 +1008,7 @@ export class NullMeshClient {
           this.signalingUrl === 'ws://localhost:8443';
         if (window.nullmeshAPI?.isElectron && isCreatingRoom && isLocal8443) {
           const sig = await window.nullmeshAPI.startEmbeddedSignaling('0.0.0.0', 8443);
+          this.hostedEmbeddedSignaling = true;
           this.signalingUrl = `ws://127.0.0.1:${sig.port}`;
 
           if (config.publicOnline !== false) {
@@ -4276,7 +4351,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.37',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.38',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,
@@ -4461,6 +4536,7 @@ export class NullMeshClient {
     this.publicSignalingUrl = null;
     this.roomMode = 'ephemeral';
     this.isGuestSession = false;
+    this.hostedEmbeddedSignaling = false;
     this.guestPeerIds.clear();
     this.activePermanentRelays = [...DEFAULT_NOSTR_RELAYS];
     this.permanentRoomName = null;

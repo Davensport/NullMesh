@@ -77,7 +77,10 @@ interface VoiceSidebarProps {
     updateAvailable: boolean;
     currentVersion: string;
     latestVersion: string | null;
+    canSelfUpdate?: boolean;
   } | null;
+  updatingApp?: boolean;
+  onInstallUpdate?: () => void;
   customSoundClips?: SavedSoundboardClip[];
   rememberSettings?: boolean;
   onPlaySoundClip?: (clip: { id: string; name: string; dataUrl?: string }) => void;
@@ -112,6 +115,8 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
   onCreateGuestPass,
   onRenameDisplayName,
   updateInfo,
+  updatingApp = false,
+  onInstallUpdate,
   customSoundClips = [],
   rememberSettings = false,
   onPlaySoundClip,
@@ -417,11 +422,24 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
+              gap: 6,
             }}
-            title="Close NullMesh and relaunch from your shortcut to update"
+            title="Pull the latest version, relaunch, and rejoin your room"
           >
             <span>Update v{updateInfo.latestVersion} ready</span>
-            <span style={{ opacity: 0.85 }}>Relaunch to pull</span>
+            {onInstallUpdate ? (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={updatingApp}
+                style={{ padding: '2px 8px', fontSize: 10.5 }}
+                onClick={onInstallUpdate}
+              >
+                {updatingApp ? 'Updating...' : 'Update'}
+              </button>
+            ) : (
+              <span style={{ opacity: 0.85 }}>Relaunch to pull</span>
+            )}
           </div>
         )}
 

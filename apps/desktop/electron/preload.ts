@@ -44,7 +44,12 @@ export interface NullMeshDesktopAPI {
     updateAvailable: boolean;
     currentVersion: string;
     latestVersion: string | null;
+    canSelfUpdate?: boolean;
   }>;
+  consumeResumeRoom(): Promise<string | null>;
+  installUpdateAndRelaunch(
+    resumeRoomJson?: string | null
+  ): Promise<{ ok: boolean; error?: string }>;
   startEmbeddedSignaling(host?: string, port?: number): Promise<EmbeddedSignalingStatus>;
   stopEmbeddedSignaling(): Promise<void>;
   startNativeAudioLoopback(options?: LoopbackStartOptions): Promise<LoopbackStartResult>;
@@ -134,6 +139,9 @@ const api: NullMeshDesktopAPI = {
   },
   saveDebugLogToDownloads: (payload) => ipcRenderer.invoke('nullmesh:save-debug-log', payload),
   checkForUpdate: () => ipcRenderer.invoke('nullmesh:check-update'),
+  consumeResumeRoom: () => ipcRenderer.invoke('nullmesh:consume-resume-room'),
+  installUpdateAndRelaunch: (resumeRoomJson) =>
+    ipcRenderer.invoke('nullmesh:install-update-and-relaunch', resumeRoomJson ?? null),
   startEmbeddedSignaling: (host, port) =>
     ipcRenderer.invoke('nullmesh:start-embedded-signaling', host, port),
   stopEmbeddedSignaling: () => ipcRenderer.invoke('nullmesh:stop-embedded-signaling'),

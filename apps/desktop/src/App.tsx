@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PlatformCaptureInfo } from '@nullmesh/core';
 import type { LocalPreferences, SavedSoundboardClip } from '../electron/localPreferences.js';
 import type { SavedPermanentRoom } from '../electron/roomVault.js';
-import { NullMeshClient, type MeshUiState } from './webrtc/peerMesh.js';
+import { NullMeshClient, type MeshUiState, type ResumeRoomPayload } from './webrtc/peerMesh.js';
 import type { AudioPipelineConfig } from './webrtc/audioPipeline.js';
 import { RoomGate } from './components/RoomGate.js';
 import { VoiceSidebar, type MusicBotDepsNotice } from './components/VoiceSidebar.js';
@@ -34,7 +34,12 @@ export const App: React.FC = () => {
     updateAvailable: boolean;
     currentVersion: string;
     latestVersion: string | null;
+    canSelfUpdate?: boolean;
   } | null>(null);
+  const [updatingApp, setUpdatingApp] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
+  const lastUpdateCheckMsRef = useRef(0);
   const [micTestEnabled, setMicTestEnabled] = useState(false);
   const [musicBotDepsNotice, setMusicBotDepsNotice] = useState<MusicBotDepsNotice | null>(null);
 
@@ -251,12 +256,89 @@ export const App: React.FC = () => {
   useEffect(() => {
     const unsub = client.subscribe(setState);
     let unsubDeepLink: (() => void) | undefined;
-    if (window.nullmeshAPI?.isElectron) {
-      void window.nullmeshAPI.getPlatformInfo().then(setPlatformInfo);
+    let updateIntervalId: number | undefined;
+    let onWindowFocus: (() => void) | undefined;
+
+    const runUpdateCheck = () => {
+      if (!window.nullmeshAPI?.isElectron) return;
+      lastUpdateCheckMsRef.current = Date.now();
       void window.nullmeshAPI
         .checkForUpdate()
-        .then(setUpdateInfo)
+        .then((info) => {
+          setUpdateInfo(info);
+          if (info.latestVersion) {
+            setDismissedUpdateVersion((prev) =>
+              prev && prev !== info.latestVersion ? null : prev
+            );
+          }
+        })
         .catch(() => {});
+    };
+
+    if (window.nullmeshAPI?.isElectron) {
+      void window.nullmeshAPI.getPlatformInfo().then(setPlatformInfo);
+      runUpdateCheck();
+      updateIntervalId = window.setInterval(runUpdateCheck, 60_000);
+      onWindowFocus = () => {
+        if (Date.now() - lastUpdateCheckMsRef.current >= 30_000) {
+          runUpdateCheck();
+        }
+      };
+      window.addEventListener('focus', onWindowFocus);
+
+      void window.nullmeshAPI
+        .consumeResumeRoom()
+        .then(async (rawJson) => {
+          if (!rawJson) return;
+          const resume = JSON.parse(rawJson) as ResumeRoomPayload;
+          if (!resume || (resume.roomMode !== 'permanent' && resume.roomMode !== 'ephemeral')) {
+            return;
+          }
+          await client.createOrJoinRoom({
+            displayName: resume.displayName || 'Peer',
+            signalingUrl: 'ws://127.0.0.1:8443',
+            roomMode: resume.roomMode,
+            permanentRoomName: resume.permanentRoomName,
+            permanentPassphrase: resume.permanentPassphrase,
+            permanentTotpSecret: resume.permanentTotpSecret,
+            permanentRelays: resume.permanentRelays,
+            inviteInput: resume.inviteUri,
+            iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+            maxScreenSlots: resume.maxScreenSlots ?? 6,
+            preferredCodec: resume.preferredCodec,
+            screenPresetId: resume.screenPresetId,
+            audioProfileId: resume.audioProfileId,
+            uplinkCapKbps: resume.uplinkCapKbps,
+            inputDeviceId: resume.inputDeviceId,
+            outputDeviceId: resume.outputDeviceId,
+            noiseSuppression: resume.noiseSuppression,
+            voiceIsolation: resume.voiceIsolation,
+            smartNoiseGate: resume.smartNoiseGate,
+            echoCancellation: resume.echoCancellation,
+            autoGainControl: resume.autoGainControl,
+            voiceCompressorEnabled: resume.voiceCompressorEnabled,
+            transmissionMode: resume.transmissionMode,
+            vadThresholdDb: resume.vadThresholdDb,
+          });
+          if (resume.deafened) {
+            client.setDeafened(true);
+          } else if (resume.muted) {
+            client.setMuted(true);
+          }
+          setAudioConfig(client.audio.getConfig());
+          setDebugToast(
+            `Updated to v${__NULLMESH_VERSION__} — rejoined ${resume.permanentRoomName || 'your room'}!`
+          );
+          if (debugToastTimerRef.current !== null) {
+            window.clearTimeout(debugToastTimerRef.current);
+          }
+          debugToastTimerRef.current = window.setTimeout(() => {
+            setDebugToast(null);
+            debugToastTimerRef.current = null;
+          }, 4500);
+        })
+        .catch(() => {});
+
       unsubDeepLink = window.nullmeshAPI.onDeepLink((inviteUri) => {
         void client.createOrJoinRoom({
           displayName: client.getSnapshot().displayName || 'Peer',
@@ -268,11 +350,35 @@ export const App: React.FC = () => {
       });
     }
     return () => {
+      if (updateIntervalId !== undefined) window.clearInterval(updateIntervalId);
+      if (onWindowFocus) window.removeEventListener('focus', onWindowFocus);
       unsubDeepLink?.();
       unsub();
       void client.leaveRoom();
     };
   }, [client]);
+
+  const handleInstallUpdateAndRelaunch = useCallback(async () => {
+    if (!window.nullmeshAPI?.isElectron || updatingApp) return;
+    setUpdatingApp(true);
+    setUpdateError(null);
+    const resume = client.getResumeRoomPayload();
+    if (client.getSnapshot().connected) {
+      await client.leaveRoom();
+    }
+    try {
+      const res = await window.nullmeshAPI.installUpdateAndRelaunch(
+        resume ? JSON.stringify(resume) : null
+      );
+      if (!res.ok) {
+        setUpdatingApp(false);
+        setUpdateError(res.error ?? 'Failed to start updater.');
+      }
+    } catch (err) {
+      setUpdatingApp(false);
+      setUpdateError(err instanceof Error ? err.message : 'Failed to start updater.');
+    }
+  }, [client, updatingApp]);
 
   const handleExportDebugLog = useCallback(async () => {
     const content = client.exportDebugLog(platformInfoRef.current);
@@ -574,6 +680,10 @@ export const App: React.FC = () => {
         onUpdateSavedPrefs={(patch) => persistPrefsIfEnabled(patch)}
         onExportDebugLog={() => void handleExportDebugLog()}
         updateInfo={updateInfo}
+        updatingApp={updatingApp}
+        onInstallUpdate={
+          updateInfo?.canSelfUpdate !== false ? () => void handleInstallUpdateAndRelaunch() : undefined
+        }
         onJoinOrCreate={async (cfg) => {
           if (cfg.inputDeviceId !== undefined) setInitialInputDeviceId(cfg.inputDeviceId);
           if (cfg.outputDeviceId !== undefined) setInitialOutputDeviceId(cfg.outputDeviceId);
@@ -598,8 +708,57 @@ export const App: React.FC = () => {
     );
   }
 
+  const canAutoRejoin =
+    state.roomMode === 'permanent' ? !state.isGuestSession : Boolean(state.inviteUri);
+  const showTopUpdateBanner = Boolean(
+    updateInfo?.updateAvailable &&
+      updateInfo.latestVersion &&
+      dismissedUpdateVersion !== updateInfo.latestVersion
+  );
+
   return (
-    <div className={`app-shell ${chatOpen ? '' : 'chat-collapsed'}`}>
+    <div className="app-root">
+      {showTopUpdateBanner && updateInfo?.latestVersion && (
+        <div className="update-banner">
+          <span style={{ fontWeight: 600 }}>
+            NullMesh <strong>v{updateInfo.latestVersion}</strong> is available
+          </span>
+          {updateError && (
+            <span style={{ color: '#ffb2b5', fontSize: 11.5 }}>{updateError}</span>
+          )}
+          {updateInfo.canSelfUpdate !== false ? (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={updatingApp}
+              style={{ padding: '4px 12px', fontSize: 12 }}
+              onClick={() => void handleInstallUpdateAndRelaunch()}
+            >
+              {updatingApp
+                ? 'Updating & Relaunching...'
+                : canAutoRejoin
+                  ? 'Update & Rejoin'
+                  : 'Update & Relaunch'}
+            </button>
+          ) : (
+            <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+              Relaunch NullMesh from your shortcut to pull update
+            </span>
+          )}
+          {!updatingApp && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ padding: '3px 8px', fontSize: 11.5 }}
+              title="Dismiss update banner"
+              onClick={() => setDismissedUpdateVersion(updateInfo.latestVersion)}
+            >
+              ×
+            </button>
+          )}
+        </div>
+      )}
+      <div className={`app-shell ${chatOpen ? '' : 'chat-collapsed'}`}>
       <VoiceSidebar
         state={state}
         transmissionMode={audioConfig.transmissionMode}
@@ -651,6 +810,10 @@ export const App: React.FC = () => {
           persistPrefsIfEnabled({ displayName: name.trim().slice(0, 32) });
         }}
         updateInfo={updateInfo}
+        updatingApp={updatingApp}
+        onInstallUpdate={
+          updateInfo?.canSelfUpdate !== false ? () => void handleInstallUpdateAndRelaunch() : undefined
+        }
         customSoundClips={customSoundClips}
         rememberSettings={rememberSettings}
         onPlaySoundClip={(clip) => void client.playSoundboardClip(clip)}
@@ -756,6 +919,7 @@ export const App: React.FC = () => {
         }}
       />
       {debugToastBanner}
+      </div>
     </div>
   );
 };

@@ -9,6 +9,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT_DIR}"
 
+if [[ "${NULLMESH_AUTO_RELAUNCH:-}" == "1" ]]; then
+  sleep 1
+fi
+
 NEED_BUILD=0
 if [[ ! -f "${ROOT_DIR}/apps/desktop/dist-electron/main.cjs" || ! -f "${ROOT_DIR}/apps/desktop/dist/index.html" ]]; then
   NEED_BUILD=1

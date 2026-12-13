@@ -48,11 +48,40 @@ textarea {
   color: inherit;
 }
 
+.app-root {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  width: 100vw;
+  overflow: hidden;
+  background: var(--bg-deep);
+}
+
+.update-banner {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 6px 14px;
+  min-height: 38px;
+  background: linear-gradient(
+    90deg,
+    rgba(13, 226, 247, 0.14) 0%,
+    rgba(91, 108, 255, 0.2) 50%,
+    rgba(184, 69, 245, 0.16) 100%
+  );
+  border-bottom: 1px solid rgba(13, 226, 247, 0.3);
+  font-size: 12.5px;
+  z-index: 20;
+}
+
 .app-shell {
   display: grid;
   grid-template-columns: 280px 1fr 340px;
-  height: 100vh;
-  width: 100vw;
+  width: 100%;
+  flex: 1 1 auto;
+  min-height: 0;
   background: var(--bg-deep);
 }
 

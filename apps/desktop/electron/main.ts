@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import https from 'node:https';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import {
   app,
   BrowserWindow,
@@ -49,6 +50,17 @@ import {
   scrubAndDeleteRoomVault,
   type SavedPermanentRoom,
 } from './roomVault.js';
+
+// Consume any in-memory auto-rejoin room payload handed over across an update relaunch.
+let pendingResumeRoomJson: string | null = null;
+if (typeof process.env.NULLMESH_RESUME_ROOM === 'string' && process.env.NULLMESH_RESUME_ROOM.length > 0) {
+  try {
+    pendingResumeRoomJson = Buffer.from(process.env.NULLMESH_RESUME_ROOM, 'base64url').toString('utf8');
+  } catch {
+    pendingResumeRoomJson = null;
+  }
+  delete process.env.NULLMESH_RESUME_ROOM;
+}
 
 // 1. Configure zero-trace ephemeral paths & Chromium switches BEFORE app.whenReady()
 const runtimeDir = createEphemeralRuntimeDir(process.platform, process.env);
@@ -318,6 +330,50 @@ function registerIpcHandlers(): void {
     }
   );
 
+  const fetchPackageJsonVersion = (
+    url: string,
+    headers: Record<string, string>
+  ): Promise<string | null> =>
+    new Promise((resolve) => {
+      const req = https.get(url, { timeout: 4500, headers }, (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          resolve(null);
+          return;
+        }
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          if (body.length < 32_768) body += chunk;
+        });
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(body) as { version?: unknown };
+            resolve(typeof parsed.version === 'string' ? parsed.version.trim() : null);
+          } catch {
+            resolve(null);
+          }
+        });
+      });
+      req.on('timeout', () => {
+        req.destroy();
+        resolve(null);
+      });
+      req.on('error', () => resolve(null));
+    });
+
+  const resolveRepoRootAndScript = (): { repoRoot: string; scriptPath: string } => {
+    const repoRoot = path.resolve(__dirname, '../../..');
+    const scriptName =
+      process.platform === 'win32'
+        ? 'update-and-launch-windows.cmd'
+        : 'update-and-launch-linux.sh';
+    return {
+      repoRoot,
+      scriptPath: path.join(repoRoot, 'scripts', scriptName),
+    };
+  };
+
   ipcMain.handle('nullmesh:check-update', async () => {
     const currentVersion = desktopPkg.version;
     const isNewer = (latest: string, current: string): boolean => {
@@ -331,44 +387,86 @@ function registerIpcHandlers(): void {
       return false;
     };
 
-    const latestVersion = await new Promise<string | null>((resolve) => {
-      const req = https.get(
-        'https://raw.githubusercontent.com/Davensport/NullMesh/main/package.json',
-        { timeout: 4000, headers: { 'Cache-Control': 'no-store' } },
-        (res) => {
-          if (res.statusCode !== 200) {
-            res.resume();
-            resolve(null);
-            return;
-          }
-          let body = '';
-          res.setEncoding('utf8');
-          res.on('data', (chunk) => {
-            if (body.length < 32_768) body += chunk;
-          });
-          res.on('end', () => {
-            try {
-              const parsed = JSON.parse(body) as { version?: unknown };
-              resolve(typeof parsed.version === 'string' ? parsed.version.trim() : null);
-            } catch {
-              resolve(null);
-            }
-          });
-        }
+    // Query GitHub Contents API first (bypasses CDN edge caching), then raw.githubusercontent.com fallback
+    let latestVersion = await fetchPackageJsonVersion(
+      'https://api.github.com/repos/Davensport/NullMesh/contents/package.json?ref=main',
+      {
+        Accept: 'application/vnd.github.raw+json',
+        'User-Agent': 'NullMesh-Desktop',
+        'Cache-Control': 'no-cache',
+      }
+    );
+    if (!latestVersion) {
+      latestVersion = await fetchPackageJsonVersion(
+        `https://raw.githubusercontent.com/Davensport/NullMesh/main/package.json?t=${Date.now()}`,
+        { 'Cache-Control': 'no-store' }
       );
-      req.on('timeout', () => {
-        req.destroy();
-        resolve(null);
-      });
-      req.on('error', () => resolve(null));
-    });
+    }
 
+    const { scriptPath } = resolveRepoRootAndScript();
     return {
       updateAvailable: Boolean(latestVersion && isNewer(latestVersion, currentVersion)),
       currentVersion,
       latestVersion,
+      canSelfUpdate: fs.existsSync(scriptPath),
     };
   });
+
+  ipcMain.handle('nullmesh:consume-resume-room', () => {
+    const out = pendingResumeRoomJson;
+    pendingResumeRoomJson = null;
+    return out;
+  });
+
+  ipcMain.handle(
+    'nullmesh:install-update-and-relaunch',
+    async (_event, resumeRoomJson?: string | null) => {
+      const { repoRoot, scriptPath } = resolveRepoRootAndScript();
+      if (!fs.existsSync(scriptPath)) {
+        return { ok: false, error: 'Updater script not found in this installation.' };
+      }
+      const childEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        NULLMESH_AUTO_RELAUNCH: '1',
+      };
+      if (
+        typeof resumeRoomJson === 'string' &&
+        resumeRoomJson.length > 0 &&
+        resumeRoomJson.length <= 16_384
+      ) {
+        childEnv.NULLMESH_RESUME_ROOM = Buffer.from(resumeRoomJson, 'utf8').toString('base64url');
+      }
+
+      try {
+        const child =
+          process.platform === 'win32'
+            ? spawn('cmd.exe', ['/d', '/c', scriptPath], {
+                cwd: repoRoot,
+                env: childEnv,
+                detached: true,
+                stdio: 'ignore',
+                windowsHide: false,
+              })
+            : spawn('bash', [scriptPath], {
+                cwd: repoRoot,
+                env: childEnv,
+                detached: true,
+                stdio: 'ignore',
+              });
+        child.unref();
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to launch updater script.',
+        };
+      }
+
+      setTimeout(() => {
+        app.quit();
+      }, 150);
+      return { ok: true };
+    }
+  );
 
   ipcMain.handle(
     'nullmesh:start-embedded-signaling',

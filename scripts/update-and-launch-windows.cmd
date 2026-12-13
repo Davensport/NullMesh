@@ -6,6 +6,11 @@ for %%I in ("%~dp0..") do set "ROOT_DIR=%%~fI"
 
 pushd "%ROOT_DIR%" || goto :fail_root
 
+if "%NULLMESH_AUTO_RELAUNCH%"=="1" (
+  echo [NullMesh] Finishing close of previous instance...
+  ping -n 2 127.0.0.1 >nul
+)
+
 set "PATH=%ProgramFiles%\nodejs;%ProgramFiles%\Git\cmd;%LOCALAPPDATA%\Programs\Git\cmd;%PATH%"
 
 where git >nul 2>&1
