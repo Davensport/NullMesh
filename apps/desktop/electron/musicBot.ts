@@ -52,7 +52,10 @@ function searchDirRecursive(dir: string, filename: string, maxDepth: number): st
   return null;
 }
 
-export function findBinary(name: 'yt-dlp' | 'ffmpeg'): string | null {
+const STREAMABLE_AUDIO_FORMAT =
+  'bestaudio[ext=webm][protocol^=http]/bestaudio[protocol^=http]/bestaudio/best';
+
+export function findBinary(name: 'yt-dlp' | 'ffmpeg' | 'node'): string | null {
   const exeName = process.platform === 'win32' ? `${name}.exe` : name;
 
   try {
@@ -74,18 +77,22 @@ export function findBinary(name: 'yt-dlp' | 'ffmpeg'): string | null {
   if (process.platform === 'win32') {
     const localAppData =
       process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
     const directCandidates = [
       path.join(localAppData, 'Microsoft', 'WinGet', 'Links', exeName),
       path.join(os.homedir(), 'scoop', 'shims', exeName),
       path.join('C:\\ProgramData\\chocolatey\\bin', exeName),
+      ...(name === 'node' ? [path.join(programFiles, 'nodejs', 'node.exe')] : []),
     ];
     for (const candidate of directCandidates) {
       if (fs.existsSync(candidate)) return candidate;
     }
 
-    const wingetPackages = path.join(localAppData, 'Microsoft', 'WinGet', 'Packages');
-    const foundInPackages = searchDirRecursive(wingetPackages, exeName, 4);
-    if (foundInPackages) return foundInPackages;
+    if (name !== 'node') {
+      const wingetPackages = path.join(localAppData, 'Microsoft', 'WinGet', 'Packages');
+      const foundInPackages = searchDirRecursive(wingetPackages, exeName, 4);
+      if (foundInPackages) return foundInPackages;
+    }
   } else {
     for (const dir of ['/usr/bin', '/usr/local/bin']) {
       const candidate = path.join(dir, exeName);
@@ -115,7 +122,13 @@ export class MusicBotManager {
   private ffmpegExited = false;
   private ffmpegExitCode: number | null = null;
   private ffmpegStderr = '';
+  private ytDlpStderr = '';
   private chunksEmitted = 0;
+
+  private getJsRuntimeArgs(): string[] {
+    const nodePath = findBinary('node');
+    return nodePath ? ['--js-runtimes', `node:${nodePath}`] : [];
+  }
 
   checkDependencies(): MusicBotDepsStatus {
     const ytDlpPath = findBinary('yt-dlp');
@@ -182,8 +195,9 @@ export class MusicBotManager {
       '--no-warnings',
       '--skip-download',
       '--dump-single-json',
+      ...this.getJsRuntimeArgs(),
       '-f',
-      'bestaudio/best',
+      STREAMABLE_AUDIO_FORMAT,
       '--',
       target,
     ];
@@ -192,7 +206,7 @@ export class MusicBotManager {
       execFile(
         ytDlpPath,
         args,
-        { maxBuffer: 8 * 1024 * 1024, timeout: 18000, windowsHide: true },
+        { maxBuffer: 8 * 1024 * 1024, timeout: 25000, windowsHide: true },
         (err, out, errOut) => {
           if (err) {
             const msg = (errOut || err.message || 'Failed to resolve YouTube track').trim();
@@ -274,6 +288,7 @@ export class MusicBotManager {
     this.ffmpegExited = false;
     this.ffmpegExitCode = null;
     this.ffmpegStderr = '';
+    this.ytDlpStderr = '';
     this.chunksEmitted = 0;
 
     const ytDlp = spawn(
@@ -283,8 +298,9 @@ export class MusicBotManager {
         '--no-playlist',
         '--quiet',
         '--no-warnings',
+        ...this.getJsRuntimeArgs(),
         '-f',
-        'bestaudio/best',
+        STREAMABLE_AUDIO_FORMAT,
         '-o',
         '-',
         '--',
@@ -321,7 +337,12 @@ export class MusicBotManager {
     // Guard benign EPIPE when stopping or skipping mid-stream
     ytDlp.stdout.on('error', () => {});
     ffmpeg.stdin.on('error', () => {});
-    ytDlp.stderr.on('data', () => {});
+    ytDlp.stderr.on('data', (chunk: Buffer) => {
+      if (this.playSeq !== playId) return;
+      if (this.ytDlpStderr.length < 400) {
+        this.ytDlpStderr += chunk.toString('utf8').slice(0, 400 - this.ytDlpStderr.length);
+      }
+    });
     ffmpeg.stderr.on('data', (chunk: Buffer) => {
       if (this.ffmpegStderr.length < 400) {
         this.ffmpegStderr += chunk.toString('utf8').slice(0, 400 - this.ffmpegStderr.length);
@@ -388,6 +409,10 @@ export class MusicBotManager {
             this.ffmpegProc.stdout.resume();
           }
         } else if (this.ffmpegExited) {
+          const ytErrLine = this.ytDlpStderr
+            .split(/\r?\n/)
+            .find((l) => /ERROR:/i.test(l))
+            ?.trim();
           this.sendRuntimeEvent(
             webContents,
             this.ffmpegExitCode && this.ffmpegExitCode !== 0 && this.chunksEmitted === 0
@@ -395,6 +420,7 @@ export class MusicBotManager {
                   type: 'error',
                   playId,
                   message:
+                    ytErrLine ||
                     this.ffmpegStderr.trim() ||
                     `Audio pipeline exited with code ${this.ffmpegExitCode}`,
                 }
@@ -441,6 +467,7 @@ export class MusicBotManager {
     this.ffmpegExited = false;
     this.ffmpegExitCode = null;
     this.ffmpegStderr = '';
+    this.ytDlpStderr = '';
     this.chunksEmitted = 0;
     if (webContents && !webContents.isDestroyed()) {
       this.sendRuntimeEvent(webContents, { type: 'flush' });
