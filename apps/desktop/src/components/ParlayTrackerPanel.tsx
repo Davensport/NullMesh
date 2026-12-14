@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Camera,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   ClipboardPaste,
   Plus,
   RefreshCw,
@@ -226,8 +228,15 @@ export const ParlayTrackerPanel: React.FC<ParlayTrackerPanelProps> = ({
   const [lastFetchedAtMs, setLastFetchedAtMs] = useState<number | null>(null);
   const [feedError, setFeedError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [collapsedIds, setCollapsedIds] = useState<Record<string, boolean>>({});
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const refreshInFlightRef = useRef(false);
+
+  const toggleParlayCollapsed = (parlayId: string) => {
+    setCollapsedIds((prev) => ({ ...prev, [parlayId]: !prev[parlayId] }));
+  };
+
+  const allCollapsed = parlays.length > 0 && parlays.every((p) => Boolean(collapsedIds[p.id]));
 
   const sportsSet = new Set<ParlaySport>();
   for (const p of parlays) {
@@ -458,17 +467,37 @@ export const ParlayTrackerPanel: React.FC<ParlayTrackerPanelProps> = ({
             <span>Paste DraftKings Slip (Ctrl+V)</span>
           </div>
           {parlays.length > 0 && (
-            <button
-              type="button"
-              className="btn btn-secondary"
-              style={{ padding: '3px 8px', fontSize: 11 }}
-              onClick={() => void refreshLiveScores()}
-              disabled={refreshing}
-              title="Refresh live ESPN boxscores"
-            >
-              <RefreshCw size={11} className={refreshing ? 'spin' : undefined} />
-              <span>{ageSec !== null ? `${ageSec}s ago` : 'Live'}</span>
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+              {parlays.length > 1 && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ padding: '3px 7px', fontSize: 10.5 }}
+                  onClick={() => {
+                    const nextState = !allCollapsed;
+                    const updated: Record<string, boolean> = {};
+                    for (const p of parlays) {
+                      updated[p.id] = nextState;
+                    }
+                    setCollapsedIds(updated);
+                  }}
+                  title={allCollapsed ? 'Expand all parlays' : 'Collapse all parlays'}
+                >
+                  {allCollapsed ? 'Expand All' : 'Collapse All'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ padding: '3px 8px', fontSize: 11 }}
+                onClick={() => void refreshLiveScores()}
+                disabled={refreshing}
+                title="Refresh live ESPN boxscores"
+              >
+                <RefreshCw size={11} className={refreshing ? 'spin' : undefined} />
+                <span>{ageSec !== null ? `${ageSec}s ago` : 'Live'}</span>
+              </button>
+            </div>
           )}
         </div>
 
@@ -782,6 +811,7 @@ export const ParlayTrackerPanel: React.FC<ParlayTrackerPanelProps> = ({
           const evalRes = evaluateParlay(parlay, liveGames);
           const overallBadge = statusBadgeStyle(evalRes.overallStatus);
           const canDelete = parlay.ownerPeerId === localPeerId || parlay.ownerPeerId === 'local';
+          const isCollapsed = Boolean(collapsedIds[parlay.id]);
 
           return (
             <div
@@ -793,11 +823,44 @@ export const ParlayTrackerPanel: React.FC<ParlayTrackerPanelProps> = ({
                 padding: '9px 10px',
                 display: 'flex',
                 flexDirection: 'column',
-                gap: 7,
+                gap: isCollapsed ? 0 : 7,
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 6 }}>
-                <div style={{ minWidth: 0 }}>
+              <div
+                onClick={() => toggleParlayCollapsed(parlay.id)}
+                title={isCollapsed ? 'Click to expand legs' : 'Click to collapse legs'}
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  justifyContent: 'space-between',
+                  gap: 6,
+                  cursor: 'pointer',
+                  userSelect: 'none',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 5, minWidth: 0 }}>
+                  <button
+                    type="button"
+                    aria-expanded={!isCollapsed}
+                    aria-label={isCollapsed ? 'Expand parlay' : 'Collapse parlay'}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleParlayCollapsed(parlay.id);
+                    }}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      color: 'var(--text-secondary)',
+                      cursor: 'pointer',
+                      padding: 1,
+                      marginTop: 1,
+                      display: 'inline-flex',
+                      flexShrink: 0,
+                    }}
+                  >
+                    {isCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+                  </button>
+                  <div style={{ minWidth: 0 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
                     <span
                       style={{
@@ -836,6 +899,7 @@ export const ParlayTrackerPanel: React.FC<ParlayTrackerPanelProps> = ({
                       : ''}
                     {parlay.matchupTeams ? ` · ${parlay.matchupTeams[0]} @ ${parlay.matchupTeams[1]}` : ''}
                   </div>
+                  </div>
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
@@ -854,7 +918,10 @@ export const ParlayTrackerPanel: React.FC<ParlayTrackerPanelProps> = ({
                   {canDelete && (
                     <button
                       type="button"
-                      onClick={() => void onRemoveParlay(parlay.id)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void onRemoveParlay(parlay.id);
+                      }}
                       style={{
                         background: 'none',
                         border: 'none',
@@ -870,6 +937,7 @@ export const ParlayTrackerPanel: React.FC<ParlayTrackerPanelProps> = ({
                 </div>
               </div>
 
+              {!isCollapsed && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
                 {parlay.legs.map((leg, i) => {
                   const legEval = evalRes.legs[i]!;
@@ -967,6 +1035,7 @@ export const ParlayTrackerPanel: React.FC<ParlayTrackerPanelProps> = ({
                   );
                 })}
               </div>
+              )}
             </div>
           );
         })
