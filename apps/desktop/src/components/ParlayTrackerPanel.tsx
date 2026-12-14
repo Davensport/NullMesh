@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Camera,
   CheckCircle2,
@@ -6,7 +6,9 @@ import {
   ChevronRight,
   ClipboardPaste,
   Plus,
+  Radio,
   RefreshCw,
+  Square,
   Trash2,
   Trophy,
   Upload,
@@ -18,8 +20,8 @@ import {
   evaluateParlay,
   parseDraftKingsSlipText,
   type LegLiveStatus,
-  type LiveGameSnapshot,
   type ParlayDirection,
+  type ParlayFeedState,
   type ParlayLeg,
   type ParlaySport,
   type ParlayStatType,
@@ -28,11 +30,25 @@ import {
 
 interface ParlayTrackerPanelProps {
   parlays: TrackedParlay[];
+  parlayFeed?: ParlayFeedState;
   localPeerId: string;
   localDisplayName: string;
   onUpsertParlay: (parlay: TrackedParlay) => Promise<void>;
   onRemoveParlay: (parlayId: string) => Promise<void>;
+  onStartParlayFeed?: () => Promise<{ ok: boolean; error?: string }>;
+  onStopParlayFeed?: () => Promise<void>;
+  onRefreshParlayFeed?: () => Promise<void>;
 }
+
+const EMPTY_PARLAY_FEED: ParlayFeedState = {
+  active: false,
+  hostPeerId: null,
+  hostDisplayName: null,
+  games: [],
+  fetchedAtMs: null,
+  refreshing: false,
+  error: null,
+};
 
 interface DraftSlipState {
   title: string;
@@ -213,80 +229,39 @@ function statusBadgeStyle(status: LegLiveStatus): {
 
 export const ParlayTrackerPanel: React.FC<ParlayTrackerPanelProps> = ({
   parlays,
+  parlayFeed = EMPTY_PARLAY_FEED,
   localPeerId,
   localDisplayName,
   onUpsertParlay,
   onRemoveParlay,
+  onStartParlayFeed,
+  onStopParlayFeed,
+  onRefreshParlayFeed,
 }) => {
   const [draftSlip, setDraftSlip] = useState<DraftSlipState | null>(null);
   const [rawSlipInput, setRawSlipInput] = useState('');
   const [ocrBusy, setOcrBusy] = useState(false);
   const [ocrProgressLabel, setOcrProgressLabel] = useState<string | null>(null);
   const [ocrError, setOcrError] = useState<string | null>(null);
-  const [liveGames, setLiveGames] = useState<LiveGameSnapshot[]>([]);
-  const [refreshing, setRefreshing] = useState(false);
-  const [lastFetchedAtMs, setLastFetchedAtMs] = useState<number | null>(null);
-  const [feedError, setFeedError] = useState<string | null>(null);
+  const [feedActionError, setFeedActionError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [collapsedIds, setCollapsedIds] = useState<Record<string, boolean>>({});
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const refreshInFlightRef = useRef(false);
 
   const toggleParlayCollapsed = (parlayId: string) => {
     setCollapsedIds((prev) => ({ ...prev, [parlayId]: !prev[parlayId] }));
   };
 
   const allCollapsed = parlays.length > 0 && parlays.every((p) => Boolean(collapsedIds[p.id]));
-
-  const sportsSet = new Set<ParlaySport>();
-  for (const p of parlays) {
-    sportsSet.add(p.sport);
-    for (const leg of p.legs) sportsSet.add(leg.sport);
-  }
-  const activeSportsKey = Array.from(sportsSet).sort().join(',');
-  const activeSports = useMemo(
-    () => (activeSportsKey ? (activeSportsKey.split(',') as ParlaySport[]) : []),
-    [activeSportsKey]
-  );
-
-  const refreshLiveScores = useCallback(async () => {
-    if (
-      refreshInFlightRef.current ||
-      !window.nullmeshAPI?.fetchLiveSports ||
-      activeSports.length === 0
-    ) {
-      return;
-    }
-    refreshInFlightRef.current = true;
-    setRefreshing(true);
-    setFeedError(null);
-    try {
-      const res = await window.nullmeshAPI.fetchLiveSports(activeSports);
-      setLiveGames(res.games);
-      setLastFetchedAtMs(res.fetchedAtMs);
-      setNowMs(res.fetchedAtMs);
-      if (res.errors.length > 0) {
-        setFeedError(res.errors.join(' · '));
-      }
-    } catch (err) {
-      setFeedError(err instanceof Error ? err.message : 'Scoreboard refresh failed');
-    } finally {
-      refreshInFlightRef.current = false;
-      setRefreshing(false);
-    }
-  }, [activeSports]);
-
-  useEffect(() => {
-    if (!activeSportsKey) return;
-    void refreshLiveScores();
-    const timer = window.setInterval(() => {
-      void refreshLiveScores();
-    }, 20_000);
-    return () => window.clearInterval(timer);
-  }, [activeSportsKey, refreshLiveScores]);
+  const isFeedHost = parlayFeed.active && parlayFeed.hostPeerId === localPeerId;
+  const liveGames = parlayFeed.games;
+  const lastFetchedAtMs = parlayFeed.fetchedAtMs;
+  const refreshing = parlayFeed.refreshing;
+  const feedError = feedActionError ?? parlayFeed.error;
 
   useEffect(() => {
     if (!lastFetchedAtMs) return;
+    setNowMs(Date.now());
     const t = window.setInterval(() => setNowMs(Date.now()), 5_000);
     return () => window.clearInterval(t);
   }, [lastFetchedAtMs]);
@@ -466,38 +441,114 @@ export const ParlayTrackerPanel: React.FC<ParlayTrackerPanelProps> = ({
             <Camera size={14} color="var(--cyan)" />
             <span>Paste DraftKings Slip (Ctrl+V)</span>
           </div>
-          {parlays.length > 0 && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-              {parlays.length > 1 && (
+          {parlays.length > 1 && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ padding: '3px 7px', fontSize: 10.5 }}
+              onClick={() => {
+                const nextState = !allCollapsed;
+                const updated: Record<string, boolean> = {};
+                for (const p of parlays) {
+                  updated[p.id] = nextState;
+                }
+                setCollapsedIds(updated);
+              }}
+              title={allCollapsed ? 'Expand all parlays' : 'Collapse all parlays'}
+            >
+              {allCollapsed ? 'Expand All' : 'Collapse All'}
+            </button>
+          )}
+        </div>
+
+        {/* Single-Host Live Score Relay Controls */}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 6,
+            flexWrap: 'wrap',
+            padding: '6px 8px',
+            borderRadius: 7,
+            background: 'rgba(15, 23, 42, 0.55)',
+            border: '1px solid var(--border-subtle)',
+          }}
+        >
+          {!parlayFeed.active ? (
+            <>
+              <span style={{ fontSize: 10.5, color: 'var(--text-muted)', flex: '1 1 160px', lineHeight: 1.3 }}>
+                No live feed active — 1 person clicks <strong>Host Live Scores</strong> to relay ESPN stats over E2EE (other peers never contact ESPN).
+              </span>
+              {onStartParlayFeed && (
                 <button
                   type="button"
                   className="btn btn-secondary"
-                  style={{ padding: '3px 7px', fontSize: 10.5 }}
+                  style={{ padding: '4px 8px', fontSize: 11 }}
                   onClick={() => {
-                    const nextState = !allCollapsed;
-                    const updated: Record<string, boolean> = {};
-                    for (const p of parlays) {
-                      updated[p.id] = nextState;
-                    }
-                    setCollapsedIds(updated);
+                    setFeedActionError(null);
+                    void onStartParlayFeed().then((res) => {
+                      if (!res.ok && res.error) setFeedActionError(res.error);
+                    });
                   }}
-                  title={allCollapsed ? 'Expand all parlays' : 'Collapse all parlays'}
+                  title="Only your PC will fetch public ESPN boxscores and relay them to the room over E2EE"
                 >
-                  {allCollapsed ? 'Expand All' : 'Collapse All'}
+                  <Radio size={11} />
+                  Host Live Scores
                 </button>
               )}
-              <button
-                type="button"
-                className="btn btn-secondary"
-                style={{ padding: '3px 8px', fontSize: 11 }}
-                onClick={() => void refreshLiveScores()}
-                disabled={refreshing}
-                title="Refresh live ESPN boxscores"
+            </>
+          ) : (
+            <>
+              <span
+                className={`pill ${isFeedHost ? 'pill-green' : 'pill-cyan'}`}
+                style={{ fontSize: 10.5 }}
+                title={
+                  isFeedHost
+                    ? 'Only your PC polls ESPN and relays filtered scores to peers'
+                    : `${parlayFeed.hostDisplayName ?? 'Host'} polls ESPN and relays scores to you over E2EE`
+                }
               >
-                <RefreshCw size={11} className={refreshing ? 'spin' : undefined} />
-                <span>{ageSec !== null ? `${ageSec}s ago` : 'Live'}</span>
-              </button>
-            </div>
+                <Radio size={10} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+                {isFeedHost
+                  ? 'Hosting Feed (You)'
+                  : `Relayed by ${parlayFeed.hostDisplayName ?? 'Host'}`}
+              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                {onRefreshParlayFeed && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ padding: '3px 8px', fontSize: 11 }}
+                    onClick={() => void onRefreshParlayFeed()}
+                    disabled={refreshing}
+                    title={
+                      isFeedHost
+                        ? 'Refresh live ESPN boxscores'
+                        : 'Ask feed host to refresh live scores over E2EE'
+                    }
+                  >
+                    <RefreshCw size={11} className={refreshing ? 'spin' : undefined} />
+                    <span>{ageSec !== null ? `${ageSec}s ago` : 'Live'}</span>
+                  </button>
+                )}
+                {isFeedHost && onStopParlayFeed && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ padding: '3px 7px', fontSize: 10.5 }}
+                    onClick={() => {
+                      setFeedActionError(null);
+                      void onStopParlayFeed();
+                    }}
+                    title="Stop hosting live ESPN score relay"
+                  >
+                    <Square size={10} />
+                    Stop
+                  </button>
+                )}
+              </div>
+            </>
           )}
         </div>
 

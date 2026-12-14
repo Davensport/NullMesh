@@ -108,6 +108,16 @@ export interface LiveGameSnapshot {
   players: LivePlayerStats[];
 }
 
+export interface ParlayFeedState {
+  active: boolean;
+  hostPeerId: string | null;
+  hostDisplayName: string | null;
+  games: LiveGameSnapshot[];
+  fetchedAtMs: number | null;
+  refreshing: boolean;
+  error: string | null;
+}
+
 export type LegLiveStatus =
   | 'pending'
   | 'live_hitting'

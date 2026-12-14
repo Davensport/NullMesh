@@ -1308,9 +1308,13 @@ export const App: React.FC = () => {
           musicBotPaused={state.musicBot.paused}
           fileTransfers={state.fileTransfers}
           parlays={state.parlays}
+          parlayFeed={state.parlayFeed}
           onStartMusicBot={() => void handleStartMusicBot()}
           onUpsertParlay={(parlay) => client.upsertParlay(parlay)}
           onRemoveParlay={(parlayId) => client.removeParlay(parlayId)}
+          onStartParlayFeed={() => client.startParlayFeedHost()}
+          onStopParlayFeed={() => client.stopParlayFeedHost(true)}
+          onRefreshParlayFeed={() => client.requestParlayFeedRefresh()}
           onSendMessage={(txt) => client.sendChatMessage(txt)}
           onSendImage={(dataUrl, caption) => client.sendChatImage(dataUrl, caption)}
           onOfferFile={(file, caption) => client.offerP2PFile(file, caption)}

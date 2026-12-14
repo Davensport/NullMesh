@@ -1,6 +1,6 @@
 # NullMesh Versioning & Auto-Commit Policy
 
-**Current Version:** `0.1.60`
+**Current Version:** `0.1.61`
 
 ## Mandatory Workflow on Every Change
 
@@ -39,6 +39,7 @@ If `git` is not on `PATH` in the shell, locate it automatically from:
 
 ## Changelog
 
+- **v0.1.61** — Switched Parlay Tracker live ESPN score polling to a single-host E2EE relay (`startParlayFeedHost` / `stopParlayFeedHost` / `requestParlayFeedRefresh`, `parlay-feed-state`, `parlay-feed-refresh-req`): zero peers contact ESPN by default; only the 1 peer who clicks **Host Live Scores** fetches ESPN boxscores, strips them via `filterLiveGamesForParlays` down to tracked players, and relays filtered stats to everyone else over E2EE DataChannels.
 - **v0.1.60** — Pressing `Ctrl+5` (or clicking Debug Log export inside a room) now automatically shares the diagnostic `.txt` log straight into the room's E2EE P2P chat with zero disk writes (falling back to Downloads only when offline/disconnected); also added a **Save Copy** button for shared files on sender cards (`saveRamFileTransfer` support for outgoing files).
 - **v0.1.59** — Added per-card collapse/expand toggles (plus `Collapse All` / `Expand All` when multiple slips are tracked) to tracked parlay cards in `ParlayTrackerPanel.tsx`, keeping the summary header, odds, wager/payout, and hit counter visible when collapsed.
 - **v0.1.58** — Fixed Push-To-Mute on Linux Wayland (`wayland-pipewire`) by adding a 3-tier Linux key-hold backend (`linux-evdev` `/dev/input/event*` for full global non-blocking support including Mouse4/5 when `input` group access is available -> `linux-x11` for pure X11 -> `linux-wayland-x11` keeping both XWayland polling and renderer DOM `keydown`/`keyup` active instead of letting XWayland suppress native Wayland key events), with truthful Wayland status & `usermod -aG input` hint; also fixed the Windows/Linux in-app auto-updater (`check-update-state.mjs`, `.built-version` stamp, `NULLMESH_PARENT_PID` exit wait, and skipping redundant `npm install` on pure version bumps) so updates never launch a stale cached build.

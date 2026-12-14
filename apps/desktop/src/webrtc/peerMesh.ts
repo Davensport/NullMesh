@@ -30,6 +30,7 @@ import {
   encryptEnvelope,
   encryptFileChunk,
   encryptVideoFrame,
+  filterLiveGamesForParlays,
   formatDurationSec,
   formatRoomInviteUri,
   fromBase64Url,
@@ -53,10 +54,12 @@ import {
   type EncryptedEnvelope,
   type EphemeralChatView,
   type IceRouteType,
+  type LiveGameSnapshot,
   type MeshBandwidthSummary,
   type MusicBotRoomState,
   type MusicTrackInfo,
   type PanicWipeReport,
+  type ParlayFeedState,
   type ParsedMusicCommand,
   type PeerDataChannelPayload,
   type PeerState,
@@ -206,6 +209,7 @@ export interface MeshUiState {
   streamOverlays: Record<string, StreamOverlayItem[]>;
   fileTransfers: FileTransferView[];
   parlays: TrackedParlay[];
+  parlayFeed: ParlayFeedState;
 }
 
 export interface ResumeRoomPayload {
@@ -492,6 +496,19 @@ export class NullMeshClient {
   private lastFileEmitMs = 0;
   private readonly fileTransfers = new Map<string, FileTransferInternalState>();
   private readonly trackedParlays = new Map<string, TrackedParlay>();
+  private parlayFeedState: ParlayFeedState = {
+    active: false,
+    hostPeerId: null,
+    hostDisplayName: null,
+    games: [],
+    fetchedAtMs: null,
+    refreshing: false,
+    error: null,
+  };
+  private parlayRawGames: LiveGameSnapshot[] = [];
+  private parlayFeedTimer: number | null = null;
+  private parlayFeedFetchInFlight = false;
+  private lastParlayRemoteRefreshMs = 0;
   private localScreenStartedAtMs = 0;
   private localStreamSeq = 0;
   private localWatchingIds = new Set<string>();
@@ -778,6 +795,9 @@ export class NullMeshClient {
       ),
       fileTransfers: this.buildFileTransferViews(),
       parlays: Array.from(this.trackedParlays.values()).sort((a, b) => b.createdAtMs - a.createdAtMs),
+      parlayFeed: {
+        ...this.parlayFeedState,
+      },
     };
   }
 
@@ -850,12 +870,208 @@ export class NullMeshClient {
     this.emit();
   }
 
+  private isLocalParlayFeedHost(): boolean {
+    return this.parlayFeedState.active && this.parlayFeedState.hostPeerId === this.localPeerId;
+  }
+
+  private async broadcastParlayFeedState(): Promise<void> {
+    await this.broadcastDataChannel({
+      kind: 'parlay-feed-state',
+      active: this.parlayFeedState.active,
+      hostPeerId: this.parlayFeedState.hostPeerId,
+      hostDisplayName: this.parlayFeedState.hostDisplayName,
+      games: this.parlayFeedState.games,
+      fetchedAtMs: this.parlayFeedState.fetchedAtMs,
+    });
+  }
+
+  private syncFilteredParlayGamesIfHost(addedSport?: string): void {
+    if (!this.isLocalParlayFeedHost()) return;
+    const parlaysList = Array.from(this.trackedParlays.values());
+    if (parlaysList.length === 0) {
+      this.parlayRawGames = [];
+      this.parlayFeedState = {
+        ...this.parlayFeedState,
+        games: [],
+        error: null,
+      };
+      this.emit();
+      if (this.connected) {
+        void this.broadcastParlayFeedState();
+      }
+      return;
+    }
+
+    const hasSportCached =
+      this.parlayRawGames.length > 0 &&
+      (!addedSport || this.parlayRawGames.some((g) => g.sport === addedSport));
+    if (hasSportCached) {
+      this.parlayFeedState = {
+        ...this.parlayFeedState,
+        games: filterLiveGamesForParlays(this.parlayRawGames, parlaysList),
+      };
+      this.emit();
+      if (this.connected) {
+        void this.broadcastParlayFeedState();
+      }
+    }
+    if (!hasSportCached && addedSport) {
+      void this.refreshParlayFeedAsHost();
+    }
+  }
+
+  async startParlayFeedHost(): Promise<{ ok: boolean; error?: string }> {
+    if (!window.nullmeshAPI?.fetchLiveSports) {
+      return { ok: false, error: 'Live sports feed requires the NullMesh desktop app.' };
+    }
+    if (this.parlayFeedState.active && !this.isLocalParlayFeedHost()) {
+      return {
+        ok: false,
+        error: `${this.parlayFeedState.hostDisplayName ?? 'Another peer'} is already hosting the live score feed.`,
+      };
+    }
+    if (this.isLocalParlayFeedHost()) {
+      return { ok: true };
+    }
+
+    if (this.parlayFeedTimer !== null) {
+      clearInterval(this.parlayFeedTimer);
+      this.parlayFeedTimer = null;
+    }
+
+    this.parlayFeedState = {
+      active: true,
+      hostPeerId: this.localPeerId,
+      hostDisplayName: this.displayName,
+      games: this.parlayFeedState.games,
+      fetchedAtMs: this.parlayFeedState.fetchedAtMs,
+      refreshing: false,
+      error: null,
+    };
+
+    this.parlayFeedTimer = window.setInterval(() => {
+      void this.refreshParlayFeedAsHost();
+    }, 20_000);
+
+    this.emit();
+    if (this.connected) {
+      await this.broadcastParlayFeedState();
+    }
+    void this.refreshParlayFeedAsHost();
+    return { ok: true };
+  }
+
+  async stopParlayFeedHost(broadcast = true): Promise<void> {
+    if (this.parlayFeedTimer !== null) {
+      clearInterval(this.parlayFeedTimer);
+      this.parlayFeedTimer = null;
+    }
+    this.parlayFeedFetchInFlight = false;
+    this.parlayRawGames = [];
+    this.parlayFeedState = {
+      active: false,
+      hostPeerId: null,
+      hostDisplayName: null,
+      games: [],
+      fetchedAtMs: null,
+      refreshing: false,
+      error: null,
+    };
+    if (broadcast && this.connected) {
+      await this.broadcastParlayFeedState();
+    }
+    this.emit();
+  }
+
+  async requestParlayFeedRefresh(): Promise<void> {
+    if (this.isLocalParlayFeedHost()) {
+      await this.refreshParlayFeedAsHost();
+      return;
+    }
+    if (this.parlayFeedState.active && this.parlayFeedState.hostPeerId) {
+      const hostCtx = this.peerCtx.get(this.parlayFeedState.hostPeerId);
+      if (hostCtx) {
+        await this.sendDataChannelMessage(hostCtx, { kind: 'parlay-feed-refresh-req' });
+      }
+    }
+  }
+
+  private async refreshParlayFeedAsHost(): Promise<void> {
+    if (
+      !this.isLocalParlayFeedHost() ||
+      this.parlayFeedFetchInFlight ||
+      !window.nullmeshAPI?.fetchLiveSports
+    ) {
+      return;
+    }
+    const parlaysList = Array.from(this.trackedParlays.values());
+    if (parlaysList.length === 0) {
+      this.parlayRawGames = [];
+      this.parlayFeedState = {
+        ...this.parlayFeedState,
+        games: [],
+        error: null,
+      };
+      this.emit();
+      if (this.connected) {
+        await this.broadcastParlayFeedState();
+      }
+      return;
+    }
+
+    const sportsSet = new Set<TrackedParlay['sport']>();
+    for (const p of parlaysList) {
+      sportsSet.add(p.sport);
+      for (const leg of p.legs) sportsSet.add(leg.sport);
+    }
+    const activeSports = Array.from(sportsSet).sort();
+
+    this.parlayFeedFetchInFlight = true;
+    this.parlayFeedState = {
+      ...this.parlayFeedState,
+      refreshing: true,
+      error: null,
+    };
+    this.emit();
+
+    try {
+      const res = await window.nullmeshAPI.fetchLiveSports(activeSports);
+      if (!this.isLocalParlayFeedHost()) return;
+      this.parlayRawGames = res.games;
+      const filtered = filterLiveGamesForParlays(res.games, Array.from(this.trackedParlays.values()));
+      this.parlayFeedState = {
+        active: true,
+        hostPeerId: this.localPeerId,
+        hostDisplayName: this.displayName,
+        games: filtered,
+        fetchedAtMs: res.fetchedAtMs,
+        refreshing: false,
+        error: res.errors.length > 0 ? res.errors.join(' · ') : null,
+      };
+      if (this.connected) {
+        await this.broadcastParlayFeedState();
+      }
+      this.emit();
+    } catch (err) {
+      if (!this.isLocalParlayFeedHost()) return;
+      this.parlayFeedState = {
+        ...this.parlayFeedState,
+        refreshing: false,
+        error: err instanceof Error ? err.message : 'Scoreboard refresh failed',
+      };
+      this.emit();
+    } finally {
+      this.parlayFeedFetchInFlight = false;
+    }
+  }
+
   async upsertParlay(parlay: TrackedParlay): Promise<void> {
     this.trackedParlays.set(parlay.id, parlay);
     this.emit();
     if (this.connected) {
       await this.broadcastDataChannel({ kind: 'parlay-upsert', parlay });
     }
+    this.syncFilteredParlayGamesIfHost(parlay.sport);
   }
 
   async removeParlay(parlayId: string): Promise<void> {
@@ -866,6 +1082,7 @@ export class NullMeshClient {
     if (this.connected) {
       await this.broadcastDataChannel({ kind: 'parlay-remove', parlayId });
     }
+    this.syncFilteredParlayGamesIfHost();
   }
 
   async sendStreamOverlay(
@@ -2955,6 +3172,16 @@ export class NullMeshClient {
           state: this.musicBotState,
         });
       }
+      if (this.isLocalParlayFeedHost()) {
+        void this.sendDataChannelMessage(ctx, {
+          kind: 'parlay-feed-state',
+          active: this.parlayFeedState.active,
+          hostPeerId: this.parlayFeedState.hostPeerId,
+          hostDisplayName: this.parlayFeedState.hostDisplayName,
+          games: this.parlayFeedState.games,
+          fetchedAtMs: this.parlayFeedState.fetchedAtMs,
+        });
+      }
       for (const parlay of this.trackedParlays.values()) {
         if (parlay.ownerPeerId === this.localPeerId) {
           void this.sendDataChannelMessage(ctx, {
@@ -3478,6 +3705,7 @@ export class NullMeshClient {
       case 'parlay-upsert': {
         this.trackedParlays.set(payload.parlay.id, payload.parlay);
         this.emit();
+        this.syncFilteredParlayGamesIfHost(payload.parlay.sport);
         break;
       }
       case 'parlay-remove': {
@@ -3485,6 +3713,46 @@ export class NullMeshClient {
         if (existing && (existing.ownerPeerId === fromPeerId || fromPeerId === this.localPeerId)) {
           this.trackedParlays.delete(payload.parlayId);
           this.emit();
+          this.syncFilteredParlayGamesIfHost();
+        }
+        break;
+      }
+      case 'parlay-feed-state': {
+        if (this.isLocalParlayFeedHost()) break;
+        if (!payload.active) {
+          if (this.parlayFeedState.hostPeerId === fromPeerId) {
+            this.parlayFeedState = {
+              active: false,
+              hostPeerId: null,
+              hostDisplayName: null,
+              games: [],
+              fetchedAtMs: null,
+              refreshing: false,
+              error: null,
+            };
+            this.emit();
+          }
+          break;
+        }
+        this.parlayFeedState = {
+          active: true,
+          hostPeerId: fromPeerId,
+          hostDisplayName:
+            payload.hostDisplayName ?? this.room?.getPeer(fromPeerId)?.displayName ?? 'Peer',
+          games: payload.games,
+          fetchedAtMs: payload.fetchedAtMs,
+          refreshing: false,
+          error: null,
+        };
+        this.emit();
+        break;
+      }
+      case 'parlay-feed-refresh-req': {
+        if (!this.isLocalParlayFeedHost()) break;
+        const now = Date.now();
+        if (now - this.lastParlayRemoteRefreshMs >= 4000) {
+          this.lastParlayRemoteRefreshMs = now;
+          void this.refreshParlayFeedAsHost();
         }
         break;
       }
@@ -5431,6 +5699,15 @@ export class NullMeshClient {
       this.musicBotState = createInitialMusicBotState();
       this.musicBotBusy = false;
     }
+    if (this.parlayFeedState.active && this.parlayFeedState.hostPeerId === peerId) {
+      this.parlayFeedState = {
+        ...this.parlayFeedState,
+        active: false,
+        hostPeerId: null,
+        hostDisplayName: null,
+        refreshing: false,
+      };
+    }
 
     if (this.room) {
       const { removed, mediaEpoch } = this.room.removePeer(peerId);
@@ -5781,7 +6058,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.60',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.61',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,
@@ -5961,6 +6238,21 @@ export class NullMeshClient {
     this.streamMuted.clear();
     this.hiddenStreamPeers.clear();
     this.localWatchingIds.clear();
+    if (this.parlayFeedTimer !== null) {
+      clearInterval(this.parlayFeedTimer);
+      this.parlayFeedTimer = null;
+    }
+    this.parlayFeedFetchInFlight = false;
+    this.parlayRawGames = [];
+    this.parlayFeedState = {
+      active: false,
+      hostPeerId: null,
+      hostDisplayName: null,
+      games: [],
+      fetchedAtMs: null,
+      refreshing: false,
+      error: null,
+    };
     this.trackedParlays.clear();
     this.chatStore.wipe();
 

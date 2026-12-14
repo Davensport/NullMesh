@@ -2,7 +2,7 @@ import type { EncryptedEnvelope } from '../crypto/e2ee.js';
 import type { VideoPresetId } from '../media/codecNegotiator.js';
 import type { ScreenShareSlotClaim } from '../media/slotGuard.js';
 import type { MusicBotRoomState } from '../media/musicBotCommands.js';
-import type { TrackedParlay } from '../parlay/parlayTypes.js';
+import type { LiveGameSnapshot, TrackedParlay } from '../parlay/parlayTypes.js';
 
 /**
  * Plaintext signaling payloads BEFORE encryption with the room's AES-256-GCM
@@ -227,6 +227,17 @@ export type PeerDataChannelPayload =
   | {
       kind: 'parlay-remove';
       parlayId: string;
+    }
+  | {
+      kind: 'parlay-feed-state';
+      active: boolean;
+      hostPeerId: string | null;
+      hostDisplayName: string | null;
+      games: LiveGameSnapshot[];
+      fetchedAtMs: number | null;
+    }
+  | {
+      kind: 'parlay-feed-refresh-req';
     };
 
 export function isValidRoomToken(token: unknown): token is string {
@@ -427,6 +438,17 @@ export function isValidDataChannelPayload(msg: unknown): msg is PeerDataChannelP
         candidate.parlayId.length >= 1 &&
         candidate.parlayId.length <= 80
       );
+    case 'parlay-feed-state':
+      return (
+        typeof candidate.active === 'boolean' &&
+        (candidate.hostPeerId === null || typeof candidate.hostPeerId === 'string') &&
+        (candidate.hostDisplayName === null || typeof candidate.hostDisplayName === 'string') &&
+        Array.isArray(candidate.games) &&
+        candidate.games.length <= 120 &&
+        (candidate.fetchedAtMs === null || typeof candidate.fetchedAtMs === 'number')
+      );
+    case 'parlay-feed-refresh-req':
+      return true;
     default:
       return false;
   }

@@ -347,3 +347,42 @@ export function evaluateParlay(
     legs,
   };
 }
+
+/**
+ * Strips full league boxscores down to only the players referenced by currently
+ * tracked parlays while preserving game-level scores/status. Keeps E2EE
+ * DataChannel relay payloads small (~few KB instead of 200+ KB).
+ */
+export function filterLiveGamesForParlays(
+  games: readonly LiveGameSnapshot[],
+  parlays: readonly TrackedParlay[]
+): LiveGameSnapshot[] {
+  const exactNames = new Set<string>();
+  const initialLastPairs = new Set<string>();
+
+  for (const parlay of parlays) {
+    for (const leg of parlay.legs) {
+      if (!leg.playerName) continue;
+      const norm = normalizePlayerName(leg.playerName);
+      if (!norm) continue;
+      exactNames.add(norm);
+      const parts = norm.split(' ');
+      const firstInit = parts[0]?.[0] ?? '';
+      const last = parts[parts.length - 1] ?? '';
+      if (firstInit && last) {
+        initialLastPairs.add(`${firstInit}:${last}`);
+      }
+    }
+  }
+
+  return games.map((game) => ({
+    ...game,
+    players: game.players.filter((p) => {
+      if (exactNames.has(p.normalizedName)) return true;
+      const parts = p.normalizedName.split(' ');
+      const firstInit = parts[0]?.[0] ?? '';
+      const last = parts[parts.length - 1] ?? '';
+      return Boolean(firstInit && last && initialLastPairs.has(`${firstInit}:${last}`));
+    }),
+  }));
+}

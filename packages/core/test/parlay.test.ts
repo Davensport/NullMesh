@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   evaluateParlay,
+  filterLiveGamesForParlays,
   parseDraftKingsSlipText,
   type LiveGameSnapshot,
   type TrackedParlay,
@@ -351,5 +352,56 @@ Justin Herbert Passing Touchdowns
       'Justin Herbert',
     ]);
     expect(parsed.legs.every((l) => l.statType === 'passing_tds' && l.target === 1)).toBe(true);
+  });
+
+  it('filters league boxscores to only tracked parlay players while preserving evaluation results', () => {
+    const parlay: TrackedParlay = {
+      id: 'p-filter',
+      ownerPeerId: 'peer-1',
+      ownerName: 'Davensport',
+      title: '2 Pick',
+      sport: 'nfl',
+      matchupTeams: ['BUF', 'GB'],
+      createdAtMs: 1000,
+      legs: [
+        { id: 'l1', sport: 'nfl', playerName: 'D.J. Moore', statType: 'receiving_yards', target: 40, direction: 'over' },
+        { id: 'l2', sport: 'nfl', playerName: 'Jordan Love', statType: 'passing_tds', target: 2, direction: 'over' },
+      ],
+    };
+
+    const fullGames: LiveGameSnapshot[] = [
+      {
+        eventId: 'evt-1',
+        sport: 'nfl',
+        state: 'in',
+        statusDetail: '4:00 - 3rd',
+        shortName: 'BUF @ GB',
+        awayAbbr: 'BUF',
+        awayScore: 14,
+        homeAbbr: 'GB',
+        homeScore: 21,
+        players: [
+          { playerId: '1', name: 'DJ Moore', normalizedName: 'dj moore', teamAbbr: 'BUF', receivingYards: 55 },
+          { playerId: '2', name: 'Jordan Love', normalizedName: 'jordan love', teamAbbr: 'GB', passingTds: 2 },
+          { playerId: '3', name: 'Random Punter', normalizedName: 'random punter', teamAbbr: 'GB', passingYards: 0 },
+          { playerId: '4', name: 'Another Bench Player', normalizedName: 'another bench player', teamAbbr: 'BUF', rushingYards: 12 },
+        ],
+      },
+    ];
+
+    const filtered = filterLiveGamesForParlays(fullGames, [parlay]);
+    expect(filtered[0]!.players.map((p) => p.normalizedName)).toEqual(['dj moore', 'jordan love']);
+
+    const evalFiltered = evaluateParlay(parlay, filtered);
+    const evalFull = evaluateParlay(parlay, fullGames);
+    expect(evalFiltered.overallStatus).toBe(evalFull.overallStatus);
+    expect(evalFiltered.cashedCount).toBe(evalFull.cashedCount);
+    expect(evalFiltered.hittingCount).toBe(evalFull.hittingCount);
+    expect(evalFiltered.bustedCount).toBe(evalFull.bustedCount);
+    expect(
+      evalFiltered.legs.map(({ game, ...rest }) => ({ ...rest, eventId: game?.eventId }))
+    ).toEqual(
+      evalFull.legs.map(({ game, ...rest }) => ({ ...rest, eventId: game?.eventId }))
+    );
   });
 });

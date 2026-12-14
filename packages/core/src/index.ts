@@ -199,6 +199,7 @@ export {
   type TrackedParlay,
   type LivePlayerStats,
   type LiveGameSnapshot,
+  type ParlayFeedState,
   type LegLiveStatus,
   type LegLiveEvaluation,
   type ParlayLiveEvaluation,
@@ -214,4 +215,5 @@ export {
   normalizePlayerName,
   evaluateParlayLeg,
   evaluateParlay,
+  filterLiveGamesForParlays,
 } from './parlay/parlayEvaluator.js';

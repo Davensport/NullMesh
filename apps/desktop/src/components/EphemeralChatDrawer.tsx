@@ -18,6 +18,7 @@ import {
 import {
   formatFileSize,
   type EphemeralChatView,
+  type ParlayFeedState,
   type PeerState,
   type TrackedParlay,
 } from '@nullmesh/core';
@@ -39,9 +40,13 @@ interface EphemeralChatDrawerProps {
   musicBotPaused?: boolean;
   fileTransfers?: FileTransferView[];
   parlays?: TrackedParlay[];
+  parlayFeed?: ParlayFeedState;
   onStartMusicBot?: () => void;
   onUpsertParlay?: (parlay: TrackedParlay) => Promise<void>;
   onRemoveParlay?: (parlayId: string) => Promise<void>;
+  onStartParlayFeed?: () => Promise<{ ok: boolean; error?: string }>;
+  onStopParlayFeed?: () => Promise<void>;
+  onRefreshParlayFeed?: () => Promise<void>;
   onSendMessage: (text: string) => Promise<void>;
   onSendImage: (imageDataUrl: string, caption: string) => Promise<void>;
   onOfferFile?: (file: File, caption: string) => Promise<void>;
@@ -103,9 +108,13 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
   musicBotPaused = false,
   fileTransfers = [],
   parlays = [],
+  parlayFeed,
   onStartMusicBot,
   onUpsertParlay,
   onRemoveParlay,
+  onStartParlayFeed,
+  onStopParlayFeed,
+  onRefreshParlayFeed,
   onSendMessage,
   onSendImage,
   onOfferFile,
@@ -416,10 +425,14 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
       {activeTab === 'parlays' ? (
         <ParlayTrackerPanel
           parlays={parlays}
+          parlayFeed={parlayFeed}
           localPeerId={localPeerId}
           localDisplayName={localDisplayName}
           onUpsertParlay={onUpsertParlay ?? (async () => {})}
           onRemoveParlay={onRemoveParlay ?? (async () => {})}
+          onStartParlayFeed={onStartParlayFeed}
+          onStopParlayFeed={onStopParlayFeed}
+          onRefreshParlayFeed={onRefreshParlayFeed}
         />
       ) : (
         <>
