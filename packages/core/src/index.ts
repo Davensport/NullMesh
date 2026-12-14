@@ -205,7 +205,10 @@ export {
   type ParsedDraftKingsSlip,
 } from './parlay/parlayTypes.js';
 
-export { parseDraftKingsSlipText } from './parlay/draftKingsParser.js';
+export {
+  parseDraftKingsSlipText,
+  dedupeAdjacentParlayLegs,
+} from './parlay/draftKingsParser.js';
 
 export {
   normalizePlayerName,

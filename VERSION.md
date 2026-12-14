@@ -1,6 +1,6 @@
 # NullMesh Versioning & Auto-Commit Policy
 
-**Current Version:** `0.1.54`
+**Current Version:** `0.1.55`
 
 ## Mandatory Workflow on Every Change
 
@@ -39,6 +39,7 @@ If `git` is not on `PATH` in the shell, locate it automatically from:
 
 ## Changelog
 
+- **v0.1.55** — Upgraded DraftKings slip OCR & parser for tall scrolling multi-game SGPx parlays (e.g. 20-pick slips): width-based upscaling with overlapping vertical OCR strips and seam deduplication, stripping trailing leg odds (`1+ -760`) so 2-line legs stay paired, `l+`/`I+` threshold normalization, orphan counting-stat target recovery, header-only odds locking, multi-game matchup scoping, and cleaning leading icon tokens like `li Bo Nix`.
 - **v0.1.54** — Fixed Parlay Tracker scoreboard refresh loop triggered by mic-meter snapshot re-renders by keying `activeSports` on a stable sorted string (`activeSportsKey`), adding an in-flight guard (`refreshInFlightRef`), resetting `nowMs` on fetch, and clearing the in-memory ESPN boxscore cache on shutdown/Panic Wipe.
 - **v0.1.53** — Restored unconditional pre-SDP `RTCRtpScriptTransform` receiver decrypt attachment on transceiver #0 (`attachTransceiverReceiverDecrypt` after `addTrack`) so Electron 45 does not short-circuit incoming voice decryption, while retaining rollback `.transform` re-verification; also disabled Opus DTX (`dtx: false`) on `voice-clean` to eliminate DTX/SFrame resume dropouts and concealment spikes.
 - **v0.1.52** — Fixed H.264 SFrame black screen by preserving the VCL slice-header prefix (`first_mb_in_slice`, `slice_type`, `pic_parameter_set_id`) ahead of SFrame ciphertext so Chromium's `H264SpsPpsTracker` accepts encrypted frames; fixed Electron 45 `RTCRtpScriptTransform` audio bypass/distortion after SDP offer-collision rollbacks (`verifyPeerSFrameTransforms` + post-SRD re-attachment); and added a zero-trace RAM-only DraftKings screenshot-paste (`Ctrl+V`) Live Squad Parlay Tracker powered by local offline `tesseract.js` OCR and public ESPN scoreboard/boxscore feeds.

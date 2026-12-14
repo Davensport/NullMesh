@@ -58,11 +58,11 @@ const STAT_OPTIONS = Object.entries(PARLAY_STAT_LABELS) as Array<[ParlayStatType
 
 /**
  * Prepares a pasted DraftKings dark-mode or light-mode screenshot for high-accuracy
- * Tesseract OCR in RAM: upscales 2x (clamped to 2200px height), suppresses colored
- * team-jersey graphics on dark backgrounds, and inverts dark-mode slips to crisp
- * black text on a white canvas.
+ * Tesseract OCR in RAM: upscales based on width so narrow scrolling screenshots
+ * remain crisp (~1100-1600px wide), inverts dark-mode slips linearly, and slices
+ * tall scrolling slips (>2200px scaled height) into overlapping 1800px vertical strips.
  */
-async function preprocessSlipImageToPngBytes(file: Blob): Promise<Uint8Array> {
+async function preprocessSlipImageToPngStrips(file: Blob): Promise<Uint8Array[]> {
   const objectUrl = URL.createObjectURL(file);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -74,48 +74,81 @@ async function preprocessSlipImageToPngBytes(file: Blob): Promise<Uint8Array> {
 
     const srcW = Math.max(1, img.naturalWidth || img.width);
     const srcH = Math.max(1, img.naturalHeight || img.height);
-    const scale = Math.min(2.5, Math.max(1, 2000 / Math.max(srcW, srcH)));
+    const targetW = Math.min(1600, Math.max(srcW, 1100));
+    const scale = Math.min(3, targetW / srcW);
     const w = Math.max(1, Math.round(srcW * scale));
-    const h = Math.max(1, Math.round(srcH * scale));
+    const totalH = Math.max(1, Math.round(srcH * scale));
 
-    const canvas = document.createElement('canvas');
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Canvas 2D unavailable');
-    ctx.drawImage(img, 0, 0, w, h);
-
-    const imgData = ctx.getImageData(0, 0, w, h);
-    const data = imgData.data;
-
+    // Sample top slice luminance to detect dark-mode vs light-mode consistently across all strips
+    const probeCanvas = document.createElement('canvas');
+    probeCanvas.width = w;
+    probeCanvas.height = Math.min(totalH, 800);
+    const probeCtx = probeCanvas.getContext('2d');
+    if (!probeCtx) throw new Error('Canvas 2D unavailable');
+    probeCtx.drawImage(
+      img,
+      0,
+      0,
+      srcW,
+      Math.min(srcH, Math.round(probeCanvas.height / scale)),
+      0,
+      0,
+      w,
+      probeCanvas.height
+    );
+    const probeData = probeCtx.getImageData(0, 0, w, probeCanvas.height).data;
     let lumSum = 0;
-    const sampleStep = 16;
     let sampleCount = 0;
-    for (let i = 0; i < data.length; i += 4 * sampleStep) {
-      lumSum += 0.299 * data[i]! + 0.587 * data[i + 1]! + 0.114 * data[i + 2]!;
+    for (let i = 0; i < probeData.length; i += 64) {
+      lumSum += 0.299 * probeData[i]! + 0.587 * probeData[i + 1]! + 0.114 * probeData[i + 2]!;
       sampleCount++;
     }
     const isDarkMode = sampleCount > 0 && lumSum / sampleCount < 128;
 
-    for (let i = 0; i < data.length; i += 4) {
-      const lum = 0.299 * data[i]! + 0.587 * data[i + 1]! + 0.114 * data[i + 2]!;
-      const out = isDarkMode
-        ? Math.max(0, Math.min(255, Math.round(255 - lum)))
-        : Math.max(0, Math.min(255, Math.round(lum)));
-      data[i] = out;
-      data[i + 1] = out;
-      data[i + 2] = out;
-    }
-    ctx.putImageData(imgData, 0, 0);
+    const strips: Uint8Array[] = [];
+    const stripHeight = totalH <= 2200 ? totalH : 1800;
+    const overlap = totalH <= 2200 ? 0 : 180;
+    const step = Math.max(1, stripHeight - overlap);
+    const maxStrips = 12;
 
-    const pngBlob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob((blob) => {
-        if (blob) resolve(blob);
-        else reject(new Error('Failed to encode OCR PNG'));
-      }, 'image/png');
-    });
-    const ab = await pngBlob.arrayBuffer();
-    return new Uint8Array(ab);
+    const tileCanvas = document.createElement('canvas');
+    tileCanvas.width = w;
+    const tileCtx = tileCanvas.getContext('2d');
+    if (!tileCtx) throw new Error('Canvas 2D unavailable');
+
+    for (let y = 0; y < totalH && strips.length < maxStrips; y += step) {
+      const h = Math.min(stripHeight, totalH - y);
+      if (h < 40 && strips.length > 0) break;
+      tileCanvas.height = h;
+      const sy = y / scale;
+      const sh = h / scale;
+      tileCtx.clearRect(0, 0, w, h);
+      tileCtx.drawImage(img, 0, sy, srcW, sh, 0, 0, w, h);
+
+      const imgData = tileCtx.getImageData(0, 0, w, h);
+      const data = imgData.data;
+      for (let i = 0; i < data.length; i += 4) {
+        const lum = 0.299 * data[i]! + 0.587 * data[i + 1]! + 0.114 * data[i + 2]!;
+        const out = isDarkMode
+          ? Math.max(0, Math.min(255, Math.round(255 - lum)))
+          : Math.max(0, Math.min(255, Math.round(lum)));
+        data[i] = out;
+        data[i + 1] = out;
+        data[i + 2] = out;
+      }
+      tileCtx.putImageData(imgData, 0, 0);
+
+      const pngBlob = await new Promise<Blob>((resolve, reject) => {
+        tileCanvas.toBlob((blob) => {
+          if (blob) resolve(blob);
+          else reject(new Error('Failed to encode OCR PNG'));
+        }, 'image/png');
+      });
+      strips.push(new Uint8Array(await pngBlob.arrayBuffer()));
+      if (y + h >= totalH) break;
+    }
+
+    return strips;
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
@@ -186,6 +219,7 @@ export const ParlayTrackerPanel: React.FC<ParlayTrackerPanelProps> = ({
   const [draftSlip, setDraftSlip] = useState<DraftSlipState | null>(null);
   const [rawSlipInput, setRawSlipInput] = useState('');
   const [ocrBusy, setOcrBusy] = useState(false);
+  const [ocrProgressLabel, setOcrProgressLabel] = useState<string | null>(null);
   const [ocrError, setOcrError] = useState<string | null>(null);
   const [liveGames, setLiveGames] = useState<LiveGameSnapshot[]>([]);
   const [refreshing, setRefreshing] = useState(false);
@@ -268,21 +302,33 @@ export const ParlayTrackerPanel: React.FC<ParlayTrackerPanelProps> = ({
     async (file: File) => {
       setOcrError(null);
       setOcrBusy(true);
+      setOcrProgressLabel(null);
       try {
         if (!window.nullmeshAPI?.parlayOcrImage) {
           throw new Error('Screenshot OCR is available in the desktop app.');
         }
-        const pngBytes = await preprocessSlipImageToPngBytes(file);
-        const ocrRes = await window.nullmeshAPI.parlayOcrImage(pngBytes);
-        if (!ocrRes.ok) {
-          throw new Error(ocrRes.error || 'OCR recognition failed');
+        const strips = await preprocessSlipImageToPngStrips(file);
+        const texts: string[] = [];
+        for (let idx = 0; idx < strips.length; idx++) {
+          if (strips.length > 1) {
+            setOcrProgressLabel(`Reading Slip (${idx + 1}/${strips.length})...`);
+          }
+          const ocrRes = await window.nullmeshAPI.parlayOcrImage(strips[idx]!);
+          if (!ocrRes.ok) {
+            throw new Error(ocrRes.error || 'OCR recognition failed');
+          }
+          if (ocrRes.text.trim()) {
+            texts.push(ocrRes.text.trim());
+          }
         }
-        setRawSlipInput(ocrRes.text.trim());
-        openParsedTextIntoDraft(ocrRes.text);
+        const combinedText = texts.join('\n');
+        setRawSlipInput(combinedText);
+        openParsedTextIntoDraft(combinedText);
       } catch (err) {
         setOcrError(err instanceof Error ? err.message : String(err));
       } finally {
         setOcrBusy(false);
+        setOcrProgressLabel(null);
       }
     },
     [openParsedTextIntoDraft]
@@ -452,7 +498,7 @@ export const ParlayTrackerPanel: React.FC<ParlayTrackerPanelProps> = ({
             onClick={() => fileInputRef.current?.click()}
           >
             <Upload size={12} />
-            {ocrBusy ? 'Reading Slip (OCR)...' : 'Upload Slip Image'}
+            {ocrBusy ? (ocrProgressLabel ?? 'Reading Slip (OCR)...') : 'Upload Slip Image'}
           </button>
           <button
             type="button"

@@ -253,4 +253,103 @@ oO “w-   260+
       ['James Cook', 'anytime_td', 1],
     ]);
   });
+
+  it('parses multi-game 20-pick SGPx slips with leg odds, scoreboards, li prefixes, and tile-overlap duplicates', () => {
+    const twentyPickSgpx = `
+SGPx 20 Pick Parlay | +2020 Lost
+2 Pick SGP, 2 Pick SGP, 2 Pick SGP, 2 Pick SGP, 2 Pick SGP, 2 Pick SGP, 2 Pick SGP, 2 Pick SGP
+Wager: $5.00
+O 1+ -760
+Caleb Williams Passing Touchdowns
+Final Q1 Q2 Q3 Q4 T
+CHI Bears 10 9 7 0 26
+MIA Dolphins 3 10 7 3 23
+l+ -584
+Shedeur Sanders Passing Touchdowns
+ATL Falcons 0 6 0 7 13
+CLE Browns 7 10 7 3 27
+1+ -500
+Bryce Young Passing Touchdowns
+NO Saints 7 14 7 7 35
+CAR Panthers 14 14 14 10 52
+1+ -780
+Baker Mayfield Passing Touchdowns
+2 Pick SGP | -128
+1+
+Sam Darnold Passing Touchdowns
+1+
+J.J. McCarthy Passing Touchdowns
+Q4 0:42 NYG @ SEA
+2 Pick SGP | -288
+1+
+Brock Purdy Passing Touchdowns
+1+
+Matthew Stafford Passing Touchdowns
+2 Pick SGP | -264
+C.J. Stroud Passing Touchdowns
+1+
+Jayden Daniels Passing Touchdowns
+2 Pick SGP | -649
+1+
+Patrick Mahomes Passing Touchdowns
+1+
+Joe Burrow Passing Touchdowns
+2 Pick SGP | -370
+1+
+Josh Allen Passing Touchdowns
+1+
+Jordan Love Passing Touchdowns
+BUF Today 7:20 PM Watch GB
+2 Pick SGP | -239
+1+
+li Bo Nix Passing Touchdowns
+1+
+Geno Smith Passing Touchdowns
+1+
+li Bo Nix Passing Touchdowns
+1+
+Geno Smith Passing Touchdowns
+2 Pick SGP | -535
+1+
+Jared Goff Passing Touchdowns
+1+
+Cameron Ward Passing Touchdowns
+2 Pick SGP | -244
+1+
+Fernando Mendoza Passing Touchdowns
+1+
+Justin Herbert Passing Touchdowns
+`;
+
+    const parsed = parseDraftKingsSlipText(twentyPickSgpx);
+    expect(parsed.isSgp).toBe(true);
+    expect(parsed.sport).toBe('nfl');
+    expect(parsed.oddsText).toBe('+2020');
+    expect(parsed.wagerUsd).toBe(5);
+    expect(parsed.matchupTeams).toBeUndefined();
+    expect(parsed.legs).toHaveLength(20);
+    expect(parsed.legs.map((l) => l.playerName)).toEqual([
+      'Caleb Williams',
+      'Shedeur Sanders',
+      'Bryce Young',
+      'Baker Mayfield',
+      'Sam Darnold',
+      'J.J. McCarthy',
+      'Brock Purdy',
+      'Matthew Stafford',
+      'C.J. Stroud',
+      'Jayden Daniels',
+      'Patrick Mahomes',
+      'Joe Burrow',
+      'Josh Allen',
+      'Jordan Love',
+      'Bo Nix',
+      'Geno Smith',
+      'Jared Goff',
+      'Cameron Ward',
+      'Fernando Mendoza',
+      'Justin Herbert',
+    ]);
+    expect(parsed.legs.every((l) => l.statType === 'passing_tds' && l.target === 1)).toBe(true);
+  });
 });

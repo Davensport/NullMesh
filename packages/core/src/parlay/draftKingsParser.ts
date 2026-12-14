@@ -154,18 +154,56 @@ function isNoiseLine(line: string): boolean {
   }
   if (/^\+?\d+%\s*parlay boost/i.test(line)) return true;
   if (/^wager[:\s]/i.test(line) || /^to\s*pay[:\s]/i.test(line)) return true;
+  if (/^\d+\s*pick\s*(?:sgp|parlay)\b/i.test(line)) return true;
+  if (/^(?:final|halftime|q1\s+q2\s+q3\s+q4|ot)\b/i.test(line)) return true;
+  // Game scoreboard rows e.g. "CHI Bears 10 9 7 0 26" or "MIA Dolphins 3 10 7 3 23"
+  if (/\b\d+\s+\d+\s+\d+\s+\d+(?:\s+\d+)?$/.test(line) && !matchStatInText(line)) {
+    return true;
+  }
   if (/^\d{1,3}$/.test(line)) return true; // standalone jersey numbers e.g. 0, 8, 83, 2, 4, 9, 10
+  if (/^[+-]\d{3,6}$/.test(line)) return true; // standalone leg odds like "-760"
   if (/^[oO0Q@()]{1,3}$/.test(line)) return true; // radio button circles
   // Short sprite/jersey OCR garbage like "“<7", "2s", "Ro", "Pw", "Oo Cs eo" (no stat keyword, no 2-word name, no + target)
-  if (!/\d+\+/.test(line) && !/\b(?:over|under|td|yards?|yds?|points?|pts?|rebounds?|assists?|threes?|goals?|saves?|hits?|strikeouts?|ml)\b/i.test(line)) {
+  if (
+    !/\d\s*\+|^[1lI|]\s*\+/.test(line) &&
+    !/\b(?:over|under|td|yards?|yds?|points?|pts?|rebounds?|assists?|threes?|goals?|saves?|hits?|strikeouts?|ml)\b/i.test(
+      line
+    )
+  ) {
     if (line.length <= 4) return true;
     const words = line.split(/\s+/);
     if (words.every((w) => w.length <= 2 || !/[a-zA-Z]{2,}/.test(w))) return true;
   }
-  // Summary line like "Matthew Golden, 50+, 22+, 40+, 100+, 60+, 60+, 2+, 260+, James Cook"
+  // Summary line like "Matthew Golden, 50+, 22+, 40+, ..." or "2 Pick SGP, 2 Pick SGP, ..."
   const commaTokens = line.split(',');
-  if (commaTokens.length >= 4 && /\d+\+/.test(line)) return true;
+  if (commaTokens.length >= 3 && (/\d+\+/.test(line) || /\bpick\s+sgp\b/i.test(line))) {
+    return true;
+  }
   return false;
+}
+
+function defaultTargetForStat(statType: ParlayStatType): number | null {
+  switch (statType) {
+    case 'anytime_td':
+    case 'passing_tds':
+    case 'interceptions':
+    case 'receptions':
+    case 'threes':
+    case 'steals':
+    case 'blocks':
+    case 'goals':
+    case 'hockey_assists':
+    case 'shots_on_goal':
+    case 'saves':
+    case 'hits':
+    case 'strikeouts':
+    case 'home_runs':
+    case 'rbis':
+    case 'total_bases':
+      return 1;
+    default:
+      return null;
+  }
 }
 
 function extractSummaryHintTargets(rawLines: string[]): Array<number | null> {
@@ -205,17 +243,24 @@ function matchStatInText(
 function parseThresholdLine(
   line: string
 ): { target: number; direction: ParlayDirection; remainder: string } | null {
+  // Strip trailing right-aligned American odds (e.g. "1+ -760" -> "1+") and normalize "l+"/"I+"/"1 +" -> "1+"
+  const stripped = line
+    .replace(/\s+[+-]\d{3,6}$/, '')
+    .replace(/(?:^|(?<=\s))[lI|]\s*\+/g, '1+')
+    .replace(/(\d+(?:\.\d+)?)\s+\+/g, '$1+')
+    .trim();
+
   // 1. Leading threshold e.g. "50+", "260+ Jordan Love Passing Yards", "Over 249.5 Passing Yards"
-  const plusMatch = /^(\d+(?:\.\d+)?)\+\s*(.*)$/.exec(line);
+  const plusMatch = /^(\d+(?:\.\d+)?)\+\s*(.*)$/.exec(stripped);
   if (plusMatch) {
     const val = Number(plusMatch[1]);
     if (Number.isFinite(val) && val > 0 && val < 2000) {
       return { target: val, direction: 'over', remainder: plusMatch[2]!.trim() };
     }
   }
-  const ouMatch = /^(?:over|o|under|u)\s+(\d+(?:\.\d+)?)\s*(.*)$/i.exec(line);
+  const ouMatch = /^(?:over|o|under|u)\s+(\d+(?:\.\d+)?)\s*(.*)$/i.exec(stripped);
   if (ouMatch) {
-    const dir: ParlayDirection = /^u/i.test(line) ? 'under' : 'over';
+    const dir: ParlayDirection = /^u/i.test(stripped) ? 'under' : 'over';
     const val = Number(ouMatch[1]);
     if (Number.isFinite(val) && val > 0 && val < 2000) {
       return { target: val, direction: dir, remainder: ouMatch[2]!.trim() };
@@ -224,8 +269,8 @@ function parseThresholdLine(
 
   // 2. Trailing threshold after left-hand radio/jersey OCR noise: "oO ge 50+", "O - 10+ 2+"
   // Ignore if the line already looks like a full 1-line prop ("Josh Jacobs 50+ Rush + Rec Yards")
-  if (!matchStatInText(line)) {
-    const trailingPlus = /(?:^|[\s.])(\d+(?:\.\d+)?)\+$/.exec(line);
+  if (!matchStatInText(stripped)) {
+    const trailingPlus = /(?:^|[\s.])(\d+(?:\.\d+)?)\+$/.exec(stripped);
     if (trailingPlus) {
       const val = Number(trailingPlus[1]);
       if (Number.isFinite(val) && val > 0 && val < 2000) {
@@ -237,10 +282,20 @@ function parseThresholdLine(
   return null;
 }
 
-function extractMatchupFromText(lines: string[]): [string, string] | undefined {
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]!;
-    // Formats: "BUF Today 7:20 PM Watch GB", "BUF @ GB", "BUF vs GB"
+function extractAllMatchupsFromText(lines: string[]): Array<[string, string]> {
+  const seen = new Set<string>();
+  const pairs: Array<[string, string]> = [];
+  const addPair = (aRaw: string, bRaw: string) => {
+    const a = canonicalAbbr(aRaw);
+    const b = canonicalAbbr(bRaw);
+    if (a === b) return;
+    const key = [a, b].sort().join(':');
+    if (seen.has(key)) return;
+    seen.add(key);
+    pairs.push([a, b]);
+  };
+
+  for (const line of lines) {
     const vsMatch = /\b([A-Z]{2,3})\b(?:\s+(?:@|at|vs\.?|today|tonight|watch|final|q\d|\d{1,2}:\d{2}\s*(?:am|pm)?).*?|\s+)\b([A-Z]{2,3})\b/i.exec(
       line
     );
@@ -248,17 +303,19 @@ function extractMatchupFromText(lines: string[]): [string, string] | undefined {
       const a = vsMatch[1]!.toUpperCase();
       const b = vsMatch[2]!.toUpperCase();
       if (a !== b && isKnownTeamAbbr(a) && isKnownTeamAbbr(b)) {
-        return [canonicalAbbr(a), canonicalAbbr(b)];
+        addPair(a, b);
+        continue;
       }
     }
-    // Check two separate known team tokens on the same line
     const tokens = line.toUpperCase().match(/\b[A-Z]{2,3}\b/g) ?? [];
-    const teamTokens = tokens.filter((t) => isKnownTeamAbbr(t) && t !== 'TD' && t !== 'SGP' && t !== 'PM' && t !== 'AM');
-    if (teamTokens.length >= 2 && canonicalAbbr(teamTokens[0]!) !== canonicalAbbr(teamTokens[1]!)) {
-      return [canonicalAbbr(teamTokens[0]!), canonicalAbbr(teamTokens[1]!)];
+    const teamTokens = tokens.filter(
+      (t) => isKnownTeamAbbr(t) && t !== 'TD' && t !== 'SGP' && t !== 'PM' && t !== 'AM'
+    );
+    if (teamTokens.length >= 2) {
+      addPair(teamTokens[0]!, teamTokens[1]!);
     }
   }
-  return undefined;
+  return pairs;
 }
 
 function cleanPlayerNameCandidate(raw: string): string {
@@ -268,12 +325,18 @@ function cleanPlayerNameCandidate(raw: string): string {
     .replace(/\s{2,}/g, ' ')
     .trim();
 
-  // If radio+jersey OCR left junk tokens ahead of a Proper Name (e.g. "Sp James Cook" or "ge Matthew Golden"),
-  // strip leading short lowercase/symbol tokens until we hit a plausible capitalized name token
+  // If radio+jersey OCR left junk tokens ahead of a Proper Name (e.g. "Sp James Cook", "li Bo Nix", "ge Matthew Golden"),
+  // strip leading short symbol/non-initial noise tokens until we hit the player's real name tokens
   const tokens = cleaned.split(/\s+/);
   while (tokens.length > 2) {
     const first = tokens[0]!;
-    if (/^[a-z<%>+=~*'"\d]{1,3}$/.test(first) || !/^[A-Z]/.test(first)) {
+    const hasDot = first.includes('.');
+    if (
+      !hasDot &&
+      (/^[a-z<%>+=~*'"\d]{1,3}$/.test(first) ||
+        /^(?:[Il|]{1,2}|Ii|Li|Oo|Sp|Ge)$/.test(first) ||
+        !/^[A-Z]/.test(first))
+    ) {
       tokens.shift();
     } else {
       break;
@@ -370,26 +433,34 @@ export function parseDraftKingsSlipText(rawText: string): ParsedDraftKingsSlip {
   const warnings: string[] = [];
   let title = '';
   let isSgp = false;
+  let isSgpx = false;
   let oddsText: string | undefined;
   let boostLabel: string | undefined;
   let wagerUsd: number | undefined;
   let toPayUsd: number | undefined;
 
   for (const line of rawLines.slice(0, 10)) {
+    if (/\bsgpx\b/i.test(line)) {
+      isSgpx = true;
+    }
     if (/\bsgp\b|\bsame game parlay\b/i.test(line)) {
       isSgp = true;
     }
-    const pickMatch = /(\d+\s*Pick\s*Parlay|\bSGP\b.*?Parlay|\bParlay\b)/i.exec(line);
+    const pickMatch = /(\d+\s*Pick\s*Parlay|\bSGPx?\b.*?Parlay|\bParlay\b)/i.exec(line);
     if (!title && pickMatch) {
       const cleanedTitle = pickMatch[1]!.replace(/\s{2,}/g, ' ').trim();
       if (cleanedTitle) {
-        title = isSgp && !/sgp/i.test(cleanedTitle) ? `SGP · ${cleanedTitle}` : cleanedTitle;
+        title = isSgpx
+          ? `SGPx · ${cleanedTitle.replace(/^SGPx?\s*/i, '')}`
+          : isSgp && !/sgp/i.test(cleanedTitle)
+            ? `SGP · ${cleanedTitle}`
+            : cleanedTitle;
       }
-    }
-    const oddsMatches = line.match(/[+-]\d{3,6}/g);
-    if (oddsMatches && oddsMatches.length > 0 && !/parlay boost/i.test(line)) {
-      // DraftKings displays struck-through pre-boost odds followed by boosted odds; keep the final value
-      oddsText = oddsMatches[oddsMatches.length - 1];
+      const headerOdds = line.match(/[+-]\d{3,6}/g);
+      if (headerOdds && headerOdds.length > 0 && !/parlay boost/i.test(line)) {
+        // Keep the final boosted header odds, ignoring leg odds on later lines
+        oddsText = headerOdds[headerOdds.length - 1];
+      }
     }
     const wagerMatch = /wager[:\s]*\$?\s*(\d+(?:,\d{3})*(?:\.\d{1,2})?)/i.exec(line);
     if (wagerMatch) {
@@ -404,12 +475,18 @@ export function parseDraftKingsSlipText(rawText: string): ParsedDraftKingsSlip {
       boostLabel = boostMatch[1]!;
     }
   }
+  if (rawLines.some((l) => /\b\d+\s*pick\s*sgp\b/i.test(l))) {
+    isSgpx = true;
+  }
 
-  const matchupTeams = extractMatchupFromText(rawLines);
+  const allMatchups = extractAllMatchupsFromText(rawLines);
+  const matchupTeams =
+    !isSgpx && allMatchups.length === 1 ? allMatchups[0] : undefined;
   const summaryHints = extractSummaryHintTargets(rawLines);
   const contentLines = rawLines.filter((l) => !isNoiseLine(l));
 
   const legs: Array<Omit<ParlayLeg, 'id'> & { sportHint?: ParlaySport }> = [];
+  let defaultedTargetCount = 0;
   const sportVotes: Record<ParlaySport, number> = {
     nfl: 0,
     nba: 0,
@@ -423,12 +500,12 @@ export function parseDraftKingsSlipText(rawText: string): ParsedDraftKingsSlip {
     const line = contentLines[i]!;
     const next = i + 1 < contentLines.length ? contentLines[i + 1]! : '';
 
-    // Skip matchup footer line once we've reached it
-    if (matchupTeams && /\btoday\b|\bwatch\b|@/i.test(line) && line.toUpperCase().includes(matchupTeams[0])) {
+    // Skip matchup footer lines ("BUF Today 7:20 PM Watch GB")
+    if (/\btoday\b|\btonight\b|\bwatch\b/i.test(line) && extractAllMatchupsFromText([line]).length > 0) {
       continue;
     }
 
-    // Pattern 1: Leading threshold ("50+", "Over 249.5", etc.)
+    // Pattern 1: Leading threshold ("50+", "1+ -760", "Over 249.5", etc.)
     const thr = parseThresholdLine(line);
     if (thr) {
       if (thr.remainder) {
@@ -448,25 +525,33 @@ export function parseDraftKingsSlipText(rawText: string): ParsedDraftKingsSlip {
           });
           continue;
         }
-      } else if (next) {
-        // Two-line DraftKings SGP format: Line 1 = "50+", Line 2 = "Josh Jacobs Rushing + Receiving Yards"
-        const nextStat = matchStatInText(next);
-        if (nextStat && nextStat.playerName.length >= 2) {
-          if (nextStat.sportHint) sportVotes[nextStat.sportHint] += 2;
+      }
+      // Two-line DraftKings format: Line 1 = "50+" / "1+ -760", Line 2 = "Josh Jacobs Rushing + Receiving Yards"
+      const lookaheadMax = Math.min(contentLines.length - 1, i + 2);
+      let matchedTwoLine = false;
+      for (let j = i + 1; j <= lookaheadMax; j++) {
+        const candLine = contentLines[j]!;
+        const candStat = matchStatInText(candLine);
+        if (candStat && candStat.playerName.length >= 2) {
+          if (candStat.sportHint) sportVotes[candStat.sportHint] += 2;
           legs.push({
-            sport: nextStat.sportHint ?? 'nfl',
-            playerName: cleanPlayerNameCandidate(nextStat.playerName),
+            sport: candStat.sportHint ?? 'nfl',
+            playerName: cleanPlayerNameCandidate(candStat.playerName),
             matchupTeams,
-            statType: nextStat.statType,
+            statType: candStat.statType,
             target: thr.target,
             direction: thr.direction,
-            rawText: `${line} ${next}`,
-            sportHint: nextStat.sportHint,
+            rawText: `${line} ${candLine}`,
+            sportHint: candStat.sportHint,
           });
-          i++; // consumed next
-          continue;
+          i = j; // consumed through j
+          matchedTwoLine = true;
+          break;
         }
+        // Only skip 1 intermediate non-stat line if it doesn't itself look like another threshold
+        if (parseThresholdLine(candLine)) break;
       }
+      if (matchedTwoLine) continue;
     }
 
     // Pattern 2: Player name + stat on one line (e.g. "Josh Jacobs 50+ Rush + Rec Yards" or "James Cook Anytime TD")
@@ -553,7 +638,7 @@ export function parseDraftKingsSlipText(rawText: string): ParsedDraftKingsSlip {
       }
     }
 
-    // Pattern 3b: Standalone stat line whose threshold line above was garbled by OCR (recover target from DraftKings summary row)
+    // Pattern 3b: Standalone stat line whose threshold line above was garbled/missed by OCR
     const orphanStat = matchStatInText(line);
     if (
       orphanStat &&
@@ -561,16 +646,24 @@ export function parseDraftKingsSlipText(rawText: string): ParsedDraftKingsSlip {
       orphanStat.playerName.length >= 3
     ) {
       const hintedTarget = summaryHints[legs.length];
-      if (hintedTarget !== undefined && hintedTarget !== null && hintedTarget > 0) {
+      const fallbackTarget = defaultTargetForStat(orphanStat.statType);
+      const targetVal =
+        hintedTarget !== undefined && hintedTarget !== null && hintedTarget > 0
+          ? hintedTarget
+          : fallbackTarget;
+      if (targetVal !== null && targetVal > 0) {
+        if (hintedTarget === undefined || hintedTarget === null) {
+          defaultedTargetCount++;
+        }
         if (orphanStat.sportHint) sportVotes[orphanStat.sportHint] += 2;
         legs.push({
           sport: orphanStat.sportHint ?? 'nfl',
           playerName: cleanPlayerNameCandidate(orphanStat.playerName),
           matchupTeams,
           statType: orphanStat.statType,
-          target: hintedTarget,
+          target: targetVal,
           direction: 'over',
-          rawText: `${hintedTarget}+ ${line}`,
+          rawText: `${targetVal}+ ${line}`,
           sportHint: orphanStat.sportHint,
         });
         continue;
@@ -602,26 +695,36 @@ export function parseDraftKingsSlipText(rawText: string): ParsedDraftKingsSlip {
     }
   }
 
-  const finalLegs: ParlayLeg[] = legs.map((leg, idx) => ({
+  const dedupedLegs = dedupeAdjacentParlayLegs(
+    legs.map((leg, idx) => ({
+      id: `leg-${idx + 1}`,
+      sport: leg.sportHint ?? inferredSport,
+      playerName: leg.playerName,
+      teamAbbr: leg.teamAbbr,
+      matchupTeams: leg.matchupTeams,
+      statType: leg.statType,
+      target: leg.target,
+      direction: leg.direction,
+      rawText: leg.rawText,
+    }))
+  );
+  const finalLegs: ParlayLeg[] = dedupedLegs.map((leg, idx) => ({
+    ...leg,
     id: `leg-${idx + 1}`,
-    sport: leg.sportHint ?? inferredSport,
-    playerName: leg.playerName,
-    teamAbbr: leg.teamAbbr,
-    matchupTeams: leg.matchupTeams,
-    statType: leg.statType,
-    target: leg.target,
-    direction: leg.direction,
-    rawText: leg.rawText,
   }));
 
   if (finalLegs.length === 0) {
     warnings.push('No parlay legs detected cleanly — edit or add legs manually before saving.');
+  } else if (defaultedTargetCount > 0) {
+    warnings.push(
+      `${defaultedTargetCount} leg target${defaultedTargetCount > 1 ? 's' : ''} defaulted to 1+ after garbled OCR — double-check below.`
+    );
   }
 
   return {
     title: title || `${finalLegs.length > 0 ? `${finalLegs.length} Pick ` : ''}Parlay`,
     sport: inferredSport,
-    isSgp,
+    isSgp: isSgp || isSgpx,
     oddsText,
     boostLabel,
     wagerUsd,
@@ -630,4 +733,28 @@ export function parseDraftKingsSlipText(rawText: string): ParsedDraftKingsSlip {
     legs: finalLegs,
     warnings,
   };
+}
+
+/**
+ * Removes duplicate legs appearing within a small local window caused by
+ * overlapping vertical OCR tile boundaries.
+ */
+export function dedupeAdjacentParlayLegs(legs: readonly ParlayLeg[]): ParlayLeg[] {
+  const out: ParlayLeg[] = [];
+  for (const leg of legs) {
+    const normPlayer = (leg.playerName ?? '').toLowerCase().replace(/[^a-z]/g, '');
+    const normTeam = (leg.teamAbbr ?? '').toUpperCase();
+    const recent = out.slice(-3);
+    const dup = recent.some(
+      (prev) =>
+        prev.statType === leg.statType &&
+        prev.target === leg.target &&
+        (prev.teamAbbr ?? '').toUpperCase() === normTeam &&
+        (prev.playerName ?? '').toLowerCase().replace(/[^a-z]/g, '') === normPlayer
+    );
+    if (!dup) {
+      out.push(leg);
+    }
+  }
+  return out;
 }
