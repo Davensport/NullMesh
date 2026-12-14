@@ -9,14 +9,9 @@ pushd "%ROOT_DIR%" || goto :fail_root
 if "%NULLMESH_AUTO_RELAUNCH%"=="1" (
   echo [NullMesh] Waiting for previous instance to exit...
   if defined NULLMESH_PARENT_PID (
-    for /L %%W in (1,1,10) do (
-      tasklist /FI "PID eq %NULLMESH_PARENT_PID%" 2>nul | findstr /R /C:" %NULLMESH_PARENT_PID% " >nul 2>&1
-      if not errorlevel 1 (
-        ping -n 2 127.0.0.1 >nul
-      )
-    )
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Wait-Process -Id %NULLMESH_PARENT_PID% -Timeout 10 -ErrorAction SilentlyContinue" >nul 2>&1
   ) else (
-    ping -n 3 127.0.0.1 >nul
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Start-Sleep -Seconds 2" >nul 2>&1
   )
 )
 

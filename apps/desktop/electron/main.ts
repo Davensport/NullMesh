@@ -674,13 +674,21 @@ function registerIpcHandlers(): void {
       try {
         const child =
           process.platform === 'win32'
-            ? spawn('cmd.exe', ['/d', '/c', scriptPath], {
-                cwd: repoRoot,
-                env: childEnv,
-                detached: true,
-                stdio: 'ignore',
-                windowsHide: false,
-              })
+            ? spawn(
+                'cmd.exe',
+                ['/d', '/c', 'start "NullMesh Updater" cmd.exe /d /c "%NULLMESH_UPDATER_SCRIPT%"'],
+                {
+                  cwd: repoRoot,
+                  env: {
+                    ...childEnv,
+                    NULLMESH_UPDATER_SCRIPT: scriptPath,
+                  },
+                  detached: true,
+                  stdio: 'ignore',
+                  windowsHide: true,
+                  windowsVerbatimArguments: true,
+                }
+              )
             : spawn('bash', [scriptPath], {
                 cwd: repoRoot,
                 env: childEnv,
