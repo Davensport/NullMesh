@@ -16,6 +16,7 @@ import {
   RefreshCw,
   ExternalLink,
   Crosshair,
+  Zap,
 } from 'lucide-react';
 import type { VideoCodecPreference, VideoPresetId } from '@nullmesh/core';
 import type { MeshUiState, StreamOverlayItem } from '../webrtc/peerMesh.js';
@@ -741,6 +742,8 @@ interface StageViewProps {
     overlayType: 'ping' | 'stroke',
     points: Array<{ x: number; y: number }>
   ) => void;
+  onStartSupernode?: () => void;
+  onStopSupernode?: () => void;
 }
 
 export const StageView: React.FC<StageViewProps> = ({
@@ -761,6 +764,8 @@ export const StageView: React.FC<StageViewProps> = ({
   onSwitchCodec,
   onReconnect,
   onSendStreamOverlay,
+  onStartSupernode,
+  onStopSupernode,
 }) => {
   const [showHud, setShowHud] = useState(false);
   const [showSelfPreview, setShowSelfPreview] = useState(false);
@@ -988,6 +993,48 @@ export const StageView: React.FC<StageViewProps> = ({
             <Activity size={14} />
             Telemetry HUD
           </button>
+          {state.supernode.active && state.supernode.hostPeerId === state.localPeerId ? (
+            <button
+              type="button"
+              className="btn"
+              style={{
+                padding: '6px 10px',
+                fontSize: 12,
+                background: 'rgba(35, 165, 89, 0.2)',
+                border: '1px solid rgba(35, 165, 89, 0.5)',
+                color: '#7ef2a9',
+              }}
+              title="Hosting RAM-only E2EE screen-share relay (voice & chat stay Direct P2P). Click to stop and fall back to Direct P2P."
+              onClick={onStopSupernode}
+            >
+              <Zap size={14} />
+              Supernode Host · {state.supernode.relayedStreams} stream
+              {state.supernode.relayedStreams === 1 ? '' : 's'} ·{' '}
+              {(state.supernode.relayOutboundKbps / 1000).toFixed(1)} Mbps
+            </button>
+          ) : state.supernode.active ? (
+            <span
+              className="pill pill-green"
+              style={{ fontSize: 11, padding: '5px 10px' }}
+              title="Screen shares are relayed E2EE via the Supernode host (1× upload). Voice, camera, and chat stay Direct P2P."
+            >
+              <Zap size={12} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+              Supernode: {state.supernode.hostDisplayName ?? 'Host'} (1× Upload)
+            </span>
+          ) : (
+            onStartSupernode && (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ padding: '6px 10px', fontSize: 12 }}
+                title="Host a RAM-only E2EE screen-share Supernode relay so everyone uploads 1× instead of N× (voice & chat stay Direct P2P)."
+                onClick={onStartSupernode}
+              >
+                <Zap size={14} />
+                Host Supernode
+              </button>
+            )
+          )}
           <button
             type="button"
             className="btn btn-secondary"

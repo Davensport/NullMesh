@@ -57,7 +57,7 @@ if ! node "${ROOT_DIR}/scripts/check-update-state.mjs" --check-built; then
   NEED_BUILD=1
 fi
 
-if [[ ! -d "${ROOT_DIR}/node_modules" || ! -d "${ROOT_DIR}/node_modules/tesseract.js" ]]; then
+if [[ ! -d "${ROOT_DIR}/node_modules" || ! -d "${ROOT_DIR}/node_modules/tesseract.js" || ! -d "${ROOT_DIR}/node_modules/werift" ]]; then
   NEED_INSTALL=1
 fi
 

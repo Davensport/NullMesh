@@ -16,6 +16,7 @@ import type {
 import type { RoomVaultLoadResult, SavedPermanentRoom } from './roomVault.js';
 import type { VoiceHudAction, VoiceHudStatePayload } from './voiceHudTypes.js';
 import type { KeyHoldBackend } from './keyHoldMonitor.js';
+import type { SupernodeSignalMessage, SupernodeStatsSnapshot } from './supernodeSfu.js';
 
 export type { VoiceHudAction, VoiceHudStatePayload };
 
@@ -131,6 +132,23 @@ export interface NullMeshDesktopAPI {
   fetchLiveSports(
     sports: ParlaySport[]
   ): Promise<{ games: LiveGameSnapshot[]; fetchedAtMs: number; errors: string[] }>;
+  startSupernode(payload: {
+    sessionId: string;
+    hostPeerId: string;
+    iceServers?: Array<{ urls: string | string[]; username?: string; credential?: string }>;
+  }): Promise<{ ok: boolean }>;
+  stopSupernode(): Promise<void>;
+  supernodeSignal(payload: {
+    fromPeerId: string;
+    signal: SupernodeSignalMessage;
+  }): Promise<void>;
+  supernodeSetWatch(payload: { peerId: string; hiddenStreamIds: string[] }): Promise<void>;
+  supernodeEnsureSubscriber(peerId: string): Promise<void>;
+  supernodeRemovePeer(peerId: string): Promise<void>;
+  getSupernodeStats(): Promise<SupernodeStatsSnapshot | null>;
+  onSupernodeOutSignal(
+    listener: (payload: { toPeerId: string; signal: SupernodeSignalMessage }) => void
+  ): () => void;
   panicWipe(quitAfterWipe?: boolean): Promise<{ scrubbedFiles: number; scrubbedBytes: number }>;
 }
 
@@ -276,8 +294,24 @@ const api: NullMeshDesktopAPI = {
   finishFileReceiveStream: (streamId) => ipcRenderer.invoke('nullmesh:file-receive-finish', streamId),
   abortFileReceiveStream: (streamId) => ipcRenderer.invoke('nullmesh:file-receive-abort', streamId),
   saveBinaryFile: (payload) => ipcRenderer.invoke('nullmesh:save-binary-file', payload),
-  parlayOcrImage: (pngBytes) => ipcRenderer.invoke('nullmesh:parlay-ocr', pngBytes),
+  parlayOcrImage: (pngBytes: Uint8Array) => ipcRenderer.invoke('nullmesh:parlay-ocr', pngBytes),
   fetchLiveSports: (sports) => ipcRenderer.invoke('nullmesh:parlay-fetch-sports', sports),
+  startSupernode: (payload) => ipcRenderer.invoke('nullmesh:supernode-start', payload),
+  stopSupernode: () => ipcRenderer.invoke('nullmesh:supernode-stop'),
+  supernodeSignal: (payload) => ipcRenderer.invoke('nullmesh:supernode-signal', payload),
+  supernodeSetWatch: (payload) => ipcRenderer.invoke('nullmesh:supernode-watch', payload),
+  supernodeEnsureSubscriber: (peerId) =>
+    ipcRenderer.invoke('nullmesh:supernode-ensure-subscriber', peerId),
+  supernodeRemovePeer: (peerId) => ipcRenderer.invoke('nullmesh:supernode-remove-peer', peerId),
+  getSupernodeStats: () => ipcRenderer.invoke('nullmesh:supernode-stats'),
+  onSupernodeOutSignal: (listener) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      payload: { toPeerId: string; signal: SupernodeSignalMessage }
+    ) => listener(payload);
+    ipcRenderer.on('nullmesh:supernode-out-signal', handler);
+    return () => ipcRenderer.removeListener('nullmesh:supernode-out-signal', handler);
+  },
   panicWipe: (quitAfterWipe = false) => ipcRenderer.invoke('nullmesh:panic-wipe', quitAfterWipe),
 };
 

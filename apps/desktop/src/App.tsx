@@ -1295,6 +1295,12 @@ export const App: React.FC = () => {
         onSendStreamOverlay={(broadcasterId, type, points) =>
           void client.sendStreamOverlay(broadcasterId, type, points)
         }
+        onStartSupernode={
+          window.nullmeshAPI?.isElectron ? () => void client.startSupernode() : undefined
+        }
+        onStopSupernode={
+          window.nullmeshAPI?.isElectron ? () => void client.stopSupernode() : undefined
+        }
       />
 
       {chatOpen && (

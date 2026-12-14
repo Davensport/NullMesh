@@ -66,6 +66,8 @@ import {
   type PlatformCaptureInfo,
   type ScreenShareSlotClaim,
   type ServerToClientSignal,
+  type SupernodeRoomState,
+  type SupernodeTrackDescriptor,
   type TrackedParlay,
   type VideoCodecPreference,
   type VideoPresetId,
@@ -210,6 +212,7 @@ export interface MeshUiState {
   fileTransfers: FileTransferView[];
   parlays: TrackedParlay[];
   parlayFeed: ParlayFeedState;
+  supernode: SupernodeRoomState;
 }
 
 export interface ResumeRoomPayload {
@@ -596,6 +599,48 @@ export class NullMeshClient {
   private unsubscribeMusicEvent: (() => void) | null = null;
   private musicCommandChain: Promise<void> = Promise.resolve();
 
+  private supernodeState: SupernodeRoomState = {
+    active: false,
+    hostPeerId: null,
+    hostDisplayName: null,
+    sessionId: null,
+    relayedStreams: 0,
+    connectedSubscribers: 0,
+    relayOutboundKbps: 0,
+    error: null,
+  };
+  private sfuPubPc: RTCPeerConnection | null = null;
+  private readonly sfuPubSenders = new Map<string, RemoteScreenSenderState>();
+  private sfuPubChain: Promise<void> = Promise.resolve();
+  private readonly sfuPubPendingIce: RTCIceCandidateInit[] = [];
+  private sfuPubPrevOutboundBytes = 0;
+  private sfuPubPrevStatsMs = 0;
+  private sfuSubPc: RTCPeerConnection | null = null;
+  private sfuSubChain: Promise<void> = Promise.resolve();
+  private readonly sfuSubPendingIce: RTCIceCandidateInit[] = [];
+  private readonly sfuSubTrackMetaByMid = new Map<
+    string,
+    {
+      broadcasterPeerId: string;
+      streamId: string;
+      mediaStreamId: string;
+      label: string;
+      kind: 'video' | 'audio';
+    }
+  >();
+  private readonly sfuRemoteScreenStreams = new Map<
+    string,
+    {
+      streamId: string;
+      mediaStreamId: string;
+      peerId: string;
+      label: string;
+      stream: MediaStream;
+      audioTrackIds: Set<string>;
+    }
+  >();
+  private unsubscribeSupernodeSignal: (() => void) | null = null;
+
   constructor() {
     this.registry.registerStore(this.chatStore);
     this.registry.registerStore(this.diagLog);
@@ -664,6 +709,33 @@ export class NullMeshClient {
           this.streamMuted.get(streamId) ?? this.streamMuted.get(peerId)
         );
         remoteHasStreamAudio[streamId] = hasAudio;
+      }
+    }
+
+    for (const sfuEntry of this.sfuRemoteScreenStreams.values()) {
+      if (sfuEntry.stream.getVideoTracks().length === 0) continue;
+      if (remoteScreenStreams.some((s) => s.streamId === sfuEntry.streamId)) continue;
+      const hasAudio = sfuEntry.audioTrackIds.size > 0;
+      remoteScreenStreams.push({
+        streamId: sfuEntry.streamId,
+        mediaStreamId: sfuEntry.mediaStreamId,
+        peerId: sfuEntry.peerId,
+        label: sfuEntry.label,
+        stream: sfuEntry.stream,
+        hasAudio,
+      });
+      remoteStreamVolumes[sfuEntry.streamId] =
+        this.streamVolumes.get(sfuEntry.streamId) ?? this.streamVolumes.get(sfuEntry.peerId) ?? 100;
+      remoteStreamMuted[sfuEntry.streamId] = Boolean(
+        this.streamMuted.get(sfuEntry.streamId) ?? this.streamMuted.get(sfuEntry.peerId)
+      );
+      remoteHasStreamAudio[sfuEntry.streamId] = hasAudio;
+      if (!remoteStreams[sfuEntry.peerId]?.screenStream) {
+        remoteStreams[sfuEntry.peerId] = {
+          peerId: sfuEntry.peerId,
+          cameraStream: remoteStreams[sfuEntry.peerId]?.cameraStream ?? null,
+          screenStream: sfuEntry.stream,
+        };
       }
     }
 
@@ -798,6 +870,9 @@ export class NullMeshClient {
       parlayFeed: {
         ...this.parlayFeedState,
       },
+      supernode: {
+        ...this.supernodeState,
+      },
     };
   }
 
@@ -918,6 +993,718 @@ export class NullMeshClient {
     if (!hasSportCached && addedSport) {
       void this.refreshParlayFeedAsHost();
     }
+  }
+
+  isLocalSupernodeHost(): boolean {
+    return this.supernodeState.active && this.supernodeState.hostPeerId === this.localPeerId;
+  }
+
+  private getSupernodeIceServers(): Array<{
+    urls: string | string[];
+    username?: string;
+    credential?: string;
+  }> {
+    return this.iceServers.map((s) => ({
+      urls: s.urls,
+      ...(s.username ? { username: s.username } : {}),
+      ...(s.credential ? { credential: s.credential } : {}),
+    }));
+  }
+
+  private sendSupernodeSignal(
+    toPeerId: string,
+    signal: {
+      sessionId: string;
+      channel: 'pub' | 'sub';
+      signalType: 'offer' | 'answer' | 'ice';
+      sdp?: string;
+      candidate?: RTCIceCandidateInit | null;
+      streams?: SupernodeTrackDescriptor[];
+    }
+  ): void {
+    if (this.isLocalSupernodeHost() && window.nullmeshAPI?.supernodeSignal) {
+      void window.nullmeshAPI.supernodeSignal({ fromPeerId: this.localPeerId, signal });
+      return;
+    }
+    const hostId = this.supernodeState.hostPeerId;
+    if (!hostId) return;
+    const targetId = toPeerId === this.localPeerId ? hostId : toPeerId;
+    const hostCtx = this.peerCtx.get(targetId);
+    if (!hostCtx) return;
+    void this.sendDataChannelMessage(hostCtx, {
+      kind: 'supernode-signal',
+      sessionId: signal.sessionId,
+      channel: signal.channel,
+      signalType: signal.signalType,
+      sdp: signal.sdp,
+      candidate: signal.candidate,
+      streams: signal.streams,
+    });
+  }
+
+  private sendSupernodeWatchUpdate(): void {
+    const sessionId = this.supernodeState.sessionId;
+    if (!this.supernodeState.active || !sessionId) return;
+    const hiddenStreamIds = Array.from(this.hiddenStreamPeers);
+    if (this.isLocalSupernodeHost() && window.nullmeshAPI?.supernodeSetWatch) {
+      void window.nullmeshAPI.supernodeSetWatch({ peerId: this.localPeerId, hiddenStreamIds });
+      return;
+    }
+    const hostCtx = this.supernodeState.hostPeerId
+      ? this.peerCtx.get(this.supernodeState.hostPeerId)
+      : null;
+    if (hostCtx) {
+      void this.sendDataChannelMessage(hostCtx, {
+        kind: 'supernode-watch',
+        sessionId,
+        hiddenStreamIds,
+      });
+    }
+  }
+
+  private clearDirectScreenSenders(): void {
+    for (const ctx of this.peerCtx.values()) {
+      for (const senderState of ctx.screenSenders.values()) {
+        try {
+          ctx.pc.removeTrack(senderState.videoSender);
+        } catch {
+          // ignore
+        }
+        if (senderState.audioSender) {
+          try {
+            ctx.pc.removeTrack(senderState.audioSender);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      ctx.screenSenders.clear();
+      ctx.remoteScreenStreams.clear();
+      ctx.remoteScreenAudioByMediaStreamId.clear();
+      for (const oldTrackId of Array.from(ctx.remoteStreamAudioTrackIds)) {
+        ctx.remoteStreamAudioTrackIds.delete(oldTrackId);
+        const oldTrack = ctx.remoteAudioStream
+          .getAudioTracks()
+          .find((t) => t.id === oldTrackId);
+        if (oldTrack) {
+          ctx.remoteAudioStream.removeTrack(oldTrack);
+        }
+        this.audio.detachRemotePeerTrack(ctx.peerId, oldTrackId);
+      }
+    }
+  }
+
+  private clearSfuRemoteStreams(): void {
+    for (const entry of this.sfuRemoteScreenStreams.values()) {
+      for (const trackId of entry.audioTrackIds) {
+        this.audio.detachRemotePeerTrack(entry.peerId, trackId);
+      }
+    }
+    this.sfuRemoteScreenStreams.clear();
+    this.sfuSubTrackMetaByMid.clear();
+  }
+
+  private teardownSfuPeerConnections(): void {
+    this.clearSfuRemoteStreams();
+    this.bandwidth.removePeer('__supernode_pub__');
+    this.sfuPubPrevOutboundBytes = 0;
+    this.sfuPubPrevStatsMs = 0;
+    this.sfuPubSenders.clear();
+    this.sfuPubPendingIce.length = 0;
+    this.sfuSubPendingIce.length = 0;
+    if (this.sfuPubPc) {
+      try {
+        this.sfuPubPc.close();
+      } catch {
+        // ignore
+      }
+      this.sfuPubPc = null;
+    }
+    if (this.sfuSubPc) {
+      try {
+        this.sfuSubPc.close();
+      } catch {
+        // ignore
+      }
+      this.sfuSubPc = null;
+    }
+    this.sfuPubChain = Promise.resolve();
+    this.sfuSubChain = Promise.resolve();
+  }
+
+  private async syncDirectScreenSendersFromCapture(): Promise<void> {
+    const captured = this.capture.getScreenStreams();
+    if (captured.length === 0) return;
+    for (const ctx of this.peerCtx.values()) {
+      for (const entry of captured) {
+        if (ctx.screenSenders.has(entry.streamId)) continue;
+        const videoTrack = entry.stream.getVideoTracks()[0];
+        if (!videoTrack) continue;
+        const videoSender = ctx.pc.addTransceiver(videoTrack, {
+          direction: 'sendonly',
+          streams: [entry.stream],
+        }).sender;
+        this.applyCodecPreferences(videoSender, ctx.pc);
+        this.attachSFrameTransform(videoSender, 'encrypt', 'video', ctx.peerId);
+
+        let audioSender: RTCRtpSender | null = null;
+        const sysAudio = entry.stream.getAudioTracks()[0];
+        if (sysAudio) {
+          audioSender = ctx.pc.addTransceiver(sysAudio, {
+            direction: 'sendonly',
+            streams: [entry.stream],
+          }).sender;
+          this.attachSFrameTransform(audioSender, 'encrypt', 'audio', ctx.peerId);
+        }
+
+        ctx.screenSenders.set(entry.streamId, {
+          streamId: entry.streamId,
+          mediaStreamId: entry.stream.id,
+          videoSender,
+          audioSender,
+          lastAppliedEncoding: null,
+        });
+      }
+      await this.applySenderBitrateForPeer(ctx.peerId);
+    }
+  }
+
+  private async syncSfuPublisherTracks(forceRenegotiate = false): Promise<void> {
+    const activeSessionId = this.supernodeState.sessionId;
+    if (!this.supernodeState.active || !activeSessionId) return;
+
+    this.sfuPubChain = this.sfuPubChain
+      .then(async () => {
+        if (!this.supernodeState.active || this.supernodeState.sessionId !== activeSessionId) {
+          return;
+        }
+        const captured = this.capture.getScreenStreams();
+        if (captured.length === 0 && (!this.sfuPubPc || this.sfuPubSenders.size === 0)) {
+          return;
+        }
+
+        if (!this.sfuPubPc) {
+          const pc = new RTCPeerConnection({ iceServers: this.iceServers });
+          pc.onicecandidate = (ev) => {
+            if (ev.candidate && this.supernodeState.sessionId === activeSessionId) {
+              this.sendSupernodeSignal(this.supernodeState.hostPeerId ?? this.localPeerId, {
+                sessionId: activeSessionId,
+                channel: 'pub',
+                signalType: 'ice',
+                candidate: ev.candidate.toJSON(),
+              });
+            }
+          };
+          pc.onconnectionstatechange = () => {
+            this.diagLog.log('webrtc', `Supernode pub PC state: ${pc.connectionState}`);
+          };
+          this.sfuPubPc = pc;
+        }
+
+        const pc = this.sfuPubPc;
+        const desiredIds = new Set(captured.map((c) => c.streamId));
+        let structureChanged = forceRenegotiate;
+
+        for (const [streamId, existing] of Array.from(this.sfuPubSenders.entries())) {
+          if (!desiredIds.has(streamId)) {
+            try {
+              pc.removeTrack(existing.videoSender);
+            } catch {
+              // ignore
+            }
+            if (existing.audioSender) {
+              try {
+                pc.removeTrack(existing.audioSender);
+              } catch {
+                // ignore
+              }
+            }
+            this.sfuPubSenders.delete(streamId);
+            structureChanged = true;
+          }
+        }
+
+        for (const entry of captured) {
+          const videoTrack = entry.stream.getVideoTracks()[0];
+          const sysAudio = entry.stream.getAudioTracks()[0];
+          let senderState = this.sfuPubSenders.get(entry.streamId);
+
+          if (!senderState && videoTrack) {
+            const videoSender = pc.addTransceiver(videoTrack, {
+              direction: 'sendonly',
+              streams: [entry.stream],
+            }).sender;
+            this.applyCodecPreferences(videoSender, pc);
+            this.attachSFrameTransform(
+              videoSender,
+              'encrypt',
+              'video',
+              this.supernodeState.hostPeerId ?? this.localPeerId
+            );
+
+            let audioSender: RTCRtpSender | null = null;
+            if (sysAudio) {
+              audioSender = pc.addTransceiver(sysAudio, {
+                direction: 'sendonly',
+                streams: [entry.stream],
+              }).sender;
+              this.attachSFrameTransform(
+                audioSender,
+                'encrypt',
+                'audio',
+                this.supernodeState.hostPeerId ?? this.localPeerId
+              );
+            }
+
+            senderState = {
+              streamId: entry.streamId,
+              mediaStreamId: entry.stream.id,
+              videoSender,
+              audioSender,
+              lastAppliedEncoding: null,
+            };
+            this.sfuPubSenders.set(entry.streamId, senderState);
+            structureChanged = true;
+          } else if (senderState && videoTrack) {
+            if (senderState.videoSender.track !== videoTrack) {
+              await senderState.videoSender.replaceTrack(videoTrack);
+            }
+            if (sysAudio) {
+              if (senderState.audioSender) {
+                if (senderState.audioSender.track !== sysAudio) {
+                  await senderState.audioSender.replaceTrack(sysAudio);
+                }
+              } else {
+                senderState.audioSender = pc.addTransceiver(sysAudio, {
+                  direction: 'sendonly',
+                  streams: [entry.stream],
+                }).sender;
+                this.attachSFrameTransform(
+                  senderState.audioSender,
+                  'encrypt',
+                  'audio',
+                  this.supernodeState.hostPeerId ?? this.localPeerId
+                );
+                structureChanged = true;
+              }
+            } else if (senderState.audioSender) {
+              try {
+                pc.removeTrack(senderState.audioSender);
+              } catch {
+                // ignore
+              }
+              senderState.audioSender = null;
+              structureChanged = true;
+            }
+          }
+        }
+
+        await this.applySupernodePubBitrates();
+
+        if (!structureChanged) return;
+
+        const rawOffer = await pc.createOffer();
+        const mungedSdp = this.mungeSdp(rawOffer.sdp ?? '', true);
+        await pc.setLocalDescription({ type: 'offer', sdp: mungedSdp });
+
+        const transceivers = pc.getTransceivers();
+        const descriptors: SupernodeTrackDescriptor[] = [];
+        for (const entry of captured) {
+          const s = this.sfuPubSenders.get(entry.streamId);
+          if (!s) continue;
+          const vTr = transceivers.find((t) => t.sender === s.videoSender);
+          const aTr = s.audioSender
+            ? transceivers.find((t) => t.sender === s.audioSender)
+            : undefined;
+          descriptors.push({
+            streamId: entry.streamId,
+            mediaStreamId: entry.stream.id,
+            broadcasterPeerId: this.localPeerId,
+            label: entry.label,
+            ...(vTr?.mid ? { videoMid: vTr.mid } : {}),
+            ...(aTr?.mid ? { audioMid: aTr.mid } : {}),
+          });
+        }
+
+        this.sendSupernodeSignal(this.supernodeState.hostPeerId ?? this.localPeerId, {
+          sessionId: activeSessionId,
+          channel: 'pub',
+          signalType: 'offer',
+          sdp: pc.localDescription?.sdp ?? mungedSdp,
+          streams: descriptors,
+        });
+      })
+      .catch((err) => {
+        this.diagLog.log('error', 'Supernode pub sync failed', {
+          message: err instanceof Error ? err.message : String(err),
+        });
+      });
+    await this.sfuPubChain;
+  }
+
+  private async applySupernodePubBitrates(): Promise<void> {
+    if (!this.sfuPubPc || this.sfuPubSenders.size === 0) return;
+    const streamDivisor = Math.max(1, this.sfuPubSenders.size);
+    const target = this.bandwidth.computePeerEncodingParams('__supernode_pub__', 1);
+    const captured = this.capture.getScreenStreams();
+
+    for (const senderState of this.sfuPubSenders.values()) {
+      try {
+        const streamEntry = captured.find((s) => s.streamId === senderState.streamId);
+        const streamPresetId = streamEntry?.presetId ?? this.screenPresetId;
+        const trackSettings = senderState.videoSender.track?.getSettings?.();
+        const smartBps = computeSmartStreamBitrateBps(
+          Math.round(target.maxBitrateBps / streamDivisor),
+          VIDEO_PRESETS[streamPresetId],
+          trackSettings?.width,
+          trackSettings?.height,
+          this.preferredCodec
+        );
+        const perStreamBitrate = Math.max(250_000, smartBps);
+        const prev = senderState.lastAppliedEncoding;
+        if (
+          prev &&
+          prev.active &&
+          prev.maxFramerate === target.maxFramerate &&
+          prev.scaleResolutionDownBy === target.scaleResolutionDownBy &&
+          Math.abs(prev.maxBitrate - perStreamBitrate) < prev.maxBitrate * 0.05
+        ) {
+          continue;
+        }
+        const params = senderState.videoSender.getParameters();
+        if (!params.encodings || params.encodings.length === 0) {
+          params.encodings = [{}];
+        }
+        params.encodings[0]!.active = true;
+        params.encodings[0]!.maxBitrate = perStreamBitrate;
+        params.encodings[0]!.maxFramerate = target.maxFramerate;
+        params.encodings[0]!.scaleResolutionDownBy = target.scaleResolutionDownBy;
+        await senderState.videoSender.setParameters(params);
+        senderState.lastAppliedEncoding = {
+          maxBitrate: perStreamBitrate,
+          maxFramerate: target.maxFramerate,
+          scaleResolutionDownBy: target.scaleResolutionDownBy,
+          active: true,
+        };
+      } catch {
+        // Ignore transient parameter error
+      }
+    }
+  }
+
+  private async handleIncomingSupernodeSignal(signal: {
+    sessionId: string;
+    channel: 'pub' | 'sub';
+    signalType: 'offer' | 'answer' | 'ice';
+    sdp?: string;
+    candidate?: RTCIceCandidateInit | null;
+    streams?: SupernodeTrackDescriptor[];
+  }): Promise<void> {
+    if (!this.supernodeState.active || signal.sessionId !== this.supernodeState.sessionId) {
+      return;
+    }
+
+    if (signal.channel === 'pub') {
+      this.sfuPubChain = this.sfuPubChain
+        .then(async () => {
+          const pc = this.sfuPubPc;
+          if (!pc || this.supernodeState.sessionId !== signal.sessionId) return;
+          if (signal.signalType === 'answer' && signal.sdp) {
+            await pc.setRemoteDescription({ type: 'answer', sdp: signal.sdp });
+            const queued = this.sfuPubPendingIce.splice(0, this.sfuPubPendingIce.length);
+            for (const cand of queued) {
+              await pc.addIceCandidate(cand).catch(() => {});
+            }
+          } else if (signal.signalType === 'ice' && signal.candidate?.candidate) {
+            if (!pc.remoteDescription) {
+              this.sfuPubPendingIce.push(signal.candidate);
+            } else {
+              await pc.addIceCandidate(signal.candidate).catch(() => {});
+            }
+          }
+        })
+        .catch(() => {});
+      await this.sfuPubChain;
+      return;
+    }
+
+    if (signal.channel === 'sub') {
+      this.sfuSubChain = this.sfuSubChain
+        .then(async () => {
+          if (!this.supernodeState.active || this.supernodeState.sessionId !== signal.sessionId) {
+            return;
+          }
+          if (!this.sfuSubPc) {
+            const pc = new RTCPeerConnection({ iceServers: this.iceServers });
+            pc.onicecandidate = (ev) => {
+              if (ev.candidate && this.supernodeState.sessionId === signal.sessionId) {
+                this.sendSupernodeSignal(this.supernodeState.hostPeerId ?? this.localPeerId, {
+                  sessionId: signal.sessionId,
+                  channel: 'sub',
+                  signalType: 'ice',
+                  candidate: ev.candidate.toJSON(),
+                });
+              }
+            };
+            pc.ontrack = (ev) => {
+              const mid = ev.transceiver.mid ?? '';
+              const meta = this.sfuSubTrackMetaByMid.get(mid);
+              if (!meta) return;
+              const kind = ev.track.kind === 'audio' ? 'audio' : 'video';
+              this.attachSFrameTransform(ev.receiver, 'decrypt', kind, meta.broadcasterPeerId);
+
+              let entry = this.sfuRemoteScreenStreams.get(meta.streamId);
+              if (!entry) {
+                entry = {
+                  streamId: meta.streamId,
+                  mediaStreamId: meta.mediaStreamId,
+                  peerId: meta.broadcasterPeerId,
+                  label: meta.label,
+                  stream: new MediaStream(),
+                  audioTrackIds: new Set<string>(),
+                };
+                this.sfuRemoteScreenStreams.set(meta.streamId, entry);
+              }
+
+              if (kind === 'video') {
+                entry.stream = new MediaStream([ev.track]);
+                ev.track.onended = () => {
+                  const cur = this.sfuRemoteScreenStreams.get(meta.streamId);
+                  if (cur && cur.stream.getVideoTracks().some((t) => t.id === ev.track.id)) {
+                    const remaining = cur.stream
+                      .getVideoTracks()
+                      .filter((t) => t.id !== ev.track.id && t.readyState === 'live');
+                    cur.stream = new MediaStream(remaining);
+                    if (remaining.length === 0 && cur.audioTrackIds.size === 0) {
+                      this.sfuRemoteScreenStreams.delete(meta.streamId);
+                    }
+                    this.emit();
+                  }
+                };
+              } else {
+                entry.audioTrackIds.add(ev.track.id);
+                const vol = this.getEffectiveStreamVolume(meta.streamId, meta.broadcasterPeerId);
+                this.audio.attachRemotePeerTrack(
+                  meta.broadcasterPeerId,
+                  ev.track,
+                  vol,
+                  'stream',
+                  meta.streamId
+                );
+                ev.track.onended = () => {
+                  const cur = this.sfuRemoteScreenStreams.get(meta.streamId);
+                  if (cur) {
+                    cur.audioTrackIds.delete(ev.track.id);
+                    if (cur.stream.getVideoTracks().length === 0 && cur.audioTrackIds.size === 0) {
+                      this.sfuRemoteScreenStreams.delete(meta.streamId);
+                    }
+                  }
+                  this.audio.detachRemotePeerTrack(meta.broadcasterPeerId, ev.track.id);
+                  this.emit();
+                };
+              }
+              this.emit();
+            };
+            this.sfuSubPc = pc;
+          }
+
+          const pc = this.sfuSubPc;
+          if (signal.signalType === 'offer' && signal.sdp) {
+            const incomingStreams = signal.streams ?? [];
+            const incomingIds = new Set(incomingStreams.map((s) => s.streamId));
+            for (const [streamId, oldEntry] of Array.from(this.sfuRemoteScreenStreams.entries())) {
+              if (!incomingIds.has(streamId)) {
+                for (const tid of oldEntry.audioTrackIds) {
+                  this.audio.detachRemotePeerTrack(oldEntry.peerId, tid);
+                }
+                this.sfuRemoteScreenStreams.delete(streamId);
+              }
+            }
+            this.sfuSubTrackMetaByMid.clear();
+            for (const s of incomingStreams) {
+              if (s.videoMid) {
+                this.sfuSubTrackMetaByMid.set(s.videoMid, {
+                  broadcasterPeerId: s.broadcasterPeerId,
+                  streamId: s.streamId,
+                  mediaStreamId: s.mediaStreamId,
+                  label: s.label,
+                  kind: 'video',
+                });
+              }
+              if (s.audioMid) {
+                this.sfuSubTrackMetaByMid.set(s.audioMid, {
+                  broadcasterPeerId: s.broadcasterPeerId,
+                  streamId: s.streamId,
+                  mediaStreamId: s.mediaStreamId,
+                  label: s.label,
+                  kind: 'audio',
+                });
+              }
+            }
+
+            await pc.setRemoteDescription({ type: 'offer', sdp: signal.sdp });
+            const queued = this.sfuSubPendingIce.splice(0, this.sfuSubPendingIce.length);
+            for (const cand of queued) {
+              await pc.addIceCandidate(cand).catch(() => {});
+            }
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            this.sendSupernodeSignal(this.supernodeState.hostPeerId ?? this.localPeerId, {
+              sessionId: signal.sessionId,
+              channel: 'sub',
+              signalType: 'answer',
+              sdp: pc.localDescription?.sdp ?? answer.sdp,
+            });
+            this.emit();
+          } else if (signal.signalType === 'ice' && signal.candidate?.candidate) {
+            if (!pc.remoteDescription) {
+              this.sfuSubPendingIce.push(signal.candidate);
+            } else {
+              await pc.addIceCandidate(signal.candidate).catch(() => {});
+            }
+          }
+        })
+        .catch((err) => {
+          this.diagLog.log('error', 'Supernode sub signal failed', {
+            message: err instanceof Error ? err.message : String(err),
+          });
+        });
+      await this.sfuSubChain;
+    }
+  }
+
+  async startSupernode(): Promise<{ ok: boolean; error?: string }> {
+    if (!window.nullmeshAPI?.startSupernode) {
+      return { ok: false, error: 'Hybrid Supernode requires the NullMesh desktop app.' };
+    }
+    if (this.supernodeState.active && !this.isLocalSupernodeHost()) {
+      return {
+        ok: false,
+        error: `${this.supernodeState.hostDisplayName ?? 'Another peer'} is already hosting Supernode.`,
+      };
+    }
+    if (this.isLocalSupernodeHost()) {
+      return { ok: true };
+    }
+
+    const sessionId = randomId('sn');
+    this.unsubscribeSupernodeSignal?.();
+    this.unsubscribeSupernodeSignal = window.nullmeshAPI.onSupernodeOutSignal((payload) => {
+      if (!this.isLocalSupernodeHost() || payload.signal.sessionId !== sessionId) return;
+      if (payload.toPeerId === this.localPeerId) {
+        void this.handleIncomingSupernodeSignal(payload.signal);
+        return;
+      }
+      const targetCtx = this.peerCtx.get(payload.toPeerId);
+      if (targetCtx) {
+        void this.sendDataChannelMessage(targetCtx, {
+          kind: 'supernode-signal',
+          sessionId: payload.signal.sessionId,
+          channel: payload.signal.channel,
+          signalType: payload.signal.signalType,
+          sdp: payload.signal.sdp,
+          candidate: payload.signal.candidate,
+          streams: payload.signal.streams,
+        });
+      }
+    });
+
+    await window.nullmeshAPI.startSupernode({
+      sessionId,
+      hostPeerId: this.localPeerId,
+      iceServers: this.getSupernodeIceServers(),
+    });
+
+    this.supernodeState = {
+      active: true,
+      hostPeerId: this.localPeerId,
+      hostDisplayName: this.displayName,
+      sessionId,
+      relayedStreams: 0,
+      connectedSubscribers: 0,
+      relayOutboundKbps: 0,
+      error: null,
+    };
+
+    this.clearDirectScreenSenders();
+
+    if (this.connected) {
+      await this.broadcastDataChannel({
+        kind: 'supernode-state',
+        active: true,
+        hostPeerId: this.localPeerId,
+        hostDisplayName: this.displayName,
+        sessionId,
+      });
+    }
+
+    await window.nullmeshAPI.supernodeEnsureSubscriber(this.localPeerId);
+    for (const peerId of this.peerCtx.keys()) {
+      await window.nullmeshAPI.supernodeEnsureSubscriber(peerId);
+    }
+
+    await this.syncSfuPublisherTracks(true);
+    this.sendSupernodeWatchUpdate();
+    this.diagLog.log('webrtc', 'Started Hybrid Supernode SFU host', { sessionId });
+    this.emit();
+    return { ok: true };
+  }
+
+  private async handleSupernodeEnded(systemNotice?: string): Promise<void> {
+    if (!this.supernodeState.active) return;
+    if (this.unsubscribeSupernodeSignal) {
+      this.unsubscribeSupernodeSignal();
+      this.unsubscribeSupernodeSignal = null;
+    }
+    this.teardownSfuPeerConnections();
+    this.supernodeState = {
+      active: false,
+      hostPeerId: null,
+      hostDisplayName: null,
+      sessionId: null,
+      relayedStreams: 0,
+      connectedSubscribers: 0,
+      relayOutboundKbps: 0,
+      error: null,
+    };
+    await this.syncDirectScreenSendersFromCapture();
+    if (systemNotice) {
+      this.diagLog.log('webrtc', systemNotice);
+    }
+    this.emit();
+  }
+
+  async stopSupernode(broadcast = true): Promise<void> {
+    const wasLocal = this.isLocalSupernodeHost();
+    if (this.unsubscribeSupernodeSignal) {
+      this.unsubscribeSupernodeSignal();
+      this.unsubscribeSupernodeSignal = null;
+    }
+    if (wasLocal && window.nullmeshAPI?.stopSupernode) {
+      await window.nullmeshAPI.stopSupernode().catch(() => {});
+    }
+    this.teardownSfuPeerConnections();
+    this.supernodeState = {
+      active: false,
+      hostPeerId: null,
+      hostDisplayName: null,
+      sessionId: null,
+      relayedStreams: 0,
+      connectedSubscribers: 0,
+      relayOutboundKbps: 0,
+      error: null,
+    };
+    if (broadcast && this.connected) {
+      await this.broadcastDataChannel({
+        kind: 'supernode-state',
+        active: false,
+        hostPeerId: null,
+        hostDisplayName: null,
+        sessionId: null,
+      });
+    }
+    await this.syncDirectScreenSendersFromCapture();
+    this.emit();
   }
 
   async startParlayFeedHost(): Promise<{ ok: boolean; error?: string }> {
@@ -2990,33 +3777,35 @@ export class NullMeshClient {
       this.attachSFrameTransform(ctx.cameraSender, 'encrypt', 'video', ctx.peerId);
     }
 
-    for (const entry of this.capture.getScreenStreams()) {
-      const screenTrack = entry.stream.getVideoTracks()[0];
-      if (!screenTrack || ctx.screenSenders.has(entry.streamId)) continue;
-      const videoSender = ctx.pc.addTransceiver(screenTrack, {
-        direction: 'sendonly',
-        streams: [entry.stream],
-      }).sender;
-      this.applyCodecPreferences(videoSender, ctx.pc);
-      this.attachSFrameTransform(videoSender, 'encrypt', 'video', ctx.peerId);
-
-      let audioSender: RTCRtpSender | null = null;
-      const sysAudio = entry.stream.getAudioTracks()[0];
-      if (sysAudio) {
-        audioSender = ctx.pc.addTransceiver(sysAudio, {
+    if (!this.supernodeState.active) {
+      for (const entry of this.capture.getScreenStreams()) {
+        const screenTrack = entry.stream.getVideoTracks()[0];
+        if (!screenTrack || ctx.screenSenders.has(entry.streamId)) continue;
+        const videoSender = ctx.pc.addTransceiver(screenTrack, {
           direction: 'sendonly',
           streams: [entry.stream],
         }).sender;
-        this.attachSFrameTransform(audioSender, 'encrypt', 'audio', ctx.peerId);
-      }
+        this.applyCodecPreferences(videoSender, ctx.pc);
+        this.attachSFrameTransform(videoSender, 'encrypt', 'video', ctx.peerId);
 
-      ctx.screenSenders.set(entry.streamId, {
-        streamId: entry.streamId,
-        mediaStreamId: entry.stream.id,
-        videoSender,
-        audioSender,
-        lastAppliedEncoding: null,
-      });
+        let audioSender: RTCRtpSender | null = null;
+        const sysAudio = entry.stream.getAudioTracks()[0];
+        if (sysAudio) {
+          audioSender = ctx.pc.addTransceiver(sysAudio, {
+            direction: 'sendonly',
+            streams: [entry.stream],
+          }).sender;
+          this.attachSFrameTransform(audioSender, 'encrypt', 'audio', ctx.peerId);
+        }
+
+        ctx.screenSenders.set(entry.streamId, {
+          streamId: entry.streamId,
+          mediaStreamId: entry.stream.id,
+          videoSender,
+          audioSender,
+          lastAppliedEncoding: null,
+        });
+      }
     }
 
     const musicTrack = this.musicAudio.getTrack();
@@ -3189,6 +3978,17 @@ export class NullMeshClient {
             parlay,
           });
         }
+      }
+      if (this.isLocalSupernodeHost() && this.supernodeState.sessionId) {
+        void this.sendDataChannelMessage(ctx, {
+          kind: 'supernode-state',
+          active: true,
+          hostPeerId: this.supernodeState.hostPeerId,
+          hostDisplayName: this.supernodeState.hostDisplayName,
+          sessionId: this.supernodeState.sessionId,
+        }).then(() => {
+          void window.nullmeshAPI?.supernodeEnsureSubscriber(ctx.peerId);
+        });
       }
     };
 
@@ -3753,6 +4553,69 @@ export class NullMeshClient {
         if (now - this.lastParlayRemoteRefreshMs >= 4000) {
           this.lastParlayRemoteRefreshMs = now;
           void this.refreshParlayFeedAsHost();
+        }
+        break;
+      }
+      case 'supernode-state': {
+        if (payload.active) {
+          if (this.isLocalSupernodeHost()) break;
+          if (!payload.hostPeerId || !payload.sessionId) break;
+          if (this.supernodeState.sessionId !== payload.sessionId) {
+            this.teardownSfuPeerConnections();
+          }
+          this.supernodeState = {
+            active: true,
+            hostPeerId: payload.hostPeerId,
+            hostDisplayName:
+              payload.hostDisplayName ?? this.room?.getPeer(fromPeerId)?.displayName ?? 'Host',
+            sessionId: payload.sessionId,
+            relayedStreams: 0,
+            connectedSubscribers: 0,
+            relayOutboundKbps: 0,
+            error: null,
+          };
+          this.clearDirectScreenSenders();
+          this.sendSupernodeWatchUpdate();
+          await this.syncSfuPublisherTracks(true);
+          this.emit();
+        } else if (fromPeerId === this.supernodeState.hostPeerId) {
+          await this.handleSupernodeEnded('Supernode stopped — resumed Direct P2P.');
+        }
+        break;
+      }
+      case 'supernode-signal': {
+        if (this.isLocalSupernodeHost()) {
+          if (payload.sessionId === this.supernodeState.sessionId && window.nullmeshAPI?.supernodeSignal) {
+            await window.nullmeshAPI.supernodeSignal({
+              fromPeerId,
+              signal: {
+                sessionId: payload.sessionId,
+                channel: payload.channel,
+                signalType: payload.signalType,
+                sdp: payload.sdp,
+                candidate: payload.candidate,
+                streams: payload.streams,
+              },
+            });
+          }
+        } else {
+          await this.handleIncomingSupernodeSignal({
+            sessionId: payload.sessionId,
+            channel: payload.channel,
+            signalType: payload.signalType,
+            sdp: payload.sdp,
+            candidate: payload.candidate,
+            streams: payload.streams,
+          });
+        }
+        break;
+      }
+      case 'supernode-watch': {
+        if (this.isLocalSupernodeHost() && payload.sessionId === this.supernodeState.sessionId) {
+          await window.nullmeshAPI?.supernodeSetWatch({
+            peerId: fromPeerId,
+            hiddenStreamIds: payload.hiddenStreamIds,
+          });
         }
         break;
       }
@@ -4746,53 +5609,57 @@ export class NullMeshClient {
         this.localScreenStartedAtMs = performance.now();
       }
 
-      for (const ctx of this.peerCtx.values()) {
-        const existingSender = ctx.screenSenders.get(streamId);
-        let videoSender: RTCRtpSender | null = existingSender?.videoSender ?? null;
-        let audioSender: RTCRtpSender | null = existingSender?.audioSender ?? null;
+      if (this.supernodeState.active) {
+        await this.syncSfuPublisherTracks();
+      } else {
+        for (const ctx of this.peerCtx.values()) {
+          const existingSender = ctx.screenSenders.get(streamId);
+          let videoSender: RTCRtpSender | null = existingSender?.videoSender ?? null;
+          let audioSender: RTCRtpSender | null = existingSender?.audioSender ?? null;
 
-        if (videoTrack) {
+          if (videoTrack) {
+            if (videoSender) {
+              await videoSender.replaceTrack(videoTrack);
+            } else {
+              videoSender = ctx.pc.addTransceiver(videoTrack, {
+                direction: 'sendonly',
+                streams: [stream],
+              }).sender;
+              this.applyCodecPreferences(videoSender, ctx.pc);
+              this.attachSFrameTransform(videoSender, 'encrypt', 'video', ctx.peerId);
+            }
+          }
+
+          const sysAudio = stream.getAudioTracks()[0];
+          if (sysAudio) {
+            if (audioSender) {
+              await audioSender.replaceTrack(sysAudio);
+            } else {
+              audioSender = ctx.pc.addTransceiver(sysAudio, {
+                direction: 'sendonly',
+                streams: [stream],
+              }).sender;
+              this.attachSFrameTransform(audioSender, 'encrypt', 'audio', ctx.peerId);
+            }
+          } else if (audioSender) {
+            try {
+              ctx.pc.removeTrack(audioSender);
+            } catch {
+              // ignore
+            }
+            audioSender = null;
+          }
+
           if (videoSender) {
-            await videoSender.replaceTrack(videoTrack);
-          } else {
-            videoSender = ctx.pc.addTransceiver(videoTrack, {
-              direction: 'sendonly',
-              streams: [stream],
-            }).sender;
-            this.applyCodecPreferences(videoSender, ctx.pc);
-            this.attachSFrameTransform(videoSender, 'encrypt', 'video', ctx.peerId);
+            ctx.screenSenders.set(streamId, {
+              streamId,
+              mediaStreamId: stream.id,
+              videoSender,
+              audioSender,
+              lastAppliedEncoding: null,
+            });
+            await this.applySenderBitrateForPeer(ctx.peerId);
           }
-        }
-
-        const sysAudio = stream.getAudioTracks()[0];
-        if (sysAudio) {
-          if (audioSender) {
-            await audioSender.replaceTrack(sysAudio);
-          } else {
-            audioSender = ctx.pc.addTransceiver(sysAudio, {
-              direction: 'sendonly',
-              streams: [stream],
-            }).sender;
-            this.attachSFrameTransform(audioSender, 'encrypt', 'audio', ctx.peerId);
-          }
-        } else if (audioSender) {
-          try {
-            ctx.pc.removeTrack(audioSender);
-          } catch {
-            // ignore
-          }
-          audioSender = null;
-        }
-
-        if (videoSender) {
-          ctx.screenSenders.set(streamId, {
-            streamId,
-            mediaStreamId: stream.id,
-            videoSender,
-            audioSender,
-            lastAppliedEncoding: null,
-          });
-          await this.applySenderBitrateForPeer(ctx.peerId);
         }
       }
 
@@ -4830,6 +5697,10 @@ export class NullMeshClient {
           }
         }
         ctx.screenSenders.delete(streamId);
+      }
+
+      if (this.supernodeState.active) {
+        await this.syncSfuPublisherTracks();
       }
 
       const remaining = this.capture.getScreenStreams();
@@ -4880,6 +5751,10 @@ export class NullMeshClient {
         }
       }
       ctx.screenSenders.clear();
+    }
+
+    if (this.supernodeState.active) {
+      await this.syncSfuPublisherTracks();
     }
 
     await this.broadcastDataChannel({ kind: 'slot-release', peerId: this.localPeerId });
@@ -5511,6 +6386,15 @@ export class NullMeshClient {
           this.audio.setRemoteStreamVolume(sk, this.getEffectiveStreamVolume(sk, peerId));
         }
       }
+      for (const sfuEntry of this.sfuRemoteScreenStreams.values()) {
+        this.audio.setRemoteStreamVolume(
+          sfuEntry.streamId,
+          this.getEffectiveStreamVolume(sfuEntry.streamId, sfuEntry.peerId)
+        );
+      }
+      if (this.supernodeState.active && this.supernodeState.sessionId) {
+        this.sendSupernodeWatchUpdate();
+      }
     }
 
     if (prevKey !== nextKey) {
@@ -5572,6 +6456,12 @@ export class NullMeshClient {
           void this.runNegotiation(ctx, true);
         }
       }
+      if (this.supernodeState.active && this.sfuPubPc && this.sfuPubSenders.size > 0) {
+        for (const s of this.sfuPubSenders.values()) {
+          this.applyCodecPreferences(s.videoSender, this.sfuPubPc);
+        }
+        void this.syncSfuPublisherTracks(true);
+      }
     }
     if (opts.screenPresetId) {
       this.screenPresetId = opts.screenPresetId;
@@ -5585,8 +6475,14 @@ export class NullMeshClient {
           s.lastAppliedEncoding = null;
         }
       }
+      for (const s of this.sfuPubSenders.values()) {
+        s.lastAppliedEncoding = null;
+      }
       for (const peerId of this.peerCtx.keys()) {
         await this.applySenderBitrateForPeer(peerId);
+      }
+      if (this.supernodeState.active) {
+        await this.applySupernodePubBitrates();
       }
     }
     if (opts.audioProfileId) {
@@ -5595,6 +6491,9 @@ export class NullMeshClient {
     }
     if (opts.uplinkCapKbps !== undefined) {
       this.bandwidth.setUplinkCapKbps(opts.uplinkCapKbps);
+      if (this.supernodeState.active) {
+        await this.applySupernodePubBitrates();
+      }
     }
     if (opts.maxScreenSlots !== undefined) {
       const evicted = this.slotGuard.setMaxSlots(opts.maxScreenSlots);
@@ -5674,6 +6573,19 @@ export class NullMeshClient {
     }
     this.handleFileDataChannelClosed(peerId);
     this.audio.detachRemotePeerAudio(peerId);
+    for (const [streamId, sfuEntry] of Array.from(this.sfuRemoteScreenStreams.entries())) {
+      if (sfuEntry.peerId === peerId) {
+        for (const tid of sfuEntry.audioTrackIds) {
+          this.audio.detachRemotePeerTrack(peerId, tid);
+        }
+        this.sfuRemoteScreenStreams.delete(streamId);
+      }
+    }
+    if (this.isLocalSupernodeHost()) {
+      void window.nullmeshAPI?.supernodeRemovePeer(peerId);
+    } else if (this.supernodeState.active && this.supernodeState.hostPeerId === peerId) {
+      void this.handleSupernodeEnded('Supernode host disconnected — fell back to Direct P2P.');
+    }
     for (const c of this.slotGuard.getSlotsForPeer(peerId)) {
       const sk = getSlotKey(c);
       this.viewerQualitySelections.delete(sk);
@@ -6053,12 +6965,94 @@ export class NullMeshClient {
         // Ignore transient stats read error
       }
     }
+
+    if (this.supernodeState.active && this.sfuPubPc && this.sfuPubPc.connectionState === 'connected') {
+      try {
+        const sfuStats = await this.sfuPubPc.getStats();
+        let outboundBytes = 0;
+        let outWidth: number | undefined;
+        let outHeight: number | undefined;
+        let outFps: number | undefined;
+        let outCodec: string | undefined;
+        let encoderImpl: string | undefined;
+        const codecs = new Map<string, string>();
+        sfuStats.forEach((report) => {
+          if (report.type === 'codec' && typeof report.mimeType === 'string') {
+            codecs.set(report.id, report.mimeType);
+          }
+        });
+        let bestBytes = -1;
+        sfuStats.forEach((report) => {
+          if (report.type === 'outbound-rtp' && !report.isRemote) {
+            const bytes = Number(report.bytesSent ?? 0);
+            outboundBytes += bytes;
+            if (report.kind === 'video' && report.active !== false && bytes >= bestBytes) {
+              bestBytes = bytes;
+              outWidth = report.frameWidth;
+              outHeight = report.frameHeight;
+              outFps = report.framesPerSecond;
+              encoderImpl = report.encoderImplementation;
+              outCodec = codecs.get(report.codecId)?.replace('video/', '').toUpperCase();
+            }
+          }
+        });
+        const dtSec =
+          this.sfuPubPrevStatsMs > 0
+            ? Math.max(0.25, (now - this.sfuPubPrevStatsMs) / 1000)
+            : 1;
+        const outboundKbps =
+          this.sfuPubPrevStatsMs > 0
+            ? Math.max(0, Math.round(((outboundBytes - this.sfuPubPrevOutboundBytes) * 8) / dtSec / 1000))
+            : 0;
+        this.sfuPubPrevOutboundBytes = outboundBytes;
+        this.sfuPubPrevStatsMs = now;
+        this.bandwidth.ingestPeerStats(
+          {
+            peerId: '__supernode_pub__',
+            rttMs: 0,
+            packetLossPct: 0,
+            outboundKbps,
+            inboundKbps: 0,
+            actualWidth: outWidth,
+            actualHeight: outHeight,
+            actualFps: outFps,
+            codecName: outCodec,
+            encoderImpl,
+            isHardwareEncoder: encoderImpl
+              ? /nvenc|amf|vaapi|qsv|mediafoundation|d3d12|videotoolbox|external/i.test(encoderImpl)
+              : undefined,
+            iceRoute: 'host',
+          },
+          1
+        );
+        await this.applySupernodePubBitrates();
+      } catch {
+        // Ignore transient SFU pub stats error
+      }
+    }
+
+    if (this.isLocalSupernodeHost() && window.nullmeshAPI?.getSupernodeStats) {
+      try {
+        const sfuSnap = await window.nullmeshAPI.getSupernodeStats();
+        if (sfuSnap) {
+          this.supernodeState = {
+            ...this.supernodeState,
+            relayedStreams: sfuSnap.relayedStreams,
+            connectedSubscribers: sfuSnap.connectedSubscribers,
+            relayOutboundKbps: sfuSnap.relayOutboundKbps,
+          };
+        }
+      } catch {
+        // Ignore transient SFU stats error
+      }
+    }
+
     this.emit();
   }
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.63',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.64',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,
@@ -6086,6 +7080,7 @@ export class NullMeshClient {
         negotiation: { ...c.negotiationStats },
       })),
       sframe: { ...this.sframeStats },
+      supernode: { ...this.supernodeState },
       audio: this.audio.getDiagnostics(),
       loopback: this.capture.getLoopbackStats(),
     });
@@ -6093,6 +7088,7 @@ export class NullMeshClient {
 
   async leaveRoom(): Promise<void> {
     this.intentionalLeave = true;
+    await this.stopSupernode(false);
     this.clearReconnectTimer();
     this.stopWsKeepalive();
     if (this.nostrHelloRetryTimer !== null) {

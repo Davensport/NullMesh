@@ -1,12 +1,12 @@
 {
   "name": "@nullmesh/desktop",
-  "version": "0.1.63",
+  "version": "0.1.64",
   "private": true,
   "type": "module",
   "main": "dist-electron/main.cjs",
   "scripts": {
     "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
-    "build:electron": "node scripts/build-native-audio.mjs && esbuild electron/main.ts --bundle --platform=node --format=cjs --outfile=dist-electron/main.cjs --external:electron --external:tesseract.js --external:@tesseract.js-data/eng --alias:@nullmesh/signaling=../../packages/signaling/src/server.ts && esbuild electron/preload.ts --bundle --platform=node --format=cjs --outfile=dist-electron/preload.cjs --external:electron",
+    "build:electron": "node scripts/build-native-audio.mjs && esbuild electron/main.ts --bundle --platform=node --format=cjs --outfile=dist-electron/main.cjs --external:electron --external:werift --external:tesseract.js --external:@tesseract.js-data/eng --alias:@nullmesh/signaling=../../packages/signaling/src/server.ts && esbuild electron/preload.ts --bundle --platform=node --format=cjs --outfile=dist-electron/preload.cjs --external:electron",
     "build:renderer": "vite build",
     "build": "npm run build:renderer && npm run build:electron",
     "dev:web": "vite --port 5173 --strictPort",
@@ -19,7 +19,8 @@
     "lucide-react": "^0.468.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "tesseract.js": "^7.0.0"
+    "tesseract.js": "^7.0.0",
+    "werift": "^0.29.4"
   },
   "devDependencies": {
     "@types/react": "^18.3.17",

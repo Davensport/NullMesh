@@ -78,6 +78,7 @@ if errorlevel 1 (
 
 if not exist "%ROOT_DIR%\node_modules\electron\package.json" set "NEED_INSTALL=1"
 if not exist "%ROOT_DIR%\node_modules\tesseract.js\package.json" set "NEED_INSTALL=1"
+if not exist "%ROOT_DIR%\node_modules\werift\package.json" set "NEED_INSTALL=1"
 if "!NEED_INSTALL!"=="1" (
   echo [NullMesh] Installing updated dependencies ^(takes ~30s^)...
   call npm.cmd install

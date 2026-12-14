@@ -59,6 +59,11 @@ import {
   shutdownParlayOcrWorker,
 } from './parlayTracker.js';
 import { KeyHoldMonitor } from './keyHoldMonitor.js';
+import {
+  SupernodeSfu,
+  type SupernodeSignalMessage,
+  type SupernodeStatsSnapshot,
+} from './supernodeSfu.js';
 import type { ParlaySport } from '@nullmesh/core';
 
 // Consume any in-memory auto-rejoin room payload handed over across an update relaunch.
@@ -100,6 +105,7 @@ const popoutWindows = new Map<string, BrowserWindow>();
 let ephemeralSession: Electron.Session | null = null;
 let pendingDisplaySourceId: string | null = null;
 let embeddedSignaling: NullMeshSignalingServer | null = null;
+let activeSupernode: SupernodeSfu | null = null;
 let registeredPttAccelerator: string | null = null;
 let registeredMuteAccelerator: string | null = null;
 let registeredDeafenAccelerator: string | null = null;
@@ -1072,6 +1078,68 @@ function registerIpcHandlers(): void {
     return fetchLiveSportsSnapshot(sports);
   });
 
+  ipcMain.handle(
+    'nullmesh:supernode-start',
+    (
+      _event,
+      payload: {
+        sessionId: string;
+        hostPeerId: string;
+        iceServers?: Array<{ urls: string | string[]; username?: string; credential?: string }>;
+      }
+    ) => {
+      activeSupernode?.stop();
+      activeSupernode = new SupernodeSfu({
+        sessionId: payload.sessionId,
+        hostPeerId: payload.hostPeerId,
+        iceServers: payload.iceServers,
+        onSignal: (toPeerId, signal) => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('nullmesh:supernode-out-signal', { toPeerId, signal });
+          }
+        },
+      });
+      return { ok: true };
+    }
+  );
+
+  ipcMain.handle('nullmesh:supernode-stop', () => {
+    activeSupernode?.stop();
+    activeSupernode = null;
+  });
+
+  ipcMain.handle(
+    'nullmesh:supernode-signal',
+    async (
+      _event,
+      payload: { fromPeerId: string; signal: SupernodeSignalMessage }
+    ) => {
+      await activeSupernode?.handleSignal(payload.fromPeerId, payload.signal);
+    }
+  );
+
+  ipcMain.handle(
+    'nullmesh:supernode-watch',
+    (
+      _event,
+      payload: { peerId: string; hiddenStreamIds: string[] }
+    ) => {
+      activeSupernode?.setHiddenStreams(payload.peerId, payload.hiddenStreamIds);
+    }
+  );
+
+  ipcMain.handle('nullmesh:supernode-ensure-subscriber', (_event, peerId: string) => {
+    activeSupernode?.ensureSubscriber(peerId);
+  });
+
+  ipcMain.handle('nullmesh:supernode-remove-peer', (_event, peerId: string) => {
+    activeSupernode?.removePeer(peerId);
+  });
+
+  ipcMain.handle('nullmesh:supernode-stats', (): SupernodeStatsSnapshot | null => {
+    return activeSupernode?.getStats() ?? null;
+  });
+
   ipcMain.handle('nullmesh:panic-wipe', async (_event, quitAfterWipe = false) => {
     closeVoiceHudWindow(false);
     lastHudState = null;
@@ -1079,6 +1147,8 @@ function registerIpcHandlers(): void {
     stopNativeLoopback();
     abortAllActiveFileReceiveStreams();
     void shutdownParlayOcrWorker();
+    activeSupernode?.stop();
+    activeSupernode = null;
     musicBot.stop(mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined);
     publicTunnel.stop();
     scrubAndDeleteRoomVault();
@@ -1169,6 +1239,8 @@ app.on('before-quit', async () => {
   stopNativeLoopback();
   abortAllActiveFileReceiveStreams();
   void shutdownParlayOcrWorker();
+  activeSupernode?.stop();
+  activeSupernode = null;
   musicBot.stop();
   publicTunnel.stop();
   if (embeddedSignaling) {

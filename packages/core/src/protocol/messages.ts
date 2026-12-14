@@ -4,6 +4,26 @@ import type { ScreenShareSlotClaim } from '../media/slotGuard.js';
 import type { MusicBotRoomState } from '../media/musicBotCommands.js';
 import type { LiveGameSnapshot, TrackedParlay } from '../parlay/parlayTypes.js';
 
+export interface SupernodeTrackDescriptor {
+  streamId: string;
+  mediaStreamId: string;
+  broadcasterPeerId: string;
+  label: string;
+  videoMid?: string;
+  audioMid?: string;
+}
+
+export interface SupernodeRoomState {
+  active: boolean;
+  hostPeerId: string | null;
+  hostDisplayName: string | null;
+  sessionId: string | null;
+  relayedStreams: number;
+  connectedSubscribers: number;
+  relayOutboundKbps: number;
+  error: string | null;
+}
+
 /**
  * Plaintext signaling payloads BEFORE encryption with the room's AES-256-GCM
  * signaling key. The signaling server never sees any of these fields.
@@ -238,6 +258,32 @@ export type PeerDataChannelPayload =
     }
   | {
       kind: 'parlay-feed-refresh-req';
+    }
+  | {
+      kind: 'supernode-state';
+      active: boolean;
+      hostPeerId: string | null;
+      hostDisplayName: string | null;
+      sessionId: string | null;
+    }
+  | {
+      kind: 'supernode-signal';
+      sessionId: string;
+      channel: 'pub' | 'sub';
+      signalType: 'offer' | 'answer' | 'ice';
+      sdp?: string;
+      candidate?: {
+        candidate?: string;
+        sdpMid?: string | null;
+        sdpMLineIndex?: number | null;
+        usernameFragment?: string | null;
+      } | null;
+      streams?: SupernodeTrackDescriptor[];
+    }
+  | {
+      kind: 'supernode-watch';
+      sessionId: string;
+      hiddenStreamIds: string[];
     };
 
 export function isValidRoomToken(token: unknown): token is string {
@@ -449,6 +495,67 @@ export function isValidDataChannelPayload(msg: unknown): msg is PeerDataChannelP
       );
     case 'parlay-feed-refresh-req':
       return true;
+    case 'supernode-state':
+      return (
+        typeof candidate.active === 'boolean' &&
+        (candidate.hostPeerId === null ||
+          (typeof candidate.hostPeerId === 'string' && candidate.hostPeerId.length <= 64)) &&
+        (candidate.hostDisplayName === null ||
+          (typeof candidate.hostDisplayName === 'string' &&
+            candidate.hostDisplayName.length <= 64)) &&
+        (candidate.sessionId === null ||
+          (typeof candidate.sessionId === 'string' && candidate.sessionId.length <= 80))
+      );
+    case 'supernode-signal': {
+      const validChannel = candidate.channel === 'pub' || candidate.channel === 'sub';
+      const validSignalType =
+        candidate.signalType === 'offer' ||
+        candidate.signalType === 'answer' ||
+        candidate.signalType === 'ice';
+      if (
+        typeof candidate.sessionId !== 'string' ||
+        candidate.sessionId.length < 1 ||
+        candidate.sessionId.length > 80 ||
+        !validChannel ||
+        !validSignalType
+      ) {
+        return false;
+      }
+      if (candidate.sdp !== undefined && typeof candidate.sdp !== 'string') {
+        return false;
+      }
+      if (candidate.streams !== undefined) {
+        if (!Array.isArray(candidate.streams) || candidate.streams.length > 18) {
+          return false;
+        }
+        for (const s of candidate.streams) {
+          if (
+            !s ||
+            typeof s !== 'object' ||
+            typeof (s as SupernodeTrackDescriptor).streamId !== 'string' ||
+            (s as SupernodeTrackDescriptor).streamId.length > 96 ||
+            typeof (s as SupernodeTrackDescriptor).mediaStreamId !== 'string' ||
+            (s as SupernodeTrackDescriptor).mediaStreamId.length > 96 ||
+            typeof (s as SupernodeTrackDescriptor).broadcasterPeerId !== 'string' ||
+            (s as SupernodeTrackDescriptor).broadcasterPeerId.length > 64 ||
+            typeof (s as SupernodeTrackDescriptor).label !== 'string' ||
+            (s as SupernodeTrackDescriptor).label.length > 64
+          ) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    case 'supernode-watch':
+      return (
+        typeof candidate.sessionId === 'string' &&
+        candidate.sessionId.length >= 1 &&
+        candidate.sessionId.length <= 80 &&
+        Array.isArray(candidate.hiddenStreamIds) &&
+        candidate.hiddenStreamIds.length <= 24 &&
+        candidate.hiddenStreamIds.every((id) => typeof id === 'string' && id.length <= 96)
+      );
     default:
       return false;
   }

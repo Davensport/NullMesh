@@ -188,6 +188,8 @@ export {
   type ClientToServerSignal,
   type ServerToClientSignal,
   type PeerDataChannelPayload,
+  type SupernodeTrackDescriptor,
+  type SupernodeRoomState,
 } from './protocol/messages.js';
 
 export {
