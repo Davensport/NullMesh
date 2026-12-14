@@ -960,9 +960,9 @@ textarea {
 
 .chat-tab-bar {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px;
-  padding: 8px 12px;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+  padding: 8px 10px;
   border-bottom: 1px solid var(--border-subtle);
   background: rgba(10, 13, 22, 0.55);
 }

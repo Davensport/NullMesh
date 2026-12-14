@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { PlatformCaptureInfo, MusicTrackInfo } from '@nullmesh/core';
+import type { PlatformCaptureInfo, MusicTrackInfo, LiveGameSnapshot, ParlaySport } from '@nullmesh/core';
 import type { DesktopCaptureSourceItem } from './platformCapture.js';
 import type {
   LoopbackStartOptions,
@@ -122,6 +122,10 @@ export interface NullMeshDesktopAPI {
     suggestedFilename: string;
     bytes: Uint8Array;
   }): Promise<{ saved: boolean; cancelled: boolean; error?: string }>;
+  parlayOcrImage(pngBytes: Uint8Array): Promise<{ ok: boolean; text: string; error?: string }>;
+  fetchLiveSports(
+    sports: ParlaySport[]
+  ): Promise<{ games: LiveGameSnapshot[]; fetchedAtMs: number; errors: string[] }>;
   panicWipe(quitAfterWipe?: boolean): Promise<{ scrubbedFiles: number; scrubbedBytes: number }>;
 }
 
@@ -261,6 +265,8 @@ const api: NullMeshDesktopAPI = {
   finishFileReceiveStream: (streamId) => ipcRenderer.invoke('nullmesh:file-receive-finish', streamId),
   abortFileReceiveStream: (streamId) => ipcRenderer.invoke('nullmesh:file-receive-abort', streamId),
   saveBinaryFile: (payload) => ipcRenderer.invoke('nullmesh:save-binary-file', payload),
+  parlayOcrImage: (pngBytes) => ipcRenderer.invoke('nullmesh:parlay-ocr', pngBytes),
+  fetchLiveSports: (sports) => ipcRenderer.invoke('nullmesh:parlay-fetch-sports', sports),
   panicWipe: (quitAfterWipe = false) => ipcRenderer.invoke('nullmesh:panic-wipe', quitAfterWipe),
 };
 

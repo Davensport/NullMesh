@@ -1142,7 +1142,10 @@ export const App: React.FC = () => {
           musicBotActive={state.musicBot.active}
           musicBotPaused={state.musicBot.paused}
           fileTransfers={state.fileTransfers}
+          parlays={state.parlays}
           onStartMusicBot={() => void handleStartMusicBot()}
+          onUpsertParlay={(parlay) => client.upsertParlay(parlay)}
+          onRemoveParlay={(parlayId) => client.removeParlay(parlayId)}
           onSendMessage={(txt) => client.sendChatMessage(txt)}
           onSendImage={(dataUrl, caption) => client.sendChatImage(dataUrl, caption)}
           onOfferFile={(file, caption) => client.offerP2PFile(file, caption)}

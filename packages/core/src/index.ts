@@ -70,6 +70,7 @@ export {
   decryptVideoFrame,
   isAv1Bitstream,
   isAnnexBBitstream,
+  measureH264SliceHeaderPrefixBytes,
 } from './crypto/videoFraming.js';
 
 export {
@@ -188,3 +189,26 @@ export {
   type ServerToClientSignal,
   type PeerDataChannelPayload,
 } from './protocol/messages.js';
+
+export {
+  PARLAY_STAT_LABELS,
+  type ParlaySport,
+  type ParlayStatType,
+  type ParlayDirection,
+  type ParlayLeg,
+  type TrackedParlay,
+  type LivePlayerStats,
+  type LiveGameSnapshot,
+  type LegLiveStatus,
+  type LegLiveEvaluation,
+  type ParlayLiveEvaluation,
+  type ParsedDraftKingsSlip,
+} from './parlay/parlayTypes.js';
+
+export { parseDraftKingsSlipText } from './parlay/draftKingsParser.js';
+
+export {
+  normalizePlayerName,
+  evaluateParlayLeg,
+  evaluateParlay,
+} from './parlay/parlayEvaluator.js';

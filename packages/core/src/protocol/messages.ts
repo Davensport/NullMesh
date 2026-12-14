@@ -2,6 +2,7 @@ import type { EncryptedEnvelope } from '../crypto/e2ee.js';
 import type { VideoPresetId } from '../media/codecNegotiator.js';
 import type { ScreenShareSlotClaim } from '../media/slotGuard.js';
 import type { MusicBotRoomState } from '../media/musicBotCommands.js';
+import type { TrackedParlay } from '../parlay/parlayTypes.js';
 
 /**
  * Plaintext signaling payloads BEFORE encryption with the room's AES-256-GCM
@@ -218,6 +219,14 @@ export type PeerDataChannelPayload =
       kind: 'file-cancel';
       transferId: string;
       reason?: string;
+    }
+  | {
+      kind: 'parlay-upsert';
+      parlay: TrackedParlay;
+    }
+  | {
+      kind: 'parlay-remove';
+      parlayId: string;
     };
 
 export function isValidRoomToken(token: unknown): token is string {
@@ -384,6 +393,39 @@ export function isValidDataChannelPayload(msg: unknown): msg is PeerDataChannelP
         /^[a-f0-9]{32}$/.test(candidate.transferId) &&
         (candidate.reason === undefined ||
           (typeof candidate.reason === 'string' && candidate.reason.length <= 200))
+      );
+    case 'parlay-upsert': {
+      const p = candidate.parlay as Record<string, unknown> | undefined;
+      return Boolean(
+        p &&
+          typeof p === 'object' &&
+          typeof p.id === 'string' &&
+          p.id.length >= 1 &&
+          p.id.length <= 80 &&
+          typeof p.ownerPeerId === 'string' &&
+          typeof p.ownerName === 'string' &&
+          typeof p.title === 'string' &&
+          p.title.length <= 120 &&
+          typeof p.sport === 'string' &&
+          Array.isArray(p.legs) &&
+          p.legs.length <= 30 &&
+          p.legs.every(
+            (leg) =>
+              Boolean(leg) &&
+              typeof leg === 'object' &&
+              typeof (leg as { id?: unknown }).id === 'string' &&
+              typeof (leg as { statType?: unknown }).statType === 'string' &&
+              typeof (leg as { target?: unknown }).target === 'number' &&
+              Number.isFinite((leg as { target: number }).target)
+          ) &&
+          typeof p.createdAtMs === 'number'
+      );
+    }
+    case 'parlay-remove':
+      return (
+        typeof candidate.parlayId === 'string' &&
+        candidate.parlayId.length >= 1 &&
+        candidate.parlayId.length <= 80
       );
     default:
       return false;

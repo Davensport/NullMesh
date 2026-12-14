@@ -439,9 +439,11 @@ describe('E2EE Room Secrets, ECDH P-256 Pairwise Keys, ReplayGuard, and SFrame',
       new Uint8Array([0x00, 0x00, 0x00, 0x01, ...ppsBody])
     );
     const idrStart = expectedSpsLen + expectedPpsLen;
-    expect(encKeyFrame.subarray(idrStart, idrStart + 5)).toEqual(
-      new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65])
+    // IDR keeps [00 00 00 01 65 88 84] (NAL + slice header prefix) unencrypted ahead of SFrame header (0x87)
+    expect(encKeyFrame.subarray(idrStart, idrStart + 7)).toEqual(
+      new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84])
     );
+    expect(encKeyFrame[idrStart + 7]).toBe(0x80 | 7);
     // Verify no unescaped 00 00 00 or 00 00 01 exists inside encrypted IDR payload
     const escapedPayload = encKeyFrame.subarray(idrStart + 5);
     for (let i = 0; i <= escapedPayload.byteLength - 3; i++) {
@@ -461,10 +463,11 @@ describe('E2EE Room Secrets, ECDH P-256 Pairwise Keys, ReplayGuard, and SFrame',
       ])
     );
 
-    // 3-byte start-code delta frame on sender still emits 4-byte start code matching VideoRtpDepacketizerH264
+    // 3-byte start-code P-slice delta frame emits 4-byte start code + slice header prefix (0x9a) + 0x86
     const delta3Byte = new Uint8Array([0x00, 0x00, 0x01, 0x41, 0x9a, 0x11, 0x22, 0x33]);
     const encDelta = await encryptVideoFrame(sender, delta3Byte, 'peer-1:video');
-    expect(encDelta.subarray(0, 5)).toEqual(new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x41]));
+    expect(encDelta.subarray(0, 6)).toEqual(new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x41, 0x9a]));
+    expect(encDelta[6]).toBe(0x80 | 6);
     const decDelta = await decryptVideoFrame(receiver, encDelta, 'peer-1:video');
     expect(decDelta).toEqual(new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x11, 0x22, 0x33]));
 

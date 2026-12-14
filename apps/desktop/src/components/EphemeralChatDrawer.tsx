@@ -13,9 +13,16 @@ import {
   X,
   MessageSquare,
   Music,
+  Trophy,
 } from 'lucide-react';
-import { formatFileSize, type EphemeralChatView, type PeerState } from '@nullmesh/core';
+import {
+  formatFileSize,
+  type EphemeralChatView,
+  type PeerState,
+  type TrackedParlay,
+} from '@nullmesh/core';
 import type { FileTransferView } from '../webrtc/peerMesh.js';
+import { ParlayTrackerPanel } from './ParlayTrackerPanel.js';
 import {
   doesMessageMentionUser,
   extractMentionQuery,
@@ -31,7 +38,10 @@ interface EphemeralChatDrawerProps {
   musicBotActive?: boolean;
   musicBotPaused?: boolean;
   fileTransfers?: FileTransferView[];
+  parlays?: TrackedParlay[];
   onStartMusicBot?: () => void;
+  onUpsertParlay?: (parlay: TrackedParlay) => Promise<void>;
+  onRemoveParlay?: (parlayId: string) => Promise<void>;
   onSendMessage: (text: string) => Promise<void>;
   onSendImage: (imageDataUrl: string, caption: string) => Promise<void>;
   onOfferFile?: (file: File, caption: string) => Promise<void>;
@@ -92,7 +102,10 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
   musicBotActive = false,
   musicBotPaused = false,
   fileTransfers = [],
+  parlays = [],
   onStartMusicBot,
+  onUpsertParlay,
+  onRemoveParlay,
   onSendMessage,
   onSendImage,
   onOfferFile,
@@ -104,7 +117,7 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
   onWipeChat,
   onExportOneOff,
 }) => {
-  const [activeTab, setActiveTab] = useState<'chat' | 'music'>('chat');
+  const [activeTab, setActiveTab] = useState<'chat' | 'music' | 'parlays'>('chat');
   const [draft, setDraft] = useState('');
   const [caretIndex, setCaretIndex] = useState(0);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -271,6 +284,7 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
   };
 
   const handlePaste = (e: React.ClipboardEvent) => {
+    if (activeTab === 'parlays') return;
     const items = e.clipboardData?.items;
     if (!items) return;
     for (const item of items) {
@@ -388,9 +402,28 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
           )}
           {musicUnread > 0 && <span className="chat-tab-badge">{musicUnread}</span>}
         </button>
+        <button
+          type="button"
+          className={`chat-tab-btn ${activeTab === 'parlays' ? 'active' : ''}`}
+          onClick={() => setActiveTab('parlays')}
+        >
+          <Trophy size={13} />
+          <span>Parlays</span>
+          {parlays.length > 0 && <span className="chat-tab-badge">{parlays.length}</span>}
+        </button>
       </div>
 
-      <div ref={listRef} className="chat-messages">
+      {activeTab === 'parlays' ? (
+        <ParlayTrackerPanel
+          parlays={parlays}
+          localPeerId={localPeerId}
+          localDisplayName={localDisplayName}
+          onUpsertParlay={onUpsertParlay ?? (async () => {})}
+          onRemoveParlay={onRemoveParlay ?? (async () => {})}
+        />
+      ) : (
+        <>
+        <div ref={listRef} className="chat-messages">
         {visibleMessages.length === 0 && activeTab === 'music' ? (
           <div
             style={{
@@ -888,6 +921,8 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
           </button>
         </div>
       </form>
+      </>
+      )}
 
       {lightboxUrl && (
         <div className="image-lightbox" onClick={() => setLightboxUrl(null)}>

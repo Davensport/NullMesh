@@ -303,6 +303,71 @@ function parseH264LeadingPrefix(buf: Uint8Array): {
   return { nals, paramSetBytes, vclNalStart };
 }
 
+function readExpGolombAt(
+  buf: Uint8Array,
+  bitOffset: number
+): { val: number; nextBitOffset: number } | null {
+  const totalBits = buf.byteLength * 8;
+  let pos = bitOffset;
+  let leadingZeros = 0;
+  while (pos < totalBits && leadingZeros <= 16) {
+    const bit = (buf[pos >> 3]! >> (7 - (pos & 7))) & 1;
+    pos++;
+    if (bit === 1) break;
+    leadingZeros++;
+  }
+  if (leadingZeros > 16 || (leadingZeros === 0 && pos > totalBits)) {
+    return null;
+  }
+  if (pos + leadingZeros > totalBits) {
+    return null;
+  }
+  let suffix = 0;
+  for (let i = 0; i < leadingZeros; i++) {
+    const bit = (buf[pos >> 3]! >> (7 - (pos & 7))) & 1;
+    pos++;
+    suffix = (suffix << 1) | bit;
+  }
+  const val = (1 << leadingZeros) - 1 + suffix;
+  return { val, nextBitOffset: pos };
+}
+
+/**
+ * Measures the H.264 VCL slice header prefix (`first_mb_in_slice`, `slice_type`,
+ * `pic_parameter_set_id`) in bytes immediately following the 1-byte NAL header.
+ * WebRTC's `H264SpsPpsTracker` parses these fields on the unencrypted wire NAL
+ * before `RTCRtpScriptTransform` runs and drops frames if `pps_id` is unreadable.
+ * Returns `0` for legacy SFrame payloads whose byte 1 is `0x80..0xbf` (`slice_type > 9`).
+ */
+export function measureH264SliceHeaderPrefixBytes(vclNalWithHeader: Uint8Array): number {
+  if (vclNalWithHeader.byteLength < 2) return 0;
+  const nalHdr = vclNalWithHeader[0]!;
+  const nalType = nalHdr & 0x1f;
+  if ((nalHdr & 0x80) !== 0 || nalType < 1 || nalType > 5) {
+    return 0;
+  }
+
+  const body = vclNalWithHeader.subarray(1);
+  const firstMb = readExpGolombAt(body, 0);
+  if (!firstMb || firstMb.val > 65535) return 0;
+
+  const sliceType = readExpGolombAt(body, firstMb.nextBitOffset);
+  if (!sliceType || sliceType.val > 9) return 0;
+
+  const ppsId = readExpGolombAt(body, sliceType.nextBitOffset);
+  if (!ppsId || ppsId.val > 255) return 0;
+
+  const prefixBytes = Math.ceil(ppsId.nextBitOffset / 8);
+  if (prefixBytes <= 0 || prefixBytes > 16 || 1 + prefixBytes >= vclNalWithHeader.byteLength) {
+    return 0;
+  }
+  // Keep total unencrypted SFrame header length within 6-bit limit (<= 63 bytes)
+  if (5 + prefixBytes > MAX_UNENCRYPTED_HEADER_BYTES) {
+    return 0;
+  }
+  return prefixBytes;
+}
+
 /**
  * Encrypts an encoded video frame while preserving the minimal framing headers
  * required by WebRTC RTP packetizers (AV1 OBU framing, H.264/HEVC Annex-B NAL
@@ -318,6 +383,8 @@ export async function encryptVideoFrame(
     const bodyStart =
       vclNalStart !== -1 ? vclNalStart : nals[0]?.nalStart ?? (raw[2] === 1 ? 3 : 4);
     const bodySlice = raw.subarray(bodyStart);
+    const slicePrefixBytes = measureH264SliceHeaderPrefixBytes(bodySlice);
+    const unencHeaderLen = 5 + slicePrefixBytes;
     const normalizedVcl = new Uint8Array(4 + bodySlice.byteLength);
     normalizedVcl[0] = 0x00;
     normalizedVcl[1] = 0x00;
@@ -325,15 +392,15 @@ export async function encryptVideoFrame(
     normalizedVcl[3] = 0x01;
     normalizedVcl.set(bodySlice, 4);
 
-    const encrypted = await engine.encryptFrame(normalizedVcl, senderId, 5);
-    const escapedTail = addEmulationPrevention(encrypted.subarray(5));
+    const encrypted = await engine.encryptFrame(normalizedVcl, senderId, unencHeaderLen);
+    const escapedTail = addEmulationPrevention(encrypted.subarray(unencHeaderLen));
     const prefixLen = vclNalStart !== -1 ? paramSetBytes.byteLength : 0;
-    const wire = new Uint8Array(prefixLen + 5 + escapedTail.byteLength);
+    const wire = new Uint8Array(prefixLen + unencHeaderLen + escapedTail.byteLength);
     if (prefixLen > 0) {
       wire.set(paramSetBytes, 0);
     }
-    wire.set(encrypted.subarray(0, 5), prefixLen);
-    wire.set(escapedTail, prefixLen + 5);
+    wire.set(encrypted.subarray(0, unencHeaderLen), prefixLen);
+    wire.set(escapedTail, prefixLen + unencHeaderLen);
     return wire;
   }
 
@@ -385,19 +452,26 @@ export async function decryptVideoFrame(
     const { nals, paramSetBytes, vclNalStart } = parseH264LeadingPrefix(wire);
     const bodyStart =
       vclNalStart !== -1 ? vclNalStart : nals[0]?.nalStart ?? (wire[2] === 1 ? 3 : 4);
-    const bodyByte = wire[bodyStart];
-    if (bodyByte === undefined) {
+    const vclSlice = wire.subarray(bodyStart);
+    if (vclSlice.byteLength === 0) {
       throw new Error('Truncated Annex-B SFrame NAL');
     }
-    const unescapedTail = removeEmulationPrevention(wire.subarray(bodyStart + 1));
-    const sframeBuf = new Uint8Array(5 + unescapedTail.byteLength);
+    const slicePrefixBytes = measureH264SliceHeaderPrefixBytes(vclSlice);
+    const unencHeaderLen = 5 + slicePrefixBytes;
+    const unescapedTail = removeEmulationPrevention(vclSlice.subarray(1 + slicePrefixBytes));
+    const sframeBuf = new Uint8Array(unencHeaderLen + unescapedTail.byteLength);
     sframeBuf[0] = 0x00;
     sframeBuf[1] = 0x00;
     sframeBuf[2] = 0x00;
     sframeBuf[3] = 0x01;
-    sframeBuf[4] = bodyByte;
-    sframeBuf.set(unescapedTail, 5);
-    const { frame: decVcl } = await engine.decryptFrame(sframeBuf, senderId, 5, replayScope);
+    sframeBuf.set(vclSlice.subarray(0, 1 + slicePrefixBytes), 4);
+    sframeBuf.set(unescapedTail, unencHeaderLen);
+    const { frame: decVcl } = await engine.decryptFrame(
+      sframeBuf,
+      senderId,
+      unencHeaderLen,
+      replayScope
+    );
     if (vclNalStart === -1 || paramSetBytes.byteLength === 0) {
       return decVcl;
     }

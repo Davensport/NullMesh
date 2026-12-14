@@ -53,6 +53,12 @@ import {
   type SavedPermanentRoom,
 } from './roomVault.js';
 import type { VoiceHudAction, VoiceHudStatePayload } from './voiceHudTypes.js';
+import {
+  fetchLiveSportsSnapshot,
+  recognizeParlayImage,
+  shutdownParlayOcrWorker,
+} from './parlayTracker.js';
+import type { ParlaySport } from '@nullmesh/core';
 
 // Consume any in-memory auto-rejoin room payload handed over across an update relaunch.
 let pendingResumeRoomJson: string | null = null;
@@ -1038,11 +1044,20 @@ function registerIpcHandlers(): void {
     }
   );
 
+  ipcMain.handle('nullmesh:parlay-ocr', async (_event, pngBytes: Uint8Array) => {
+    return recognizeParlayImage(pngBytes);
+  });
+
+  ipcMain.handle('nullmesh:parlay-fetch-sports', async (_event, sports: ParlaySport[]) => {
+    return fetchLiveSportsSnapshot(sports);
+  });
+
   ipcMain.handle('nullmesh:panic-wipe', async (_event, quitAfterWipe = false) => {
     closeVoiceHudWindow(false);
     lastHudState = null;
     stopNativeLoopback();
     abortAllActiveFileReceiveStreams();
+    void shutdownParlayOcrWorker();
     musicBot.stop(mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined);
     publicTunnel.stop();
     scrubAndDeleteRoomVault();
@@ -1131,6 +1146,7 @@ app.on('before-quit', async () => {
   closeVoiceHudWindow(false);
   stopNativeLoopback();
   abortAllActiveFileReceiveStreams();
+  void shutdownParlayOcrWorker();
   musicBot.stop();
   publicTunnel.stop();
   if (embeddedSignaling) {

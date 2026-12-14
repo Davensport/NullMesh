@@ -23,6 +23,7 @@ if errorlevel 1 (
 )
 
 set "NEED_BUILD=0"
+set "NEED_INSTALL=0"
 if not exist "%ROOT_DIR%\apps\desktop\dist-electron\main.cjs" set "NEED_BUILD=1"
 if not exist "%ROOT_DIR%\apps\desktop\dist\index.html" set "NEED_BUILD=1"
 if not exist "%ROOT_DIR%\apps\desktop\dist-electron\wasapi-loopback.exe" set "NEED_BUILD=1"
@@ -41,6 +42,7 @@ if exist "%ROOT_DIR%\.git" (
       if defined BEFORE_SHA if not "!BEFORE_SHA!"=="!AFTER_SHA!" (
         echo [NullMesh] Updated !BEFORE_SHA:~0,7! -^> !AFTER_SHA:~0,7!, rebuilding...
         set "NEED_BUILD=1"
+        git diff --name-only !BEFORE_SHA! !AFTER_SHA! | findstr /i "package\.json" >nul 2>&1 && set "NEED_INSTALL=1"
       )
     ) else (
       echo [NullMesh] Warning: git pull failed; launching current build.
@@ -51,8 +53,10 @@ if exist "%ROOT_DIR%\.git" (
 where npm.cmd >nul 2>&1
 if errorlevel 1 goto :fail_node
 
-if not exist "%ROOT_DIR%\node_modules\electron\package.json" (
-  echo [NullMesh] Installing dependencies ^(first launch takes ~1 minute^)...
+if not exist "%ROOT_DIR%\node_modules\electron\package.json" set "NEED_INSTALL=1"
+if not exist "%ROOT_DIR%\node_modules\tesseract.js\package.json" set "NEED_INSTALL=1"
+if "!NEED_INSTALL!"=="1" (
+  echo [NullMesh] Installing updated dependencies ^(takes ~30s^)...
   call npm.cmd install
   if errorlevel 1 goto :fail_install
   set "NEED_BUILD=1"

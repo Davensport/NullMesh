@@ -1,6 +1,6 @@
 # NullMesh Versioning & Auto-Commit Policy
 
-**Current Version:** `0.1.51`
+**Current Version:** `0.1.52`
 
 ## Mandatory Workflow on Every Change
 
@@ -39,6 +39,7 @@ If `git` is not on `PATH` in the shell, locate it automatically from:
 
 ## Changelog
 
+- **v0.1.52** — Fixed H.264 SFrame black screen by preserving the VCL slice-header prefix (`first_mb_in_slice`, `slice_type`, `pic_parameter_set_id`) ahead of SFrame ciphertext so Chromium's `H264SpsPpsTracker` accepts encrypted frames; fixed Electron 45 `RTCRtpScriptTransform` audio bypass/distortion after SDP offer-collision rollbacks (`verifyPeerSFrameTransforms` + post-SRD re-attachment); and added a zero-trace RAM-only DraftKings screenshot-paste (`Ctrl+V`) Live Squad Parlay Tracker powered by local offline `tesseract.js` OCR and public ESPN scoreboard/boxscore feeds.
 - **v0.1.51** — Added automatic GPU hardware AV1 default codec selection (`detectHardwareAv1Support` / `detectDefaultVideoCodec` via `RTCRtpSender.getCapabilities` + `MediaCapabilities.encodingInfo({ type: 'webrtc', ... })`) so GPUs supporting hardware AV1 default to AV1 while others fall back to GPU H.264, without overriding explicitly saved user preferences.
 - **v0.1.50** — Upgraded Electron to v45 (`D3D12VideoEncodeAccelerator`, `WebRtcAV1HWEncode`) to enable GPU hardware AV1 encoding on NVIDIA RTX 40-series GPUs, updated hardware encoder recognition for D3D12/VideoToolbox, and prioritized hardware-accelerated H.264 Main (`4d00`) / High (`6400`) profiles over Constrained Baseline (`42e0`).
 - **v0.1.49** — Fixed H.264 SFrame black-screen bug by preserving unencrypted Annex-B SPS/PPS parameter sets ahead of the encrypted IDR payload and normalizing 3-byte vs 4-byte start codes across RTP packetization; also fixed `applyCodecPreferences` transceiver lookup before sender registration, added a `mediaStreamId` fallback in `shouldSendVideo`, and aggregated `remoteAudioLevel` by max across tracks.

@@ -63,6 +63,7 @@ import {
   type PlatformCaptureInfo,
   type ScreenShareSlotClaim,
   type ServerToClientSignal,
+  type TrackedParlay,
   type VideoCodecPreference,
   type VideoPresetId,
 } from '@nullmesh/core';
@@ -203,6 +204,7 @@ export interface MeshUiState {
   lastSoundboardNotice: { clipName: string; senderName: string; timestampMs: number } | null;
   streamOverlays: Record<string, StreamOverlayItem[]>;
   fileTransfers: FileTransferView[];
+  parlays: TrackedParlay[];
 }
 
 export interface ResumeRoomPayload {
@@ -488,6 +490,7 @@ export class NullMeshClient {
   private nextFallbackTransformId = 0;
   private lastFileEmitMs = 0;
   private readonly fileTransfers = new Map<string, FileTransferInternalState>();
+  private readonly trackedParlays = new Map<string, TrackedParlay>();
   private localScreenStartedAtMs = 0;
   private localStreamSeq = 0;
   private localWatchingIds = new Set<string>();
@@ -772,6 +775,7 @@ export class NullMeshClient {
         Array.from(this.streamOverlayMap.entries()).map(([k, list]) => [k, [...list]])
       ),
       fileTransfers: this.buildFileTransferViews(),
+      parlays: Array.from(this.trackedParlays.values()).sort((a, b) => b.createdAtMs - a.createdAtMs),
     };
   }
 
@@ -842,6 +846,24 @@ export class NullMeshClient {
     }, 3200);
     this.overlayExpiryTimers.add(timer);
     this.emit();
+  }
+
+  async upsertParlay(parlay: TrackedParlay): Promise<void> {
+    this.trackedParlays.set(parlay.id, parlay);
+    this.emit();
+    if (this.connected) {
+      await this.broadcastDataChannel({ kind: 'parlay-upsert', parlay });
+    }
+  }
+
+  async removeParlay(parlayId: string): Promise<void> {
+    const existing = this.trackedParlays.get(parlayId);
+    if (!existing) return;
+    this.trackedParlays.delete(parlayId);
+    this.emit();
+    if (this.connected) {
+      await this.broadcastDataChannel({ kind: 'parlay-remove', parlayId });
+    }
   }
 
   async sendStreamOverlay(
@@ -2173,11 +2195,13 @@ export class NullMeshClient {
             ctx.consecutiveRollbacks++;
             this.diagLog.log('webrtc', `Rolling back colliding offer for ${fromPeerId}`);
             await ctx.pc.setLocalDescription({ type: 'rollback' });
+            this.verifyPeerSFrameTransforms(ctx);
           }
 
           ctx.isSettingRemoteAnswerPending = desc.type === 'answer';
           await ctx.pc.setRemoteDescription(desc);
           ctx.isSettingRemoteAnswerPending = false;
+          this.verifyPeerSFrameTransforms(ctx);
 
           // Flush any ICE candidates that arrived before remoteDescription was applied
           while (ctx.pendingIceCandidates.length > 0) {
@@ -2649,8 +2673,11 @@ export class NullMeshClient {
     if (micTrack && micStream) {
       ctx.audioSender = pc.addTrack(micTrack, micStream);
       this.attachSFrameTransform(ctx.audioSender, 'encrypt', 'audio', remotePeerId);
-      // Attach receiver decrypt BEFORE SDP negotiation (required on Chromium 131+ RTCRtpScriptTransform)
-      this.attachTransceiverReceiverDecrypt(pc, ctx.audioSender, 'audio', remotePeerId);
+      if (this.useEncodedStreamsFallback) {
+        // Pre-attach receiver decrypt only on Electron 33 createEncodedStreams fallback;
+        // Electron 45+ RTCRtpScriptTransform attaches in ontrack and post-SRD verification
+        this.attachTransceiverReceiverDecrypt(pc, ctx.audioSender, 'audio', remotePeerId);
+      }
     }
 
     if (!polite) {
@@ -2928,6 +2955,14 @@ export class NullMeshClient {
           kind: 'music-state',
           state: this.musicBotState,
         });
+      }
+      for (const parlay of this.trackedParlays.values()) {
+        if (parlay.ownerPeerId === this.localPeerId) {
+          void this.sendDataChannelMessage(ctx, {
+            kind: 'parlay-upsert',
+            parlay,
+          });
+        }
       }
     };
 
@@ -3441,6 +3476,19 @@ export class NullMeshClient {
         }
         break;
       }
+      case 'parlay-upsert': {
+        this.trackedParlays.set(payload.parlay.id, payload.parlay);
+        this.emit();
+        break;
+      }
+      case 'parlay-remove': {
+        const existing = this.trackedParlays.get(payload.parlayId);
+        if (existing && (existing.ownerPeerId === fromPeerId || fromPeerId === this.localPeerId)) {
+          this.trackedParlays.delete(payload.parlayId);
+          this.emit();
+        }
+        break;
+      }
     }
   }
 
@@ -3456,18 +3504,55 @@ export class NullMeshClient {
     }
   }
 
+  private verifyPeerSFrameTransforms(ctx: PeerConnectionContext): void {
+    if (!this.sframeWorker || typeof globalThis.RTCRtpScriptTransform !== 'function') {
+      return;
+    }
+    for (const sender of ctx.pc.getSenders()) {
+      const hasTransform = Boolean((sender as { transform?: unknown }).transform);
+      if (sender.track && !hasTransform) {
+        this.transformedEndpoints.delete(sender);
+        this.attachSFrameTransform(
+          sender,
+          'encrypt',
+          sender.track.kind === 'video' ? 'video' : 'audio',
+          ctx.peerId
+        );
+      }
+    }
+    for (const receiver of ctx.pc.getReceivers()) {
+      const hasTransform = Boolean((receiver as { transform?: unknown }).transform);
+      if (receiver.track && !hasTransform) {
+        this.transformedEndpoints.delete(receiver);
+        this.attachSFrameTransform(
+          receiver,
+          'decrypt',
+          receiver.track.kind === 'video' ? 'video' : 'audio',
+          ctx.peerId
+        );
+      }
+    }
+  }
+
   private attachSFrameTransform(
     transceiverEndpoint: RTCRtpSender | RTCRtpReceiver,
     mode: 'encrypt' | 'decrypt',
     kind: 'audio' | 'video',
     remotePeerId: string
   ): void {
+    const useScriptTransform = Boolean(
+      this.sframeWorker && typeof globalThis.RTCRtpScriptTransform === 'function'
+    );
     if (this.transformedEndpoints.has(transceiverEndpoint)) {
-      return;
+      if (!useScriptTransform || Boolean((transceiverEndpoint as { transform?: unknown }).transform)) {
+        return;
+      }
+      // Endpoint lost its RTCRtpScriptTransform (e.g. after SDP rollback) — re-attach
+      this.transformedEndpoints.delete(transceiverEndpoint);
     }
     this.transformedEndpoints.add(transceiverEndpoint);
 
-    if (this.sframeWorker && typeof globalThis.RTCRtpScriptTransform === 'function') {
+    if (useScriptTransform && this.sframeWorker) {
       try {
         transceiverEndpoint.transform = new globalThis.RTCRtpScriptTransform(this.sframeWorker, {
           mode,
@@ -5173,7 +5258,9 @@ export class NullMeshClient {
           if (stream) {
             ctx.audioSender = ctx.pc.addTrack(track, stream);
             this.attachSFrameTransform(ctx.audioSender, 'encrypt', 'audio', ctx.peerId);
-            this.attachTransceiverReceiverDecrypt(ctx.pc, ctx.audioSender, 'audio', ctx.peerId);
+            if (this.useEncodedStreamsFallback) {
+              this.attachTransceiverReceiverDecrypt(ctx.pc, ctx.audioSender, 'audio', ctx.peerId);
+            }
           }
         }
       }
@@ -5683,7 +5770,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.51',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.52',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,
@@ -5863,6 +5950,7 @@ export class NullMeshClient {
     this.streamMuted.clear();
     this.hiddenStreamPeers.clear();
     this.localWatchingIds.clear();
+    this.trackedParlays.clear();
     this.chatStore.wipe();
 
     this.inviteUri = '';

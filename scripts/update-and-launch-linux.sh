@@ -14,6 +14,7 @@ if [[ "${NULLMESH_AUTO_RELAUNCH:-}" == "1" ]]; then
 fi
 
 NEED_BUILD=0
+NEED_INSTALL=0
 if [[ ! -f "${ROOT_DIR}/apps/desktop/dist-electron/main.cjs" || ! -f "${ROOT_DIR}/apps/desktop/dist/index.html" ]]; then
   NEED_BUILD=1
 fi
@@ -27,13 +28,20 @@ if [[ -d "${ROOT_DIR}/.git" ]] && command -v git >/dev/null 2>&1; then
     if [[ -n "${BEFORE_SHA}" && "${BEFORE_SHA}" != "${AFTER_SHA}" ]]; then
       echo "[NullMesh] Updated ${BEFORE_SHA:0:7} -> ${AFTER_SHA:0:7}, rebuilding..."
       NEED_BUILD=1
+      if git diff --name-only "${BEFORE_SHA}" "${AFTER_SHA}" | grep -q "package\.json"; then
+        NEED_INSTALL=1
+      fi
     fi
   else
     echo "[NullMesh] Warning: git pull failed; launching current build."
   fi
 fi
 
-if [[ ! -d "${ROOT_DIR}/node_modules" ]]; then
+if [[ ! -d "${ROOT_DIR}/node_modules" || ! -d "${ROOT_DIR}/node_modules/tesseract.js" ]]; then
+  NEED_INSTALL=1
+fi
+
+if [[ "${NEED_INSTALL}" -eq 1 ]]; then
   npm install
   NEED_BUILD=1
 fi
