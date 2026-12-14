@@ -143,46 +143,59 @@ const StreamTile: React.FC<StreamTileProps> = ({
   const popoutVideoRef = useRef<HTMLVideoElement | null>(null);
   const popoutFrameNameRef = useRef<string>(`nullmesh-popout-${entry.peerId}`);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [controlsHidden, setControlsHidden] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const [barHovered, setBarHovered] = useState(false);
+  const [selectFocused, setSelectFocused] = useState(false);
+  const [controlsHidden, setControlsHidden] = useState(true);
   const [isPoppedOut, setIsPoppedOut] = useState(false);
   const [drawMode, setDrawMode] = useState(false);
   const [draftStroke, setDraftStroke] = useState<Array<{ x: number; y: number }> | null>(null);
   const draftStrokeRef = useRef<Array<{ x: number; y: number }> | null>(null);
   const lastSampleMsRef = useRef(0);
+  const hoveredRef = useRef(false);
+  const barHoveredRef = useRef(false);
+  const selectFocusedRef = useRef(false);
+  const drawModeRef = useRef(false);
+  drawModeRef.current = drawMode;
 
-  const scheduleHideControls = () => {
+  const clearHideTimer = () => {
     if (hideTimerRef.current !== null) {
       window.clearTimeout(hideTimerRef.current);
       hideTimerRef.current = null;
     }
-    if (document.fullscreenElement === tileRef.current) {
-      hideTimerRef.current = window.setTimeout(() => {
+  };
+
+  const scheduleHideControls = () => {
+    clearHideTimer();
+    hideTimerRef.current = window.setTimeout(() => {
+      hideTimerRef.current = null;
+      if (!barHoveredRef.current && !selectFocusedRef.current && !drawModeRef.current) {
         setControlsHidden(true);
-      }, 2500);
-    }
+      }
+    }, 2500);
   };
 
   useEffect(() => {
     const onFullscreenChange = () => {
       const active = document.fullscreenElement === tileRef.current;
       setIsFullscreen(active);
-      setControlsHidden(false);
-      if (hideTimerRef.current !== null) {
-        window.clearTimeout(hideTimerRef.current);
-        hideTimerRef.current = null;
-      }
+      clearHideTimer();
       if (active) {
+        setControlsHidden(false);
         hideTimerRef.current = window.setTimeout(() => {
-          setControlsHidden(true);
+          hideTimerRef.current = null;
+          if (!barHoveredRef.current && !selectFocusedRef.current && !drawModeRef.current) {
+            setControlsHidden(true);
+          }
         }, 2500);
+      } else {
+        setControlsHidden(!hoveredRef.current);
       }
     };
     document.addEventListener('fullscreenchange', onFullscreenChange);
     return () => {
       document.removeEventListener('fullscreenchange', onFullscreenChange);
-      if (hideTimerRef.current !== null) {
-        window.clearTimeout(hideTimerRef.current);
-      }
+      clearHideTimer();
     };
   }, []);
 
@@ -358,16 +371,30 @@ const StreamTile: React.FC<StreamTileProps> = ({
         ? `${viewers.length} watching · ${viewerNames}`
         : `${viewers.length} watching`;
 
+  const showOverlay =
+    drawMode ||
+    isPoppedOut ||
+    barHovered ||
+    selectFocused ||
+    ((hovered || isFullscreen) && !controlsHidden);
+
   return (
     <div
       ref={tileRef}
-      className={`stream-tile${isFullscreen && controlsHidden ? ' controls-hidden' : ''}`}
-      onMouseMove={isFullscreen ? revealControls : undefined}
+      className={`stream-tile${showOverlay ? ' controls-visible' : ''}${isFullscreen && !showOverlay ? ' controls-hidden' : ''}`}
+      onMouseEnter={() => {
+        hoveredRef.current = true;
+        setHovered(true);
+        revealControls();
+      }}
+      onMouseMove={revealControls}
       onMouseLeave={() => {
-        if (hideTimerRef.current !== null) {
-          window.clearTimeout(hideTimerRef.current);
-          hideTimerRef.current = null;
-        }
+        clearHideTimer();
+        hoveredRef.current = false;
+        barHoveredRef.current = false;
+        setBarHovered(false);
+        setHovered(false);
+        setControlsHidden(true);
       }}
     >
       <div
@@ -504,6 +531,17 @@ const StreamTile: React.FC<StreamTileProps> = ({
       </div>
       <div
         className="stream-overlay-bar"
+        onMouseEnter={() => {
+          barHoveredRef.current = true;
+          setBarHovered(true);
+          setControlsHidden(false);
+          clearHideTimer();
+        }}
+        onMouseLeave={() => {
+          barHoveredRef.current = false;
+          setBarHovered(false);
+          scheduleHideControls();
+        }}
         onClick={(e) => e.stopPropagation()}
         onDoubleClick={(e) => e.stopPropagation()}
       >
@@ -577,13 +615,25 @@ const StreamTile: React.FC<StreamTileProps> = ({
                 style={{ padding: '4px 8px', fontSize: 11, width: 'auto' }}
                 value={selectedPreset}
                 title="Step down only your receive quality without affecting other peers"
-                onChange={(e) =>
+                onFocus={() => {
+                  selectFocusedRef.current = true;
+                  setSelectFocused(true);
+                  setControlsHidden(false);
+                  clearHideTimer();
+                }}
+                onBlur={() => {
+                  selectFocusedRef.current = false;
+                  setSelectFocused(false);
+                  scheduleHideControls();
+                }}
+                onChange={(e) => {
                   onRequestViewerQuality(
                     entry.peerId,
                     e.target.value as VideoPresetId | 'auto',
                     entry.streamId
-                  )
-                }
+                  );
+                  e.currentTarget.blur();
+                }}
               >
                 <option value="auto">Quality: Source / Auto</option>
                 <option value="1440p60-high">High · 1440p60 (16M)</option>

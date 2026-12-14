@@ -635,6 +635,7 @@ export const App: React.FC = () => {
         client.setPushToMutePressed(true);
       });
       unsubHotkey = window.nullmeshAPI.onHotkeyAction((action) => {
+        if (recordingHotkeyRef.current) return;
         if (action === 'export-debug-log') {
           void handleExportDebugLog();
           return;
@@ -915,41 +916,53 @@ export const App: React.FC = () => {
   const bindGlobalHotkey = async (
     kind: 'ptt' | 'ptm' | 'mute' | 'deafen' | 'debug-log',
     accel: string
-  ) => {
+  ): Promise<boolean> => {
     const clean = accel.trim();
     if (kind === 'ptt') {
-      setPttAccelerator(clean);
       if (window.nullmeshAPI?.isElectron) {
-        await window.nullmeshAPI.setPttHotkey(clean || null);
+        const ok = await window.nullmeshAPI.setPttHotkey(clean || null);
+        if (!ok && clean) return false;
       }
+      setPttAccelerator(clean);
       persistPrefsIfEnabled({ pttAccelerator: clean });
+      return true;
     } else if (kind === 'ptm') {
       const normalized = clean ? (parseKeyHoldBinding(clean)?.canonical ?? clean) : '';
-      setPtmAccelerator(normalized);
-      client.setPushToMutePressed(false);
+      let ok = true;
       if (window.nullmeshAPI?.isElectron) {
         const res = await window.nullmeshAPI.setPtmHotkey(normalized || null);
+        ok = Boolean(res?.ok ?? true);
+        if (!ok && normalized) return false;
         setPtmGlobalActive(Boolean(res?.globalActive));
       }
+      setPtmAccelerator(normalized);
+      client.setPushToMutePressed(false);
       persistPrefsIfEnabled({ ptmAccelerator: normalized });
+      return ok;
     } else if (kind === 'mute') {
+      if (window.nullmeshAPI?.isElectron) {
+        const ok = await window.nullmeshAPI.setMuteHotkey(clean || null);
+        if (!ok && clean) return false;
+      }
       setMuteAccelerator(clean);
-      if (window.nullmeshAPI?.isElectron) {
-        await window.nullmeshAPI.setMuteHotkey(clean || null);
-      }
       persistPrefsIfEnabled({ muteAccelerator: clean });
+      return true;
     } else if (kind === 'deafen') {
+      if (window.nullmeshAPI?.isElectron) {
+        const ok = await window.nullmeshAPI.setDeafenHotkey(clean || null);
+        if (!ok && clean) return false;
+      }
       setDeafenAccelerator(clean);
-      if (window.nullmeshAPI?.isElectron) {
-        await window.nullmeshAPI.setDeafenHotkey(clean || null);
-      }
       persistPrefsIfEnabled({ deafenAccelerator: clean });
+      return true;
     } else {
-      setDebugLogAccelerator(clean);
       if (window.nullmeshAPI?.isElectron) {
-        await window.nullmeshAPI.setDebugLogHotkey(clean || null);
+        const ok = await window.nullmeshAPI.setDebugLogHotkey(clean || null);
+        if (!ok && clean) return false;
       }
+      setDebugLogAccelerator(clean);
       persistPrefsIfEnabled({ debugLogAccelerator: clean });
+      return true;
     }
   };
 

@@ -528,3 +528,109 @@ export function matchesDomKeyHold(
   }
   return parsed.mouseButton !== null || parsed.domCodes.length > 0;
 }
+
+const ELECTRON_CODE_MAP: Record<string, string> = {
+  Space: 'Space',
+  Tab: 'Tab',
+  Backspace: 'Backspace',
+  Delete: 'Delete',
+  Insert: 'Insert',
+  Enter: 'Return',
+  Home: 'Home',
+  End: 'End',
+  PageUp: 'PageUp',
+  PageDown: 'PageDown',
+  ArrowUp: 'Up',
+  ArrowDown: 'Down',
+  ArrowLeft: 'Left',
+  ArrowRight: 'Right',
+  Backquote: '`',
+  Minus: '-',
+  Equal: '=',
+  BracketLeft: '[',
+  BracketRight: ']',
+  Backslash: '\\',
+  Semicolon: ';',
+  Quote: "'",
+  Comma: ',',
+  Period: '.',
+  Slash: '/',
+  NumpadAdd: 'numadd',
+  NumpadSubtract: 'numsub',
+  NumpadMultiply: 'nummult',
+  NumpadDivide: 'numdiv',
+  NumpadDecimal: 'numdec',
+};
+
+for (let i = 0; i < 26; i++) {
+  const upper = String.fromCharCode(65 + i);
+  ELECTRON_CODE_MAP[`Key${upper}`] = upper;
+}
+for (let i = 0; i <= 9; i++) {
+  ELECTRON_CODE_MAP[`Digit${i}`] = String(i);
+  ELECTRON_CODE_MAP[`Numpad${i}`] = `num${i}`;
+}
+for (let i = 1; i <= 24; i++) {
+  ELECTRON_CODE_MAP[`F${i}`] = `F${i}`;
+}
+
+export function electronAcceleratorFromKeyboardEvent(ev: {
+  code: string;
+  key: string;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+  metaKey?: boolean;
+}): string | null {
+  if (ev.code === 'Escape' || ev.key === 'Escape') {
+    return null;
+  }
+  if (ev.code in MODIFIER_CODE_TO_CANONICAL) {
+    return null;
+  }
+
+  let primary: string | undefined = ELECTRON_CODE_MAP[ev.code];
+  if (!primary && ev.key && ev.key.length === 1) {
+    if (/^[a-z]$/i.test(ev.key)) {
+      primary = ev.key.toUpperCase();
+    } else if (/^[0-9`\-=\[\]\\;',./]$/.test(ev.key)) {
+      primary = ev.key;
+    }
+  }
+  if (!primary) return null;
+
+  const mods: string[] = [];
+  if (ev.ctrlKey) mods.push('CommandOrControl');
+  if (ev.altKey) mods.push('Alt');
+  if (ev.shiftKey) mods.push('Shift');
+  if (ev.metaKey && !ev.ctrlKey) mods.push('Super');
+  return [...mods, primary].join('+');
+}
+
+const DISPLAY_TOKEN_MAP: Record<string, string> = {
+  commandorcontrol: 'Ctrl',
+  numadd: 'Num+',
+  numsub: 'Num-',
+  nummult: 'Num*',
+  numdiv: 'Num/',
+  numdec: 'Num.',
+};
+
+export function formatAcceleratorDisplay(accel: string | null | undefined): string {
+  const trimmed = typeof accel === 'string' ? accel.trim() : '';
+  if (!trimmed) return '';
+  return trimmed
+    .split('+')
+    .map((part) => {
+      const p = part.trim();
+      const lower = p.toLowerCase();
+      if (lower in DISPLAY_TOKEN_MAP) {
+        return DISPLAY_TOKEN_MAP[lower]!;
+      }
+      if (/^num[0-9]$/.test(lower)) {
+        return `Num${lower.slice(3)}`;
+      }
+      return p;
+    })
+    .join('+');
+}

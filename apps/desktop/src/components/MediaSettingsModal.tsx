@@ -10,6 +10,8 @@ import type { DesktopCaptureSourceItem } from '../../electron/platformCapture.js
 import type { PipeWireAudioApp } from '../../electron/pipewireExclusion.js';
 import {
   DEFAULT_PTM_ACCELERATOR,
+  electronAcceleratorFromKeyboardEvent,
+  formatAcceleratorDisplay,
   keyHoldFromKeyboardEvent,
   keyHoldFromMouseButton,
   keyHoldFromStandaloneModifierCode,
@@ -46,12 +48,12 @@ interface MediaSettingsModalProps {
     uplinkCapKbps?: number;
     maxScreenSlots?: number;
   }) => Promise<void>;
-  onUpdatePttHotkey: (accel: string) => Promise<void>;
-  onUpdatePtmHotkey: (accel: string) => Promise<void>;
+  onUpdatePttHotkey: (accel: string) => Promise<boolean | void>;
+  onUpdatePtmHotkey: (accel: string) => Promise<boolean | void>;
   onRecordingHotkeyChange?: (recording: boolean) => void;
-  onUpdateMuteHotkey: (accel: string) => Promise<void>;
-  onUpdateDeafenHotkey: (accel: string) => Promise<void>;
-  onUpdateDebugLogHotkey: (accel: string) => Promise<void>;
+  onUpdateMuteHotkey: (accel: string) => Promise<boolean | void>;
+  onUpdateDeafenHotkey: (accel: string) => Promise<boolean | void>;
+  onUpdateDebugLogHotkey: (accel: string) => Promise<boolean | void>;
   onExportDebugLog?: () => void;
   onStartShareWithSource: (opts: {
     sourceId: string | null;
@@ -122,80 +124,94 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
     audioOutputs: MediaDeviceInfo[];
     videoInputs: MediaDeviceInfo[];
   }>({ audioInputs: [], audioOutputs: [], videoInputs: [] });
-  const [pttDraft, setPttDraft] = useState(pttAccelerator);
-  const [recordingPtm, setRecordingPtm] = useState(false);
-  const [muteDraft, setMuteDraft] = useState(muteAccelerator);
-  const [deafenDraft, setDeafenDraft] = useState(deafenAccelerator);
-  const [debugLogDraft, setDebugLogDraft] = useState(debugLogAccelerator);
-
-  useEffect(() => {
-    setPttDraft(pttAccelerator);
-  }, [pttAccelerator]);
-
-  useEffect(() => {
-    setMuteDraft(muteAccelerator);
-  }, [muteAccelerator]);
-
-  useEffect(() => {
-    setDeafenDraft(deafenAccelerator);
-  }, [deafenAccelerator]);
-
-  useEffect(() => {
-    setDebugLogDraft(debugLogAccelerator);
-  }, [debugLogAccelerator]);
+  const [recordingKind, setRecordingKind] = useState<
+    'ptm' | 'ptt' | 'mute' | 'deafen' | 'debug-log' | null
+  >(null);
+  const [hotkeyError, setHotkeyError] = useState<{
+    kind: 'ptm' | 'ptt' | 'mute' | 'deafen' | 'debug-log';
+    message: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!open || mode !== 'settings' || settingsTab !== 'audio') {
-      setRecordingPtm(false);
+      setRecordingKind(null);
+      setHotkeyError(null);
     }
   }, [open, mode, settingsTab]);
 
   useEffect(() => {
-    onRecordingHotkeyChange?.(recordingPtm);
+    onRecordingHotkeyChange?.(recordingKind !== null);
     return () => onRecordingHotkeyChange?.(false);
-  }, [recordingPtm, onRecordingHotkeyChange]);
+  }, [recordingKind, onRecordingHotkeyChange]);
 
   useEffect(() => {
-    if (!recordingPtm) return;
+    if (!recordingKind) return;
+    const activeKind = recordingKind;
     let nonModifierPressedInHold = false;
+
+    const saveBinding = async (binding: string) => {
+      const saveFn =
+        activeKind === 'ptm'
+          ? onUpdatePtmHotkey
+          : activeKind === 'ptt'
+            ? onUpdatePttHotkey
+            : activeKind === 'mute'
+              ? onUpdateMuteHotkey
+              : activeKind === 'deafen'
+                ? onUpdateDeafenHotkey
+                : onUpdateDebugLogHotkey;
+      const result = await saveFn(binding);
+      if (result === false) {
+        setHotkeyError({
+          kind: activeKind,
+          message: `Could not bind ${formatAcceleratorDisplay(binding)} (already in use)`,
+        });
+      } else {
+        setHotkeyError(null);
+      }
+      setRecordingKind(null);
+    };
 
     const handleKeyDown = (ev: KeyboardEvent) => {
       ev.preventDefault();
       ev.stopPropagation();
       if (ev.code === 'Escape' || ev.key === 'Escape') {
-        setRecordingPtm(false);
+        setRecordingKind(null);
+        return;
+      }
+      if (ev.repeat) {
         return;
       }
       if (keyHoldFromStandaloneModifierCode(ev.code)) {
         return;
       }
       nonModifierPressedInHold = true;
-      const binding = keyHoldFromKeyboardEvent(ev);
+      const binding =
+        activeKind === 'ptm'
+          ? keyHoldFromKeyboardEvent(ev)
+          : electronAcceleratorFromKeyboardEvent(ev);
       if (binding) {
-        void onUpdatePtmHotkey(binding);
-        setRecordingPtm(false);
+        void saveBinding(binding);
       }
     };
 
     const handleKeyUp = (ev: KeyboardEvent) => {
       ev.preventDefault();
       ev.stopPropagation();
-      if (nonModifierPressedInHold) return;
+      if (activeKind !== 'ptm' || nonModifierPressedInHold) return;
       const standalone = keyHoldFromStandaloneModifierCode(ev.code);
       if (standalone) {
-        void onUpdatePtmHotkey(standalone);
-        setRecordingPtm(false);
+        void saveBinding(standalone);
       }
     };
 
     const handleMouseDown = (ev: MouseEvent) => {
-      if (ev.button === 1 || ev.button === 3 || ev.button === 4) {
+      if (activeKind === 'ptm' && (ev.button === 1 || ev.button === 3 || ev.button === 4)) {
         ev.preventDefault();
         ev.stopPropagation();
         const mouseKey = keyHoldFromMouseButton(ev.button);
         if (mouseKey) {
-          void onUpdatePtmHotkey(mouseKey);
-          setRecordingPtm(false);
+          void saveBinding(mouseKey);
         }
       }
     };
@@ -208,7 +224,14 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
       window.removeEventListener('keyup', handleKeyUp, true);
       window.removeEventListener('mousedown', handleMouseDown, true);
     };
-  }, [recordingPtm, onUpdatePtmHotkey]);
+  }, [
+    recordingKind,
+    onUpdatePtmHotkey,
+    onUpdatePttHotkey,
+    onUpdateMuteHotkey,
+    onUpdateDeafenHotkey,
+    onUpdateDebugLogHotkey,
+  ]);
 
   useEffect(() => {
     let cancelled = false;
@@ -920,26 +943,33 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                         style={{
                           textAlign: 'left',
                           cursor: 'pointer',
-                          borderColor: recordingPtm ? '#38bdf8' : undefined,
-                          color: recordingPtm
-                            ? '#7deeff'
-                            : ptmAccelerator
-                              ? undefined
-                              : 'var(--text-muted)',
+                          borderColor: recordingKind === 'ptm' ? '#38bdf8' : undefined,
+                          color:
+                            recordingKind === 'ptm'
+                              ? '#7deeff'
+                              : ptmAccelerator
+                                ? undefined
+                                : 'var(--text-muted)',
                         }}
-                        onClick={() => setRecordingPtm((v) => !v)}
+                        onClick={() => {
+                          setHotkeyError(null);
+                          setRecordingKind((v) => (v === 'ptm' ? null : 'ptm'));
+                        }}
                         title="Click to rebind Push-To-Mute key or Mouse4/Mouse5"
                       >
-                        {recordingPtm
+                        {recordingKind === 'ptm'
                           ? 'Press any key or Mouse4/5… (Esc to cancel)'
                           : ptmAccelerator || 'Disabled (click Rebind to set)'}
                       </button>
                       <button
                         type="button"
-                        className={`btn ${recordingPtm ? 'btn-primary' : 'btn-secondary'}`}
-                        onClick={() => setRecordingPtm((v) => !v)}
+                        className={`btn ${recordingKind === 'ptm' ? 'btn-primary' : 'btn-secondary'}`}
+                        onClick={() => {
+                          setHotkeyError(null);
+                          setRecordingKind((v) => (v === 'ptm' ? null : 'ptm'));
+                        }}
                       >
-                        {recordingPtm ? 'Cancel' : 'Rebind'}
+                        {recordingKind === 'ptm' ? 'Cancel' : 'Rebind'}
                       </button>
                       {ptmAccelerator !== DEFAULT_PTM_ACCELERATOR && (
                         <button
@@ -947,7 +977,8 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                           className="btn btn-secondary"
                           title={`Reset to default (${DEFAULT_PTM_ACCELERATOR})`}
                           onClick={() => {
-                            setRecordingPtm(false);
+                            setRecordingKind(null);
+                            setHotkeyError(null);
                             void onUpdatePtmHotkey(DEFAULT_PTM_ACCELERATOR);
                           }}
                         >
@@ -960,7 +991,8 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                           className="btn btn-secondary"
                           title="Clear / Disable Push-To-Mute"
                           onClick={() => {
-                            setRecordingPtm(false);
+                            setRecordingKind(null);
+                            setHotkeyError(null);
                             void onUpdatePtmHotkey('');
                           }}
                         >
@@ -968,6 +1000,11 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                         </button>
                       )}
                     </div>
+                    {hotkeyError?.kind === 'ptm' && (
+                      <div style={{ fontSize: 11, color: '#ff8e92', marginTop: 4 }}>
+                        {hotkeyError.message}
+                      </div>
+                    )}
                     <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
                       Hold to mute your mic without blocking the key in games or apps (default: V).
                     </div>
@@ -976,70 +1013,98 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                   {(
                     [
                       {
+                        kind: 'ptt' as const,
                         label: 'Push-To-Talk Hotkey',
-                        value: pttDraft,
-                        setValue: setPttDraft,
-                        placeholder: 'CommandOrControl+Shift+Space',
+                        value: pttAccelerator,
+                        placeholder: 'Not bound (e.g. Ctrl+Shift+Space)',
                         onSave: onUpdatePttHotkey,
                       },
                       {
+                        kind: 'mute' as const,
                         label: 'Global Toggle Mute Hotkey',
-                        value: muteDraft,
-                        setValue: setMuteDraft,
-                        placeholder: 'CommandOrControl+Shift+M',
+                        value: muteAccelerator,
+                        placeholder: 'Not bound (e.g. Ctrl+Shift+M)',
                         onSave: onUpdateMuteHotkey,
                       },
                       {
+                        kind: 'deafen' as const,
                         label: 'Global Toggle Deafen Hotkey',
-                        value: deafenDraft,
-                        setValue: setDeafenDraft,
-                        placeholder: 'CommandOrControl+Shift+D',
+                        value: deafenAccelerator,
+                        placeholder: 'Not bound (e.g. Ctrl+Shift+D)',
                         onSave: onUpdateDeafenHotkey,
                       },
                       {
+                        kind: 'debug-log' as const,
                         label: 'Global Debug Log -> Downloads',
-                        value: debugLogDraft,
-                        setValue: setDebugLogDraft,
-                        placeholder: 'CommandOrControl+5',
+                        value: debugLogAccelerator,
+                        placeholder: 'Not bound (e.g. Ctrl+5)',
                         onSave: onUpdateDebugLogHotkey,
                       },
                     ] as const
-                  ).map((hk) => (
-                    <div key={hk.label} className="field-group">
-                      <label className="field-label">
-                        <Keyboard size={11} style={{ marginRight: 4, verticalAlign: 'middle' }} />
-                        {hk.label}
-                      </label>
-                      <div className="input-row">
-                        <input
-                          className="text-input"
-                          value={hk.value}
-                          onChange={(e) => hk.setValue(e.target.value)}
-                          placeholder={hk.placeholder}
-                        />
-                        <button
-                          type="button"
-                          className="btn btn-secondary"
-                          onClick={() => void hk.onSave(hk.value)}
-                        >
-                          Bind
-                        </button>
-                        {hk.value && (
+                  ).map((hk) => {
+                    const isRec = recordingKind === hk.kind;
+                    const displayVal = formatAcceleratorDisplay(hk.value);
+                    return (
+                      <div key={hk.kind} className="field-group">
+                        <label className="field-label">
+                          <Keyboard size={11} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+                          {hk.label}
+                        </label>
+                        <div className="input-row">
                           <button
                             type="button"
-                            className="btn btn-secondary"
-                            title="Clear hotkey"
+                            className="text-input"
+                            style={{
+                              textAlign: 'left',
+                              cursor: 'pointer',
+                              borderColor: isRec ? '#38bdf8' : undefined,
+                              color: isRec
+                                ? '#7deeff'
+                                : displayVal
+                                  ? undefined
+                                  : 'var(--text-muted)',
+                            }}
                             onClick={() => {
-                              hk.setValue('');
-                              void hk.onSave('');
+                              setHotkeyError(null);
+                              setRecordingKind((v) => (v === hk.kind ? null : hk.kind));
+                            }}
+                            title={`Click then press key combo to bind ${hk.label}`}
+                          >
+                            {isRec ? 'Press key combo… (Esc to cancel)' : displayVal || hk.placeholder}
+                          </button>
+                          <button
+                            type="button"
+                            className={`btn ${isRec ? 'btn-primary' : 'btn-secondary'}`}
+                            onClick={() => {
+                              setHotkeyError(null);
+                              setRecordingKind((v) => (v === hk.kind ? null : hk.kind));
                             }}
                           >
-                            ×
+                            {isRec ? 'Cancel' : 'Rebind'}
                           </button>
+                          {hk.value && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              title="Clear hotkey"
+                              onClick={() => {
+                                setRecordingKind(null);
+                                setHotkeyError(null);
+                                void hk.onSave('');
+                              }}
+                            >
+                              ×
+                            </button>
+                          )}
+                        </div>
+                        {hotkeyError?.kind === hk.kind && (
+                          <div style={{ fontSize: 11, color: '#ff8e92', marginTop: 4 }}>
+                            {hotkeyError.message}
+                          </div>
                         )}
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             ) : (

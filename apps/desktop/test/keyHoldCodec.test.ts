@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_PTM_ACCELERATOR,
+  electronAcceleratorFromKeyboardEvent,
+  formatAcceleratorDisplay,
   formatWinVkCommand,
   formatX11KeysymCommand,
   keyHoldFromKeyboardEvent,
@@ -135,5 +137,62 @@ describe('keyHoldCodec & Push-To-Mute', () => {
     expect(pipeline.isEffectivelyMuted()).toBe(true);
 
     pipeline.destroy();
+  });
+
+  it('captures Electron globalShortcut multi-key combos and formats display strings', () => {
+    expect(
+      electronAcceleratorFromKeyboardEvent({
+        code: 'KeyM',
+        key: 'M',
+        ctrlKey: true,
+        shiftKey: true,
+      })
+    ).toBe('CommandOrControl+Shift+M');
+
+    expect(
+      electronAcceleratorFromKeyboardEvent({
+        code: 'KeyM',
+        key: 'M',
+        shiftKey: true,
+      })
+    ).toBe('Shift+M');
+
+    expect(
+      electronAcceleratorFromKeyboardEvent({
+        code: 'Space',
+        key: ' ',
+        ctrlKey: true,
+        shiftKey: true,
+      })
+    ).toBe('CommandOrControl+Shift+Space');
+
+    expect(
+      electronAcceleratorFromKeyboardEvent({
+        code: 'Digit5',
+        key: '5',
+        ctrlKey: true,
+      })
+    ).toBe('CommandOrControl+5');
+
+    expect(
+      electronAcceleratorFromKeyboardEvent({
+        code: 'F9',
+        key: 'F9',
+      })
+    ).toBe('F9');
+
+    expect(
+      electronAcceleratorFromKeyboardEvent({ code: 'ControlLeft', key: 'Control', ctrlKey: true })
+    ).toBeNull();
+    expect(
+      electronAcceleratorFromKeyboardEvent({ code: 'ShiftLeft', key: 'Shift', shiftKey: true })
+    ).toBeNull();
+    expect(
+      electronAcceleratorFromKeyboardEvent({ code: 'Escape', key: 'Escape' })
+    ).toBeNull();
+
+    expect(formatAcceleratorDisplay('CommandOrControl+Shift+M')).toBe('Ctrl+Shift+M');
+    expect(formatAcceleratorDisplay('CommandOrControl+5')).toBe('Ctrl+5');
+    expect(formatAcceleratorDisplay('')).toBe('');
   });
 });

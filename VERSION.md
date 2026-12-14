@@ -1,6 +1,6 @@
 # NullMesh Versioning & Auto-Commit Policy
 
-**Current Version:** `0.1.56`
+**Current Version:** `0.1.57`
 
 ## Mandatory Workflow on Every Change
 
@@ -39,6 +39,7 @@ If `git` is not on `PATH` in the shell, locate it automatically from:
 
 ## Changelog
 
+- **v0.1.57** — Auto-hid stream overlay control bars by default across grid, spotlight, and fullscreen views so streams are unobstructed until hovered (auto-hiding after 2.5s idle or mouse leave, while staying open when hovering the bar, focusing the Quality dropdown, or drawing), and upgraded all Audio Settings hotkeys (Push-To-Talk, Toggle Mute, Toggle Deafen, Debug Log, and Push-To-Mute) to interactive press-to-record multi-key combo binding (`Ctrl+Shift+M`, `Shift+M`, etc.).
 - **v0.1.56** — Added a global, non-blocking Push-To-Mute (hold-to-mute) keybind defaulting to `V` and rebindable in Audio Settings (supports single keys, combos, standalone modifiers, and Mouse4/Mouse5 side buttons; persisted opt-in via `ptmAccelerator`; passive OS polling via Windows `key-hold-monitor.exe` `GetAsyncKeyState`, Linux X11 `XQueryKeymap`, and renderer fallback without stealing the key from typing or in-game controls).
 - **v0.1.55** — Upgraded DraftKings slip OCR & parser for tall scrolling multi-game SGPx parlays (e.g. 20-pick slips): width-based upscaling with overlapping vertical OCR strips and seam deduplication, stripping trailing leg odds (`1+ -760`) so 2-line legs stay paired, `l+`/`I+` threshold normalization, orphan counting-stat target recovery, header-only odds locking, multi-game matchup scoping, and cleaning leading icon tokens like `li Bo Nix`.
 - **v0.1.54** — Fixed Parlay Tracker scoreboard refresh loop triggered by mic-meter snapshot re-renders by keying `activeSports` on a stable sorted string (`activeSportsKey`), adding an in-flight guard (`refreshInFlightRef`), resetting `nowMs` on fetch, and clearing the in-memory ESPN boxscore cache on shutdown/Panic Wipe.
