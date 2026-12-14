@@ -3,6 +3,7 @@ import {
   DEFAULT_PTM_ACCELERATOR,
   electronAcceleratorFromKeyboardEvent,
   formatAcceleratorDisplay,
+  formatLinuxEvdevCommand,
   formatWinVkCommand,
   formatX11KeysymCommand,
   keyHoldFromKeyboardEvent,
@@ -77,6 +78,21 @@ describe('keyHoldCodec & Push-To-Mute', () => {
 
     const superV = parseKeyHoldBinding('Super+V')!;
     expect(formatX11KeysymCommand(superV)).toBe('SET 0xffeb|0xffec,0x76');
+  });
+
+  it('maps keys and mouse buttons to Linux evdev EV_KEY commands', () => {
+    const v = parseKeyHoldBinding('V')!;
+    expect(v.linuxKeyCodes).toEqual([[47]]);
+    expect(formatLinuxEvdevCommand(v)).toBe('SET 47');
+
+    const ctrlV = parseKeyHoldBinding('Ctrl+V')!;
+    expect(ctrlV.linuxKeyCodes).toEqual([[29, 97], [47]]);
+    expect(formatLinuxEvdevCommand(ctrlV)).toBe('SET 29|97,47');
+
+    expect(formatLinuxEvdevCommand(parseKeyHoldBinding('Mouse4')!)).toBe('SET 275');
+    expect(formatLinuxEvdevCommand(parseKeyHoldBinding('Mouse5')!)).toBe('SET 276');
+    expect(formatLinuxEvdevCommand(parseKeyHoldBinding('CapsLock')!)).toBe('SET 58');
+    expect(formatLinuxEvdevCommand(parseKeyHoldBinding('RightAlt')!)).toBe('SET 100');
   });
 
   it('captures bindings from DOM keyboard & mouse events and matches active sets', () => {

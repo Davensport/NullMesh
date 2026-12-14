@@ -8,6 +8,7 @@ import type {
 } from '@nullmesh/core';
 import type { DesktopCaptureSourceItem } from '../../electron/platformCapture.js';
 import type { PipeWireAudioApp } from '../../electron/pipewireExclusion.js';
+import type { KeyHoldBackend } from '../../electron/keyHoldMonitor.js';
 import {
   DEFAULT_PTM_ACCELERATOR,
   electronAcceleratorFromKeyboardEvent,
@@ -31,6 +32,7 @@ interface MediaSettingsModalProps {
   pttAccelerator: string;
   ptmAccelerator: string;
   ptmGlobalActive?: boolean;
+  ptmBackend?: KeyHoldBackend;
   muteAccelerator: string;
   deafenAccelerator: string;
   debugLogAccelerator: string;
@@ -88,6 +90,7 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
   pttAccelerator,
   ptmAccelerator,
   ptmGlobalActive = false,
+  ptmBackend = 'none',
   muteAccelerator,
   deafenAccelerator,
   debugLogAccelerator,
@@ -933,7 +936,9 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                           ? 'Disabled'
                           : ptmGlobalActive
                             ? 'Global · Non-blocking'
-                            : 'Window-Focused'}
+                            : ptmBackend === 'linux-wayland-x11'
+                              ? 'Wayland · App + XWayland'
+                              : 'Window-Focused'}
                       </span>
                     </div>
                     <div className="input-row">
@@ -1008,6 +1013,15 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                     <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
                       Hold to mute your mic without blocking the key in games or apps (default: V).
                     </div>
+                    {platformInfo?.displayServer === 'wayland-pipewire' &&
+                      !ptmGlobalActive &&
+                      Boolean(ptmAccelerator) && (
+                        <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 3 }}>
+                          Wayland: works inside NullMesh &amp; XWayland games. For all Wayland apps
+                          + Mouse4/5, run: <code>sudo usermod -aG input $USER</code> (then
+                          re-login).
+                        </div>
+                      )}
                   </div>
 
                   {(

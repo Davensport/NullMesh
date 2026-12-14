@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PlatformCaptureInfo } from '@nullmesh/core';
 import type { LocalPreferences, SavedSoundboardClip } from '../electron/localPreferences.js';
 import type { SavedPermanentRoom } from '../electron/roomVault.js';
+import type { KeyHoldBackend } from '../electron/keyHoldMonitor.js';
 import {
   DEFAULT_PTM_ACCELERATOR,
   matchesDomKeyHold,
@@ -46,6 +47,7 @@ export const App: React.FC = () => {
   const [pttAccelerator, setPttAccelerator] = useState('CommandOrControl+Shift+Space');
   const [ptmAccelerator, setPtmAccelerator] = useState(DEFAULT_PTM_ACCELERATOR);
   const [ptmGlobalActive, setPtmGlobalActive] = useState(false);
+  const [ptmBackend, setPtmBackend] = useState<KeyHoldBackend>('none');
   const ptmAcceleratorRef = useRef(ptmAccelerator);
   ptmAcceleratorRef.current = ptmAccelerator;
   const ptmGlobalActiveRef = useRef(ptmGlobalActive);
@@ -194,6 +196,7 @@ export const App: React.FC = () => {
         void window.nullmeshAPI?.setDebugLogHotkey('CommandOrControl+5');
         void window.nullmeshAPI?.setPtmHotkey(DEFAULT_PTM_ACCELERATOR).then((r) => {
           setPtmGlobalActive(Boolean(r?.globalActive));
+          setPtmBackend(r?.backend ?? 'window-only');
         });
         return;
       }
@@ -275,11 +278,13 @@ export const App: React.FC = () => {
           ?.setPtmHotkey(res.prefs.ptmAccelerator || null)
           .then((r) => {
             setPtmGlobalActive(Boolean(r?.globalActive));
+            setPtmBackend(r?.backend ?? 'window-only');
           });
       }
       if (!customPtmBound) {
         void window.nullmeshAPI?.setPtmHotkey(DEFAULT_PTM_ACCELERATOR).then((r) => {
           setPtmGlobalActive(Boolean(r?.globalActive));
+          setPtmBackend(r?.backend ?? 'window-only');
         });
       }
       if (res.prefs.muteAccelerator !== undefined) {
@@ -609,6 +614,12 @@ export const App: React.FC = () => {
     let unsubPtm: (() => void) | undefined;
     let unsubHotkey: (() => void) | undefined;
 
+    let nativePtmDown = false;
+    let domPtmDown = false;
+    const syncEffectivePtm = () => {
+      client.setPushToMutePressed(nativePtmDown || domPtmDown);
+    };
+
     const isEditableElement = (el: Element | null): boolean => {
       if (!el) return false;
       const tag = el.tagName;
@@ -622,7 +633,8 @@ export const App: React.FC = () => {
       });
       unsubPtm = window.nullmeshAPI.onPtmStateChange((pressed) => {
         if (!pressed) {
-          client.setPushToMutePressed(false);
+          nativePtmDown = false;
+          syncEffectivePtm();
           return;
         }
         if (
@@ -632,7 +644,8 @@ export const App: React.FC = () => {
         ) {
           return;
         }
-        client.setPushToMutePressed(true);
+        nativePtmDown = true;
+        syncEffectivePtm();
       });
       unsubHotkey = window.nullmeshAPI.onHotkeyAction((action) => {
         if (recordingHotkeyRef.current) return;
@@ -657,12 +670,14 @@ export const App: React.FC = () => {
       if (ptmGlobalActiveRef.current) return;
       const parsed = parseKeyHoldBinding(ptmAcceleratorRef.current);
       if (!parsed) {
-        client.setPushToMutePressed(false);
+        domPtmDown = false;
+        syncEffectivePtm();
         return;
       }
       const matched = matchesDomKeyHold(parsed, pressedCodes, pressedButtons);
       if (!matched) {
-        client.setPushToMutePressed(false);
+        domPtmDown = false;
+        syncEffectivePtm();
         return;
       }
       if (
@@ -673,7 +688,8 @@ export const App: React.FC = () => {
       ) {
         return;
       }
-      client.setPushToMutePressed(true);
+      domPtmDown = true;
+      syncEffectivePtm();
     };
 
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -725,9 +741,8 @@ export const App: React.FC = () => {
     const onWindowBlur = () => {
       pressedCodes.clear();
       pressedButtons.clear();
-      if (!ptmGlobalActiveRef.current) {
-        client.setPushToMutePressed(false);
-      }
+      domPtmDown = false;
+      syncEffectivePtm();
     };
 
     window.addEventListener('keydown', onKeyDown);
@@ -934,6 +949,7 @@ export const App: React.FC = () => {
         ok = Boolean(res?.ok ?? true);
         if (!ok && normalized) return false;
         setPtmGlobalActive(Boolean(res?.globalActive));
+        setPtmBackend(res?.backend ?? 'window-only');
       }
       setPtmAccelerator(normalized);
       client.setPushToMutePressed(false);
@@ -1309,6 +1325,7 @@ export const App: React.FC = () => {
         pttAccelerator={pttAccelerator}
         ptmAccelerator={ptmAccelerator}
         ptmGlobalActive={ptmGlobalActive}
+        ptmBackend={ptmBackend}
         muteAccelerator={muteAccelerator}
         deafenAccelerator={deafenAccelerator}
         debugLogAccelerator={debugLogAccelerator}

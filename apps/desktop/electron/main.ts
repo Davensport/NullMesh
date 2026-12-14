@@ -661,6 +661,7 @@ function registerIpcHandlers(): void {
       const childEnv: NodeJS.ProcessEnv = {
         ...process.env,
         NULLMESH_AUTO_RELAUNCH: '1',
+        NULLMESH_PARENT_PID: String(process.pid),
       };
       if (
         typeof resumeRoomJson === 'string' &&

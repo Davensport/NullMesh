@@ -9,6 +9,15 @@ const outDir = path.join(desktopRoot, 'dist-electron');
 
 fs.mkdirSync(outDir, { recursive: true });
 
+try {
+  const pkg = JSON.parse(fs.readFileSync(path.join(desktopRoot, 'package.json'), 'utf8'));
+  if (typeof pkg.version === 'string' && pkg.version.trim()) {
+    fs.writeFileSync(path.join(outDir, '.built-version'), `${pkg.version.trim()}\n`, 'utf8');
+  }
+} catch {
+  // ignore version stamp failure
+}
+
 if (process.platform !== 'win32') {
   // Arch Linux / CachyOS uses native pw-cat / parec directly at runtime
   process.exit(0);

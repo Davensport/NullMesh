@@ -15,6 +15,7 @@ import type {
 } from './localPreferences.js';
 import type { RoomVaultLoadResult, SavedPermanentRoom } from './roomVault.js';
 import type { VoiceHudAction, VoiceHudStatePayload } from './voiceHudTypes.js';
+import type { KeyHoldBackend } from './keyHoldMonitor.js';
 
 export type { VoiceHudAction, VoiceHudStatePayload };
 
@@ -33,7 +34,9 @@ export interface NullMeshDesktopAPI {
   selectDisplaySource(sourceId: string | null): Promise<void>;
   setPttHotkey(accelerator: string | null): Promise<boolean>;
   onPttStateChange(listener: (pressed: boolean) => void): () => void;
-  setPtmHotkey(accelerator: string | null): Promise<{ ok: boolean; globalActive: boolean }>;
+  setPtmHotkey(
+    accelerator: string | null
+  ): Promise<{ ok: boolean; globalActive: boolean; backend: KeyHoldBackend }>;
   onPtmStateChange(listener: (pressed: boolean) => void): () => void;
   setMuteHotkey(accelerator: string | null): Promise<boolean>;
   setDeafenHotkey(accelerator: string | null): Promise<boolean>;
