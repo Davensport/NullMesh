@@ -2673,11 +2673,8 @@ export class NullMeshClient {
     if (micTrack && micStream) {
       ctx.audioSender = pc.addTrack(micTrack, micStream);
       this.attachSFrameTransform(ctx.audioSender, 'encrypt', 'audio', remotePeerId);
-      if (this.useEncodedStreamsFallback) {
-        // Pre-attach receiver decrypt only on Electron 33 createEncodedStreams fallback;
-        // Electron 45+ RTCRtpScriptTransform attaches in ontrack and post-SRD verification
-        this.attachTransceiverReceiverDecrypt(pc, ctx.audioSender, 'audio', remotePeerId);
-      }
+      // Attach receiver decrypt BEFORE SDP negotiation (required on Chromium 131+ RTCRtpScriptTransform)
+      this.attachTransceiverReceiverDecrypt(pc, ctx.audioSender, 'audio', remotePeerId);
     }
 
     if (!polite) {
@@ -5258,9 +5255,7 @@ export class NullMeshClient {
           if (stream) {
             ctx.audioSender = ctx.pc.addTrack(track, stream);
             this.attachSFrameTransform(ctx.audioSender, 'encrypt', 'audio', ctx.peerId);
-            if (this.useEncodedStreamsFallback) {
-              this.attachTransceiverReceiverDecrypt(ctx.pc, ctx.audioSender, 'audio', ctx.peerId);
-            }
+            this.attachTransceiverReceiverDecrypt(ctx.pc, ctx.audioSender, 'audio', ctx.peerId);
           }
         }
       }
@@ -5770,7 +5765,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.52',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.53',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,

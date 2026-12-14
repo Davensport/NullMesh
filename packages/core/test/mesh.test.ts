@@ -245,7 +245,7 @@ describe('RoomController, ScreenShareSlotGuard, Codec & Bandwidth Controller', (
     expect(audioSections[0]).toContain('9 UDP/TLS/RTP/SAVPF 111 0');
     expect(audioSections[0]).toContain('maxaveragebitrate=96000');
     expect(audioSections[0]).toContain('stereo=0');
-    expect(audioSections[0]).toContain('usedtx=1');
+    expect(audioSections[0]).toContain('usedtx=0');
     expect(audioSections[1]).toContain('9 UDP/TLS/RTP/SAVPF 111 0');
     expect(audioSections[1]).toContain('maxaveragebitrate=192000');
     expect(audioSections[1]).toContain('stereo=1');
