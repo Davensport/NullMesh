@@ -193,42 +193,54 @@ export const ParlayTrackerPanel: React.FC<ParlayTrackerPanelProps> = ({
   const [feedError, setFeedError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const refreshInFlightRef = useRef(false);
 
-  const activeSports = useMemo(() => {
-    const set = new Set<ParlaySport>();
-    for (const p of parlays) {
-      set.add(p.sport);
-      for (const leg of p.legs) set.add(leg.sport);
-    }
-    return Array.from(set);
-  }, [parlays]);
+  const sportsSet = new Set<ParlaySport>();
+  for (const p of parlays) {
+    sportsSet.add(p.sport);
+    for (const leg of p.legs) sportsSet.add(leg.sport);
+  }
+  const activeSportsKey = Array.from(sportsSet).sort().join(',');
+  const activeSports = useMemo(
+    () => (activeSportsKey ? (activeSportsKey.split(',') as ParlaySport[]) : []),
+    [activeSportsKey]
+  );
 
   const refreshLiveScores = useCallback(async () => {
-    if (!window.nullmeshAPI?.fetchLiveSports || activeSports.length === 0) return;
+    if (
+      refreshInFlightRef.current ||
+      !window.nullmeshAPI?.fetchLiveSports ||
+      activeSports.length === 0
+    ) {
+      return;
+    }
+    refreshInFlightRef.current = true;
     setRefreshing(true);
     setFeedError(null);
     try {
       const res = await window.nullmeshAPI.fetchLiveSports(activeSports);
       setLiveGames(res.games);
       setLastFetchedAtMs(res.fetchedAtMs);
+      setNowMs(res.fetchedAtMs);
       if (res.errors.length > 0) {
         setFeedError(res.errors.join(' · '));
       }
     } catch (err) {
       setFeedError(err instanceof Error ? err.message : 'Scoreboard refresh failed');
     } finally {
+      refreshInFlightRef.current = false;
       setRefreshing(false);
     }
   }, [activeSports]);
 
   useEffect(() => {
-    if (activeSports.length === 0) return;
+    if (!activeSportsKey) return;
     void refreshLiveScores();
     const timer = window.setInterval(() => {
       void refreshLiveScores();
     }, 20_000);
     return () => window.clearInterval(timer);
-  }, [activeSports.join(','), refreshLiveScores]);
+  }, [activeSportsKey, refreshLiveScores]);
 
   useEffect(() => {
     if (!lastFetchedAtMs) return;

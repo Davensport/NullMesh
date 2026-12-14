@@ -61,6 +61,7 @@ async function getOcrWorker(): Promise<TesseractWorker> {
 }
 
 export async function shutdownParlayOcrWorker(): Promise<void> {
+  postGameBoxscoreCache.clear();
   const pending = ocrWorkerPromise;
   ocrWorkerPromise = null;
   if (!pending) return;
