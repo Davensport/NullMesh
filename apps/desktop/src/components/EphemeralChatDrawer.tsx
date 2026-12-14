@@ -677,16 +677,30 @@ export const EphemeralChatDrawer: React.FC<EphemeralChatDrawerProps> = ({
                           {ft.direction === 'send' &&
                             (ft.status === 'offered' ||
                               ft.status === 'transferring' ||
-                              ft.status === 'completed-sent') &&
-                            onCancelFile && (
-                              <button
-                                type="button"
-                                className="btn btn-secondary chat-file-btn"
-                                onClick={() => void onCancelFile(ft.transferId)}
-                              >
-                                <X size={12} />
-                                Stop Sharing
-                              </button>
+                              ft.status === 'completed-sent') && (
+                              <>
+                                {ft.canReceiveToRam && onSaveRamFile && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary chat-file-btn"
+                                    onClick={() => void onSaveRamFile(ft.transferId)}
+                                    title="Save a local copy of this file"
+                                  >
+                                    <Download size={12} />
+                                    Save Copy
+                                  </button>
+                                )}
+                                {onCancelFile && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary chat-file-btn"
+                                    onClick={() => void onCancelFile(ft.transferId)}
+                                  >
+                                    <X size={12} />
+                                    Stop Sharing
+                                  </button>
+                                )}
+                              </>
                             )}
                         </div>
                       </div>

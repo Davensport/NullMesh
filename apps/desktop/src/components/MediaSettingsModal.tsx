@@ -1049,7 +1049,7 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                       },
                       {
                         kind: 'debug-log' as const,
-                        label: 'Global Debug Log -> Downloads',
+                        label: 'Global Debug Log -> Chat',
                         value: debugLogAccelerator,
                         placeholder: 'Not bound (e.g. Ctrl+5)',
                         onSave: onUpdateDebugLogHotkey,
@@ -1284,7 +1284,8 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                 }}
               >
                 <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                  Captures RAM-only WebRTC, SFrame &amp; audio telemetry (never writes automatically).
+                  Shares a RAM-only WebRTC, SFrame &amp; audio diagnostic log to room chat (saves
+                  to Downloads when offline).
                 </span>
                 <button
                   type="button"
@@ -1304,7 +1305,7 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                   }}
                 >
                   <Download size={12} />
-                  {debugExported ? 'Saved to Downloads!' : 'Export Debug Log (Ctrl+5)'}
+                  {debugExported ? 'Shared to Chat!' : 'Share Debug Log to Chat (Ctrl+5)'}
                 </button>
               </div>
             )}

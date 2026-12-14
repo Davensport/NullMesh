@@ -583,17 +583,29 @@ export const App: React.FC = () => {
     const content = client.exportDebugLog(platformInfoRef.current);
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
     const filename = `nullmesh-debug-v${__NULLMESH_VERSION__}-${ts}.txt`;
+    const showToast = (msg: string) => {
+      setDebugToast(msg);
+      if (debugToastTimerRef.current !== null) {
+        window.clearTimeout(debugToastTimerRef.current);
+      }
+      debugToastTimerRef.current = window.setTimeout(() => {
+        setDebugToast(null);
+        debugToastTimerRef.current = null;
+      }, 3500);
+    };
+
+    if (client.getSnapshot().connected) {
+      const file = new File([content], filename, { type: 'text/plain;charset=utf-8' });
+      await client.offerP2PFile(file, 'Diagnostic debug log (Ctrl+5)');
+      setChatOpen(true);
+      showToast(`Shared debug log to chat: ${filename}`);
+      return;
+    }
+
     if (window.nullmeshAPI?.isElectron) {
       try {
         const res = await window.nullmeshAPI.saveDebugLogToDownloads({ filename, content });
-        setDebugToast(`Saved debug log to Downloads: ${res.filename}`);
-        if (debugToastTimerRef.current !== null) {
-          window.clearTimeout(debugToastTimerRef.current);
-        }
-        debugToastTimerRef.current = window.setTimeout(() => {
-          setDebugToast(null);
-          debugToastTimerRef.current = null;
-        }, 3500);
+        showToast(`Saved debug log to Downloads: ${res.filename}`);
         return;
       } catch {
         // Fall back to Blob download if Downloads write fails

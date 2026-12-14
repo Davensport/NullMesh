@@ -3960,14 +3960,19 @@ export class NullMeshClient {
 
   async saveRamFileTransfer(transferId: string): Promise<void> {
     const ft = this.fileTransfers.get(transferId);
-    if (!ft || ft.direction !== 'receive' || ft.status !== 'completed-ram' || !ft.ramChunks) {
+    if (!ft) return;
+    let merged: Uint8Array;
+    if (ft.direction === 'receive' && ft.status === 'completed-ram' && ft.ramChunks) {
+      merged = new Uint8Array(ft.bytesTransferred);
+      let offset = 0;
+      for (const chunk of ft.ramChunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+    } else if (ft.direction === 'send' && ft.file && !ft.revoked) {
+      merged = new Uint8Array(await ft.file.arrayBuffer());
+    } else {
       return;
-    }
-    const merged = new Uint8Array(ft.bytesTransferred);
-    let offset = 0;
-    for (const chunk of ft.ramChunks) {
-      merged.set(chunk, offset);
-      offset += chunk.byteLength;
     }
     try {
       if (window.nullmeshAPI?.saveBinaryFile) {
@@ -5776,7 +5781,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.59',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.60',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,
