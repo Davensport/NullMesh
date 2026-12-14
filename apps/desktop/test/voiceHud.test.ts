@@ -36,6 +36,7 @@ function makeBaseState(overrides: Partial<MeshUiState> = {}): MeshUiState {
     localScreenSharing: false,
     localCameraActive: false,
     localMuted: false,
+    localPtmMuted: false,
     localDeafened: false,
     localSpeaking: false,
     localMicDb: -70,
@@ -216,5 +217,23 @@ describe('voiceHud helpers', () => {
     expect(clampVoiceHudHeight(900)).toBe(460);
     expect(clampVoiceHudHeight(175.4)).toBe(175);
     expect(clampVoiceHudHeight(Number.NaN)).toBe(120);
+  });
+
+  it('treats active Push-To-Mute as muted and suppresses local speaking indicator', () => {
+    const payload = buildVoiceHudPayload(
+      makeBaseState({
+        localMuted: false,
+        localPtmMuted: true,
+        localSpeaking: true,
+      }),
+      { clickThrough: false, speakersOnly: false }
+    );
+
+    expect(payload.localMuted).toBe(true);
+    expect(payload.peers[0]).toMatchObject({
+      peerId: 'local-1',
+      muted: true,
+      speaking: false,
+    });
   });
 });

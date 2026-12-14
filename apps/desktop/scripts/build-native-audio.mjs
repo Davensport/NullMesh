@@ -26,20 +26,30 @@ if (!csc) {
   );
 }
 
-const src = path.join(desktopRoot, 'electron', 'native', 'wasapi-loopback.cs');
-const outExe = path.join(outDir, 'wasapi-loopback.exe');
-
-// Skip recompiling if wasapi-loopback.exe already exists and is newer than source
-if (fs.existsSync(outExe)) {
-  const srcMtime = fs.statSync(src).mtimeMs;
-  const exeMtime = fs.statSync(outExe).mtimeMs;
-  if (exeMtime >= srcMtime) {
-    process.exit(0);
+function compileWinHelper(cscPath, srcPath, outExePath) {
+  // Skip recompiling if the output executable already exists and is newer than source
+  if (fs.existsSync(outExePath)) {
+    const srcMtime = fs.statSync(srcPath).mtimeMs;
+    const exeMtime = fs.statSync(outExePath).mtimeMs;
+    if (exeMtime >= srcMtime) {
+      return;
+    }
   }
+
+  execFileSync(
+    cscPath,
+    ['/nologo', '/optimize+', '/platform:x64', '/target:exe', `/out:${outExePath}`, srcPath],
+    { stdio: 'inherit', windowsHide: true }
+  );
 }
 
-execFileSync(
+compileWinHelper(
   csc,
-  ['/nologo', '/optimize+', '/platform:x64', '/target:exe', `/out:${outExe}`, src],
-  { stdio: 'inherit', windowsHide: true }
+  path.join(desktopRoot, 'electron', 'native', 'wasapi-loopback.cs'),
+  path.join(outDir, 'wasapi-loopback.exe')
+);
+compileWinHelper(
+  csc,
+  path.join(desktopRoot, 'electron', 'native', 'key-hold-monitor.cs'),
+  path.join(outDir, 'key-hold-monitor.exe')
 );

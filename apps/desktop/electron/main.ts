@@ -58,6 +58,7 @@ import {
   recognizeParlayImage,
   shutdownParlayOcrWorker,
 } from './parlayTracker.js';
+import { KeyHoldMonitor } from './keyHoldMonitor.js';
 import type { ParlaySport } from '@nullmesh/core';
 
 // Consume any in-memory auto-rejoin room payload handed over across an update relaunch.
@@ -108,6 +109,11 @@ let scrubbedOnExit = false;
 const nativeLoopbacks = new Map<string, NativeAudioLoopbackManager>();
 const publicTunnel = new PublicTunnelManager();
 const musicBot = new MusicBotManager();
+const ptmMonitor = new KeyHoldMonitor((pressed) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('nullmesh:ptm-event', pressed);
+  }
+});
 
 const activeFileReceiveStreams = new Map<
   string,
@@ -167,6 +173,7 @@ function performFinalScrubSync(): { scrubbedFiles: number; scrubbedBytes: number
     return { scrubbedFiles: 0, scrubbedBytes: 0 };
   }
   scrubbedOnExit = true;
+  ptmMonitor.stop();
   stopNativeLoopback();
   musicBot.stop();
   publicTunnel.stop();
@@ -490,6 +497,10 @@ function registerIpcHandlers(): void {
     } catch {
       return false;
     }
+  });
+
+  ipcMain.handle('nullmesh:set-ptm-hotkey', (_event, accelerator: string | null) => {
+    return ptmMonitor.setBinding(accelerator);
   });
 
   const bindToggleHotkey = (
@@ -1055,6 +1066,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('nullmesh:panic-wipe', async (_event, quitAfterWipe = false) => {
     closeVoiceHudWindow(false);
     lastHudState = null;
+    ptmMonitor.stop();
     stopNativeLoopback();
     abortAllActiveFileReceiveStreams();
     void shutdownParlayOcrWorker();
@@ -1144,6 +1156,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', async () => {
   closeVoiceHudWindow(false);
+  ptmMonitor.stop();
   stopNativeLoopback();
   abortAllActiveFileReceiveStreams();
   void shutdownParlayOcrWorker();

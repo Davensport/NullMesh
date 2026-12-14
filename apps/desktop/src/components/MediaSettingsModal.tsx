@@ -8,6 +8,12 @@ import type {
 } from '@nullmesh/core';
 import type { DesktopCaptureSourceItem } from '../../electron/platformCapture.js';
 import type { PipeWireAudioApp } from '../../electron/pipewireExclusion.js';
+import {
+  DEFAULT_PTM_ACCELERATOR,
+  keyHoldFromKeyboardEvent,
+  keyHoldFromMouseButton,
+  keyHoldFromStandaloneModifierCode,
+} from '../../electron/keyHoldCodec.js';
 import type { AudioPipelineConfig } from '../webrtc/audioPipeline.js';
 import { detectHardwareAv1Support } from '../webrtc/codecHardwareDetect.js';
 import type { MeshUiState } from '../webrtc/peerMesh.js';
@@ -21,6 +27,8 @@ interface MediaSettingsModalProps {
   audioConfig: AudioPipelineConfig;
   micTestEnabled: boolean;
   pttAccelerator: string;
+  ptmAccelerator: string;
+  ptmGlobalActive?: boolean;
   muteAccelerator: string;
   deafenAccelerator: string;
   debugLogAccelerator: string;
@@ -39,6 +47,8 @@ interface MediaSettingsModalProps {
     maxScreenSlots?: number;
   }) => Promise<void>;
   onUpdatePttHotkey: (accel: string) => Promise<void>;
+  onUpdatePtmHotkey: (accel: string) => Promise<void>;
+  onRecordingHotkeyChange?: (recording: boolean) => void;
   onUpdateMuteHotkey: (accel: string) => Promise<void>;
   onUpdateDeafenHotkey: (accel: string) => Promise<void>;
   onUpdateDebugLogHotkey: (accel: string) => Promise<void>;
@@ -74,6 +84,8 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
   audioConfig,
   micTestEnabled,
   pttAccelerator,
+  ptmAccelerator,
+  ptmGlobalActive = false,
   muteAccelerator,
   deafenAccelerator,
   debugLogAccelerator,
@@ -86,6 +98,8 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
   onToggleSoundCues,
   onUpdateMediaPrefs,
   onUpdatePttHotkey,
+  onUpdatePtmHotkey,
+  onRecordingHotkeyChange,
   onUpdateMuteHotkey,
   onUpdateDeafenHotkey,
   onUpdateDebugLogHotkey,
@@ -109,6 +123,7 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
     videoInputs: MediaDeviceInfo[];
   }>({ audioInputs: [], audioOutputs: [], videoInputs: [] });
   const [pttDraft, setPttDraft] = useState(pttAccelerator);
+  const [recordingPtm, setRecordingPtm] = useState(false);
   const [muteDraft, setMuteDraft] = useState(muteAccelerator);
   const [deafenDraft, setDeafenDraft] = useState(deafenAccelerator);
   const [debugLogDraft, setDebugLogDraft] = useState(debugLogAccelerator);
@@ -128,6 +143,72 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
   useEffect(() => {
     setDebugLogDraft(debugLogAccelerator);
   }, [debugLogAccelerator]);
+
+  useEffect(() => {
+    if (!open || mode !== 'settings' || settingsTab !== 'audio') {
+      setRecordingPtm(false);
+    }
+  }, [open, mode, settingsTab]);
+
+  useEffect(() => {
+    onRecordingHotkeyChange?.(recordingPtm);
+    return () => onRecordingHotkeyChange?.(false);
+  }, [recordingPtm, onRecordingHotkeyChange]);
+
+  useEffect(() => {
+    if (!recordingPtm) return;
+    let nonModifierPressedInHold = false;
+
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (ev.code === 'Escape' || ev.key === 'Escape') {
+        setRecordingPtm(false);
+        return;
+      }
+      if (keyHoldFromStandaloneModifierCode(ev.code)) {
+        return;
+      }
+      nonModifierPressedInHold = true;
+      const binding = keyHoldFromKeyboardEvent(ev);
+      if (binding) {
+        void onUpdatePtmHotkey(binding);
+        setRecordingPtm(false);
+      }
+    };
+
+    const handleKeyUp = (ev: KeyboardEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (nonModifierPressedInHold) return;
+      const standalone = keyHoldFromStandaloneModifierCode(ev.code);
+      if (standalone) {
+        void onUpdatePtmHotkey(standalone);
+        setRecordingPtm(false);
+      }
+    };
+
+    const handleMouseDown = (ev: MouseEvent) => {
+      if (ev.button === 1 || ev.button === 3 || ev.button === 4) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const mouseKey = keyHoldFromMouseButton(ev.button);
+        if (mouseKey) {
+          void onUpdatePtmHotkey(mouseKey);
+          setRecordingPtm(false);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('keyup', handleKeyUp, true);
+    window.addEventListener('mousedown', handleMouseDown, true);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('keyup', handleKeyUp, true);
+      window.removeEventListener('mousedown', handleMouseDown, true);
+    };
+  }, [recordingPtm, onUpdatePtmHotkey]);
 
   useEffect(() => {
     let cancelled = false;
@@ -798,6 +879,97 @@ export const MediaSettingsModal: React.FC<MediaSettingsModalProps> = ({
                           {preset.label}
                         </button>
                       ))}
+                    </div>
+                  </div>
+
+                  <div className="field-group" style={{ gridColumn: '1 / -1' }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 8,
+                        marginBottom: 4,
+                      }}
+                    >
+                      <label className="field-label" style={{ marginBottom: 0 }}>
+                        <Keyboard size={11} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+                        Push-To-Mute (Hold to Mute)
+                      </label>
+                      <span
+                        className={`pill ${
+                          !ptmAccelerator
+                            ? ''
+                            : ptmGlobalActive
+                              ? 'pill-green'
+                              : 'pill-cyan'
+                        }`}
+                        style={{ fontSize: 10.5 }}
+                      >
+                        {!ptmAccelerator
+                          ? 'Disabled'
+                          : ptmGlobalActive
+                            ? 'Global · Non-blocking'
+                            : 'Window-Focused'}
+                      </span>
+                    </div>
+                    <div className="input-row">
+                      <button
+                        type="button"
+                        className="text-input"
+                        style={{
+                          textAlign: 'left',
+                          cursor: 'pointer',
+                          borderColor: recordingPtm ? '#38bdf8' : undefined,
+                          color: recordingPtm
+                            ? '#7deeff'
+                            : ptmAccelerator
+                              ? undefined
+                              : 'var(--text-muted)',
+                        }}
+                        onClick={() => setRecordingPtm((v) => !v)}
+                        title="Click to rebind Push-To-Mute key or Mouse4/Mouse5"
+                      >
+                        {recordingPtm
+                          ? 'Press any key or Mouse4/5… (Esc to cancel)'
+                          : ptmAccelerator || 'Disabled (click Rebind to set)'}
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn ${recordingPtm ? 'btn-primary' : 'btn-secondary'}`}
+                        onClick={() => setRecordingPtm((v) => !v)}
+                      >
+                        {recordingPtm ? 'Cancel' : 'Rebind'}
+                      </button>
+                      {ptmAccelerator !== DEFAULT_PTM_ACCELERATOR && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          title={`Reset to default (${DEFAULT_PTM_ACCELERATOR})`}
+                          onClick={() => {
+                            setRecordingPtm(false);
+                            void onUpdatePtmHotkey(DEFAULT_PTM_ACCELERATOR);
+                          }}
+                        >
+                          Reset ({DEFAULT_PTM_ACCELERATOR})
+                        </button>
+                      )}
+                      {ptmAccelerator && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          title="Clear / Disable Push-To-Mute"
+                          onClick={() => {
+                            setRecordingPtm(false);
+                            void onUpdatePtmHotkey('');
+                          }}
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
+                      Hold to mute your mic without blocking the key in games or apps (default: V).
                     </div>
                   </div>
 

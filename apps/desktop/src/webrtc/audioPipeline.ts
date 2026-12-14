@@ -155,6 +155,7 @@ export class AudioPipeline {
   private localMuted = false;
   private localDeafened = false;
   private pttPressed = false;
+  private ptmPressed = false;
   private localSpeaking = false;
   private localLevelDb = -100;
   private lastAboveThresholdMs = 0;
@@ -200,6 +201,14 @@ export class AudioPipeline {
 
   isMuted(): boolean {
     return this.localMuted;
+  }
+
+  isPtmMuted(): boolean {
+    return this.ptmPressed;
+  }
+
+  isEffectivelyMuted(): boolean {
+    return this.localMuted || this.localDeafened || this.ptmPressed;
   }
 
   isDeafened(): boolean {
@@ -469,6 +478,13 @@ export class AudioPipeline {
     this.applyGateState();
   }
 
+  setPtmPressed(pressed: boolean): boolean {
+    if (this.ptmPressed === pressed) return false;
+    this.ptmPressed = pressed;
+    this.applyGateState();
+    return true;
+  }
+
   private computeRmsDb(analyser: AnalyserNode, buf: Float32Array<ArrayBuffer>): number {
     analyser.getFloatTimeDomainData(buf);
     let sum = 0;
@@ -519,7 +535,7 @@ export class AudioPipeline {
   private applyGateState(): void {
     const now = Date.now();
     let open = false;
-    if (!this.localMuted && !this.localDeafened) {
+    if (!this.localMuted && !this.localDeafened && !this.ptmPressed) {
       if (this.config.transmissionMode === 'ptt') {
         open = this.pttPressed;
       } else if (this.config.vadThresholdDb <= -64) {
@@ -810,6 +826,8 @@ export class AudioPipeline {
   }
 
   destroy(): void {
+    this.ptmPressed = false;
+    this.pttPressed = false;
     this.stopGateTimer();
     this.micFreqBuf = null;
     for (const key of Array.from(this.remotePeers.keys())) {

@@ -230,6 +230,7 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
 
   const totalPeers = 1 + state.peers.length;
   const isReconnecting = state.signalingState === 'reconnecting';
+  const effectivelyMuted = state.localMuted || state.localPtmMuted;
 
   return (
     <aside className="sidebar">
@@ -482,7 +483,7 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
         </div>
 
         {/* Local User Card */}
-        <div className={`peer-card ${state.localSpeaking && !state.localMuted ? 'speaking' : ''}`}>
+        <div className={`peer-card ${state.localSpeaking && !effectivelyMuted ? 'speaking' : ''}`}>
           <div className="peer-row">
             <div className="peer-avatar">{state.displayName.slice(0, 2).toUpperCase()}</div>
             <div className="peer-meta">
@@ -571,8 +572,25 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
                 })()}
               </div>
             </div>
-            <div style={{ display: 'flex', gap: 5, color: 'var(--text-secondary)' }}>
-              {state.localMuted && <MicOff size={14} color="#ff8e92" />}
+            <div style={{ display: 'flex', gap: 5, alignItems: 'center', color: 'var(--text-secondary)' }}>
+              {state.localPtmMuted && !state.localMuted && (
+                <span
+                  title="Push-To-Mute held"
+                  style={{
+                    fontSize: 9.5,
+                    fontWeight: 700,
+                    padding: '1px 5px',
+                    borderRadius: 4,
+                    background: 'rgba(245, 158, 11, 0.2)',
+                    border: '1px solid rgba(245, 158, 11, 0.45)',
+                    color: '#fbbf24',
+                    letterSpacing: '0.03em',
+                  }}
+                >
+                  PTM
+                </span>
+              )}
+              {effectivelyMuted && <MicOff size={14} color="#ff8e92" />}
               {state.localDeafened && <VolumeX size={14} color="#ff8e92" />}
             </div>
           </div>
@@ -1049,12 +1067,16 @@ export const VoiceSidebar: React.FC<VoiceSidebarProps> = ({
         <div className="control-grid">
           <button
             type="button"
-            className={`icon-btn ${state.localMuted ? 'danger-active' : ''}`}
+            className={`icon-btn ${effectivelyMuted ? 'danger-active' : ''}`}
             onClick={onToggleMute}
-            title="Mute / Unmute"
+            title={
+              state.localPtmMuted && !state.localMuted
+                ? 'Push-To-Mute active (click to toggle mute)'
+                : 'Mute / Unmute'
+            }
           >
-            {state.localMuted ? <MicOff size={16} /> : <Mic size={16} />}
-            {state.localMuted ? 'Muted' : 'Mic'}
+            {effectivelyMuted ? <MicOff size={16} /> : <Mic size={16} />}
+            {state.localMuted ? 'Muted' : state.localPtmMuted ? 'PTM' : 'Mic'}
           </button>
 
           <button

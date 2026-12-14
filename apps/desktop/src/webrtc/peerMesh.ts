@@ -176,6 +176,7 @@ export interface MeshUiState {
   localScreenSharing: boolean;
   localCameraActive: boolean;
   localMuted: boolean;
+  localPtmMuted: boolean;
   localDeafened: boolean;
   localSpeaking: boolean;
   localMicDb: number;
@@ -742,6 +743,7 @@ export class NullMeshClient {
       localScreenSharing: this.slotGuard.isHoldingSlot(this.localPeerId),
       localCameraActive: Boolean(this.capture.getCameraStream()),
       localMuted: this.audio.isMuted(),
+      localPtmMuted: this.audio.isPtmMuted(),
       localDeafened: this.audio.isDeafened(),
       localSpeaking: this.audio.isSpeaking(),
       localMicDb: this.audio.getLocalLevelDb(),
@@ -1026,7 +1028,7 @@ export class NullMeshClient {
 
     const common: Omit<ResumeRoomPayload, 'roomMode'> = {
       displayName: this.displayName,
-      muted: this.audio.isMuted(),
+      muted: this.audio.isEffectivelyMuted(),
       deafened: this.audio.isDeafened(),
       inputDeviceId: audioCfg.inputDeviceId,
       ...(resolvedInputLabel ? { inputDeviceLabel: resolvedInputLabel } : {}),
@@ -2924,7 +2926,7 @@ export class NullMeshClient {
       void this.sendDataChannelMessage(ctx, {
         kind: 'presence',
         displayName: this.displayName,
-        muted: this.audio.isMuted(),
+        muted: this.audio.isEffectivelyMuted(),
         deafened: this.audio.isDeafened(),
         cameraActive: Boolean(this.capture.getCameraStream()),
         screenSharing: this.slotGuard.isHoldingSlot(this.localPeerId),
@@ -4753,6 +4755,15 @@ export class NullMeshClient {
     this.emit();
   }
 
+  setPushToMutePressed(pressed: boolean): void {
+    const changed = this.audio.setPtmPressed(pressed);
+    if (!changed) return;
+    if (this.room) {
+      void this.broadcastPresence();
+    }
+    this.emit();
+  }
+
   async setDeafened(deafened: boolean): Promise<void> {
     this.audio.setDeafened(deafened);
     this.playSoundCue(deafened ? 'deafen' : 'undeafen', true);
@@ -5337,7 +5348,7 @@ export class NullMeshClient {
     await this.broadcastDataChannel({
       kind: 'presence',
       displayName: this.displayName,
-      muted: this.audio.isMuted(),
+      muted: this.audio.isEffectivelyMuted(),
       deafened: this.audio.isDeafened(),
       cameraActive: Boolean(this.capture.getCameraStream()),
       screenSharing: this.slotGuard.isHoldingSlot(this.localPeerId),
@@ -5765,7 +5776,7 @@ export class NullMeshClient {
 
   exportDebugLog(platformInfo?: PlatformCaptureInfo | null): string {
     return this.diagLog.serializeText({
-      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.55',
+      version: typeof __NULLMESH_VERSION__ !== 'undefined' ? __NULLMESH_VERSION__ : '0.1.56',
       roomMode: this.roomMode,
       connected: this.connected,
       signalingState: this.signalingState,

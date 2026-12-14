@@ -42,6 +42,7 @@ describe('Opt-In Local Preferences (Zero-Trace Safe)', () => {
       echoCancellation: true,
       autoGainControl: false,
       pttAccelerator: 'CommandOrControl+Shift+Space',
+      ptmAccelerator: 'V',
       muteAccelerator: 'CommandOrControl+Shift+M',
       deafenAccelerator: 'CommandOrControl+Shift+D',
       debugLogAccelerator: 'CommandOrControl+5',
@@ -69,6 +70,7 @@ describe('Opt-In Local Preferences (Zero-Trace Safe)', () => {
       echoCancellation: true,
       autoGainControl: false,
       pttAccelerator: 'CommandOrControl+Shift+Space',
+      ptmAccelerator: 'V',
       muteAccelerator: 'CommandOrControl+Shift+M',
       deafenAccelerator: 'CommandOrControl+Shift+D',
       debugLogAccelerator: 'CommandOrControl+5',
@@ -81,6 +83,9 @@ describe('Opt-In Local Preferences (Zero-Trace Safe)', () => {
     expect((cleaned as Record<string, unknown>).messages).toBeUndefined();
     expect((cleaned as Record<string, unknown>).peers).toBeUndefined();
     expect((cleaned as Record<string, unknown>).ip).toBeUndefined();
+
+    // Empty ptmAccelerator must be preserved so explicit "Disabled" persists across restarts
+    expect(sanitizeLocalPreferences({ ptmAccelerator: '' })).toEqual({ ptmAccelerator: '' });
   });
 
   it('saves, loads, and securely scrubs & deletes preferences file and empty parent dir', () => {

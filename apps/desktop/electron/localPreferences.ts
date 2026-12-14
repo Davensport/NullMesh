@@ -31,6 +31,7 @@ export interface LocalPreferences {
   echoCancellation?: boolean;
   autoGainControl?: boolean;
   pttAccelerator?: string;
+  ptmAccelerator?: string;
   muteAccelerator?: string;
   deafenAccelerator?: string;
   debugLogAccelerator?: string;
@@ -151,6 +152,9 @@ export function sanitizeLocalPreferences(raw: unknown): LocalPreferences {
 
   const pttAccelerator = sanitizeString(src.pttAccelerator, 64);
   if (pttAccelerator !== undefined) out.pttAccelerator = pttAccelerator;
+
+  const ptmAccelerator = sanitizeString(src.ptmAccelerator, 64);
+  if (ptmAccelerator !== undefined) out.ptmAccelerator = ptmAccelerator;
 
   const muteAccelerator = sanitizeString(src.muteAccelerator, 64);
   if (muteAccelerator !== undefined) out.muteAccelerator = muteAccelerator;

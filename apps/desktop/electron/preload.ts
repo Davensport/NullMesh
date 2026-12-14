@@ -33,6 +33,8 @@ export interface NullMeshDesktopAPI {
   selectDisplaySource(sourceId: string | null): Promise<void>;
   setPttHotkey(accelerator: string | null): Promise<boolean>;
   onPttStateChange(listener: (pressed: boolean) => void): () => void;
+  setPtmHotkey(accelerator: string | null): Promise<{ ok: boolean; globalActive: boolean }>;
+  onPtmStateChange(listener: (pressed: boolean) => void): () => void;
   setMuteHotkey(accelerator: string | null): Promise<boolean>;
   setDeafenHotkey(accelerator: string | null): Promise<boolean>;
   setDebugLogHotkey(accelerator: string | null): Promise<boolean>;
@@ -164,6 +166,12 @@ const api: NullMeshDesktopAPI = {
     const handler = (_event: Electron.IpcRendererEvent, pressed: boolean) => listener(pressed);
     ipcRenderer.on('nullmesh:ptt-event', handler);
     return () => ipcRenderer.removeListener('nullmesh:ptt-event', handler);
+  },
+  setPtmHotkey: (accelerator) => ipcRenderer.invoke('nullmesh:set-ptm-hotkey', accelerator),
+  onPtmStateChange: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, pressed: boolean) => listener(pressed);
+    ipcRenderer.on('nullmesh:ptm-event', handler);
+    return () => ipcRenderer.removeListener('nullmesh:ptm-event', handler);
   },
   setMuteHotkey: (accelerator) => ipcRenderer.invoke('nullmesh:set-mute-hotkey', accelerator),
   setDeafenHotkey: (accelerator) => ipcRenderer.invoke('nullmesh:set-deafen-hotkey', accelerator),

@@ -2,6 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PlatformCaptureInfo } from '@nullmesh/core';
 import type { LocalPreferences, SavedSoundboardClip } from '../electron/localPreferences.js';
 import type { SavedPermanentRoom } from '../electron/roomVault.js';
+import {
+  DEFAULT_PTM_ACCELERATOR,
+  matchesDomKeyHold,
+  parseKeyHoldBinding,
+} from '../electron/keyHoldCodec.js';
 import { NullMeshClient, type MeshUiState, type ResumeRoomPayload } from './webrtc/peerMesh.js';
 import type { AudioPipelineConfig } from './webrtc/audioPipeline.js';
 import { enumerateAndResolveAudioDevices } from './webrtc/audioDeviceMatch.js';
@@ -39,6 +44,13 @@ export const App: React.FC = () => {
     replaceStreamId?: string | null;
   }>({ open: false, mode: 'settings', replaceStreamId: null });
   const [pttAccelerator, setPttAccelerator] = useState('CommandOrControl+Shift+Space');
+  const [ptmAccelerator, setPtmAccelerator] = useState(DEFAULT_PTM_ACCELERATOR);
+  const [ptmGlobalActive, setPtmGlobalActive] = useState(false);
+  const ptmAcceleratorRef = useRef(ptmAccelerator);
+  ptmAcceleratorRef.current = ptmAccelerator;
+  const ptmGlobalActiveRef = useRef(ptmGlobalActive);
+  ptmGlobalActiveRef.current = ptmGlobalActive;
+  const recordingHotkeyRef = useRef(false);
   const [muteAccelerator, setMuteAccelerator] = useState('');
   const [deafenAccelerator, setDeafenAccelerator] = useState('');
   const [debugLogAccelerator, setDebugLogAccelerator] = useState('CommandOrControl+5');
@@ -138,6 +150,7 @@ export const App: React.FC = () => {
           autoGainControl: cfg.autoGainControl,
           voiceCompressorEnabled: cfg.voiceCompressorEnabled,
           pttAccelerator,
+          ptmAccelerator,
           muteAccelerator,
           deafenAccelerator,
           debugLogAccelerator,
@@ -164,6 +177,7 @@ export const App: React.FC = () => {
     [
       client,
       pttAccelerator,
+      ptmAccelerator,
       muteAccelerator,
       deafenAccelerator,
       debugLogAccelerator,
@@ -174,9 +188,13 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!window.nullmeshAPI?.isElectron) return;
     let customDebugBound = false;
+    let customPtmBound = false;
     void window.nullmeshAPI.loadLocalPrefs().then(async (res) => {
       if (!res.enabled) {
         void window.nullmeshAPI?.setDebugLogHotkey('CommandOrControl+5');
+        void window.nullmeshAPI?.setPtmHotkey(DEFAULT_PTM_ACCELERATOR).then((r) => {
+          setPtmGlobalActive(Boolean(r?.globalActive));
+        });
         return;
       }
       rememberRef.current = true;
@@ -249,6 +267,20 @@ export const App: React.FC = () => {
         if (res.prefs.pttAccelerator) {
           void window.nullmeshAPI?.setPttHotkey(res.prefs.pttAccelerator);
         }
+      }
+      if (res.prefs.ptmAccelerator !== undefined) {
+        customPtmBound = true;
+        setPtmAccelerator(res.prefs.ptmAccelerator);
+        void window.nullmeshAPI
+          ?.setPtmHotkey(res.prefs.ptmAccelerator || null)
+          .then((r) => {
+            setPtmGlobalActive(Boolean(r?.globalActive));
+          });
+      }
+      if (!customPtmBound) {
+        void window.nullmeshAPI?.setPtmHotkey(DEFAULT_PTM_ACCELERATOR).then((r) => {
+          setPtmGlobalActive(Boolean(r?.globalActive));
+        });
       }
       if (res.prefs.muteAccelerator !== undefined) {
         setMuteAccelerator(res.prefs.muteAccelerator);
@@ -571,13 +603,36 @@ export const App: React.FC = () => {
     URL.revokeObjectURL(url);
   }, [client]);
 
-  // Global hotkeys listener (Electron globalShortcut + in-window PTT/Panic fallback)
+  // Global hotkeys listener (Electron globalShortcut / KeyHoldMonitor + in-window fallback)
   useEffect(() => {
     let unsubPtt: (() => void) | undefined;
+    let unsubPtm: (() => void) | undefined;
     let unsubHotkey: (() => void) | undefined;
+
+    const isEditableElement = (el: Element | null): boolean => {
+      if (!el) return false;
+      const tag = el.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+      return (el as HTMLElement).isContentEditable === true;
+    };
+
     if (window.nullmeshAPI?.isElectron) {
       unsubPtt = window.nullmeshAPI.onPttStateChange((pressed) => {
         client.audio.setPttPressed(pressed);
+      });
+      unsubPtm = window.nullmeshAPI.onPtmStateChange((pressed) => {
+        if (!pressed) {
+          client.setPushToMutePressed(false);
+          return;
+        }
+        if (
+          recordingHotkeyRef.current ||
+          (document.hasFocus() && isEditableElement(document.activeElement)) ||
+          !client.getSnapshot().connected
+        ) {
+          return;
+        }
+        client.setPushToMutePressed(true);
       });
       unsubHotkey = window.nullmeshAPI.onHotkeyAction((action) => {
         if (action === 'export-debug-log') {
@@ -593,6 +648,32 @@ export const App: React.FC = () => {
         }
       });
     }
+
+    const pressedCodes = new Set<string>();
+    const pressedButtons = new Set<number>();
+
+    const syncDomPtm = (fromPressEvent: boolean) => {
+      if (ptmGlobalActiveRef.current) return;
+      const parsed = parseKeyHoldBinding(ptmAcceleratorRef.current);
+      if (!parsed) {
+        client.setPushToMutePressed(false);
+        return;
+      }
+      const matched = matchesDomKeyHold(parsed, pressedCodes, pressedButtons);
+      if (!matched) {
+        client.setPushToMutePressed(false);
+        return;
+      }
+      if (
+        fromPressEvent &&
+        (recordingHotkeyRef.current ||
+          isEditableElement(document.activeElement) ||
+          !client.getSnapshot().connected)
+      ) {
+        return;
+      }
+      client.setPushToMutePressed(true);
+    };
 
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.ctrlKey && ev.shiftKey && ev.key === 'Backspace') {
@@ -614,21 +695,54 @@ export const App: React.FC = () => {
       if (audioConfig.transmissionMode === 'ptt' && ev.code === 'Space' && ev.ctrlKey) {
         client.audio.setPttPressed(true);
       }
+      if (ev.code) {
+        pressedCodes.add(ev.code);
+        syncDomPtm(true);
+      }
     };
 
     const onKeyUp = (ev: KeyboardEvent) => {
       if (audioConfig.transmissionMode === 'ptt' && ev.code === 'Space') {
         client.audio.setPttPressed(false);
       }
+      if (ev.code) {
+        pressedCodes.delete(ev.code);
+        syncDomPtm(false);
+      }
+    };
+
+    const onMouseDown = (ev: MouseEvent) => {
+      pressedButtons.add(ev.button);
+      syncDomPtm(true);
+    };
+
+    const onMouseUp = (ev: MouseEvent) => {
+      pressedButtons.delete(ev.button);
+      syncDomPtm(false);
+    };
+
+    const onWindowBlur = () => {
+      pressedCodes.clear();
+      pressedButtons.clear();
+      if (!ptmGlobalActiveRef.current) {
+        client.setPushToMutePressed(false);
+      }
     };
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('mouseup', onMouseUp);
+    window.addEventListener('blur', onWindowBlur);
     return () => {
       unsubPtt?.();
+      unsubPtm?.();
       unsubHotkey?.();
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('mouseup', onMouseUp);
+      window.removeEventListener('blur', onWindowBlur);
     };
   }, [client, audioConfig.transmissionMode, handleExportDebugLog]);
 
@@ -682,6 +796,7 @@ export const App: React.FC = () => {
     }
 
     if (!state.connected) {
+      client.setPushToMutePressed(false);
       if (voiceHudOpenRef.current) {
         setVoiceHudOpen(false);
         setVoiceHudClickThrough(false);
@@ -798,7 +913,7 @@ export const App: React.FC = () => {
   };
 
   const bindGlobalHotkey = async (
-    kind: 'ptt' | 'mute' | 'deafen' | 'debug-log',
+    kind: 'ptt' | 'ptm' | 'mute' | 'deafen' | 'debug-log',
     accel: string
   ) => {
     const clean = accel.trim();
@@ -808,6 +923,15 @@ export const App: React.FC = () => {
         await window.nullmeshAPI.setPttHotkey(clean || null);
       }
       persistPrefsIfEnabled({ pttAccelerator: clean });
+    } else if (kind === 'ptm') {
+      const normalized = clean ? (parseKeyHoldBinding(clean)?.canonical ?? clean) : '';
+      setPtmAccelerator(normalized);
+      client.setPushToMutePressed(false);
+      if (window.nullmeshAPI?.isElectron) {
+        const res = await window.nullmeshAPI.setPtmHotkey(normalized || null);
+        setPtmGlobalActive(Boolean(res?.globalActive));
+      }
+      persistPrefsIfEnabled({ ptmAccelerator: normalized });
     } else if (kind === 'mute') {
       setMuteAccelerator(clean);
       if (window.nullmeshAPI?.isElectron) {
@@ -1170,6 +1294,8 @@ export const App: React.FC = () => {
         audioConfig={audioConfig}
         micTestEnabled={micTestEnabled}
         pttAccelerator={pttAccelerator}
+        ptmAccelerator={ptmAccelerator}
+        ptmGlobalActive={ptmGlobalActive}
         muteAccelerator={muteAccelerator}
         deafenAccelerator={deafenAccelerator}
         debugLogAccelerator={debugLogAccelerator}
@@ -1195,6 +1321,10 @@ export const App: React.FC = () => {
           persistPrefsIfEnabled(opts);
         }}
         onUpdatePttHotkey={(accel) => bindGlobalHotkey('ptt', accel)}
+        onUpdatePtmHotkey={(accel) => bindGlobalHotkey('ptm', accel)}
+        onRecordingHotkeyChange={(rec) => {
+          recordingHotkeyRef.current = rec;
+        }}
         onUpdateMuteHotkey={(accel) => bindGlobalHotkey('mute', accel)}
         onUpdateDeafenHotkey={(accel) => bindGlobalHotkey('deafen', accel)}
         onUpdateDebugLogHotkey={(accel) => bindGlobalHotkey('debug-log', accel)}

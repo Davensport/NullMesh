@@ -17,6 +17,7 @@ export function buildVoiceHudPayload(
     | 'displayName'
     | 'localSpeaking'
     | 'localMuted'
+    | 'localPtmMuted'
     | 'localDeafened'
     | 'localScreenSharing'
     | 'peers'
@@ -28,13 +29,15 @@ export function buildVoiceHudPayload(
     state.permanentRoomName?.trim() ||
     (state.roomMode === 'permanent' ? 'Permanent Room' : 'Voice Stage');
 
+  const effectiveLocalMuted = Boolean(state.localMuted || state.localPtmMuted);
+
   const peers: VoiceHudPeerItem[] = [
     {
       peerId: state.localPeerId || 'local',
       displayName: state.displayName || 'You',
       isLocal: true,
-      speaking: Boolean(state.localSpeaking && !state.localMuted),
-      muted: state.localMuted,
+      speaking: Boolean(state.localSpeaking && !effectiveLocalMuted),
+      muted: effectiveLocalMuted,
       deafened: state.localDeafened,
       live: state.localScreenSharing,
     },
@@ -57,7 +60,7 @@ export function buildVoiceHudPayload(
   return {
     roomName,
     connected: state.connected,
-    localMuted: state.localMuted,
+    localMuted: effectiveLocalMuted,
     localDeafened: state.localDeafened,
     clickThrough: opts.clickThrough,
     speakersOnly: opts.speakersOnly,
