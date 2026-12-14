@@ -886,6 +886,38 @@ textarea {
   pointer-events: none;
 }
 
+.stream-owner-badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  max-width: 55%;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(8, 10, 15, 0.38);
+  backdrop-filter: blur(4px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: rgba(238, 242, 249, 0.72);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  user-select: none;
+  z-index: 2;
+  transition: opacity 0.18s ease, background 0.18s ease, color 0.18s ease;
+}
+
+.stream-tile.controls-visible .stream-owner-badge {
+  background: rgba(8, 10, 15, 0.68);
+  color: rgba(238, 242, 249, 0.94);
+}
+
+.stream-tile:fullscreen.controls-hidden .stream-owner-badge {
+  opacity: 0;
+}
+
 .camera-strip {
   height: 148px;
   display: flex;

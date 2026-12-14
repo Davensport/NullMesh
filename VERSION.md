@@ -1,6 +1,6 @@
 # NullMesh Versioning & Auto-Commit Policy
 
-**Current Version:** `0.1.61`
+**Current Version:** `0.1.62`
 
 ## Mandatory Workflow on Every Change
 
@@ -39,6 +39,7 @@ If `git` is not on `PATH` in the shell, locate it automatically from:
 
 ## Changelog
 
+- **v0.1.62** — Added a faint, click-through top-left streamer name badge (`.stream-owner-badge`) on each stream tile in `StageView.tsx` so peers can see who is streaming at a glance without hovering (brightens subtly with controls and hides cleanly during idle fullscreen).
 - **v0.1.61** — Switched Parlay Tracker live ESPN score polling to a single-host E2EE relay (`startParlayFeedHost` / `stopParlayFeedHost` / `requestParlayFeedRefresh`, `parlay-feed-state`, `parlay-feed-refresh-req`): zero peers contact ESPN by default; only the 1 peer who clicks **Host Live Scores** fetches ESPN boxscores, strips them via `filterLiveGamesForParlays` down to tracked players, and relays filtered stats to everyone else over E2EE DataChannels.
 - **v0.1.60** — Pressing `Ctrl+5` (or clicking Debug Log export inside a room) now automatically shares the diagnostic `.txt` log straight into the room's E2EE P2P chat with zero disk writes (falling back to Downloads only when offline/disconnected); also added a **Save Copy** button for shared files on sender cards (`saveRamFileTransfer` support for outgoing files).
 - **v0.1.59** — Added per-card collapse/expand toggles (plus `Collapse All` / `Expand All` when multiple slips are tracked) to tracked parlay cards in `ParlayTrackerPanel.tsx`, keeping the summary header, odds, wager/payout, and hit counter visible when collapsed.

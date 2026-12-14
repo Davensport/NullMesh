@@ -86,6 +86,7 @@ interface StageStreamEntry {
   id: string;
   streamId: string;
   peerId: string;
+  ownerName: string;
   isLocal: boolean;
   title: string;
   stream: MediaStream;
@@ -529,6 +530,7 @@ const StreamTile: React.FC<StreamTileProps> = ({
           </svg>
         )}
       </div>
+      {!isPoppedOut && <div className="stream-owner-badge">{entry.ownerName}</div>}
       <div
         className="stream-overlay-bar"
         onMouseEnter={() => {
@@ -781,6 +783,7 @@ export const StageView: React.FC<StageViewProps> = ({
         id: `local-${localEntry.streamId}`,
         streamId: localEntry.streamId,
         peerId: state.localPeerId,
+        ownerName: `${state.displayName} (You)`,
         isLocal: true,
         title:
           state.localScreenStreams.length > 1
@@ -806,6 +809,7 @@ export const StageView: React.FC<StageViewProps> = ({
       id: rs.streamId,
       streamId: rs.streamId,
       peerId: rs.peerId,
+      ownerName: peerName,
       isLocal: false,
       title,
       stream: rs.stream,
